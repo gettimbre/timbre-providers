@@ -7,13 +7,17 @@ mod api;
 mod audio;
 mod catalog;
 mod client;
+mod discovery;
 mod library;
+mod meta;
 mod model;
 mod pkce;
 mod provider;
 mod stream;
 mod token;
+mod typed;
 mod wire;
+mod write;
 
 use provider::SpotifyProvider;
 use std::io::{self, Write};

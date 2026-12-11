@@ -40,6 +40,24 @@ fn market() -> (&'static str, String) {
     ("market", "from_token".to_owned())
 }
 
+/// Host `kinds` list first, then a single legacy `type`; none means all four.
+fn search_types(params: &Value) -> String {
+    const KNOWN: [&str; 4] = ["track", "album", "artist", "playlist"];
+    let mut kinds: Vec<&str> = params
+        .get("kinds")
+        .and_then(Value::as_array)
+        .map_or_default(|a| a.iter().filter_map(Value::as_str).collect());
+    if kinds.is_empty() {
+        kinds.extend(params.get("type").and_then(Value::as_str));
+    }
+    let picked: Vec<&str> = KNOWN.into_iter().filter(|k| kinds.contains(k)).collect();
+    if picked.is_empty() {
+        KNOWN.join(",")
+    } else {
+        picked.join(",")
+    }
+}
+
 pub(crate) fn search(api: &Authed<'_>, params: &Value) -> Result<Value, PluginError> {
     let query = params
         .get("query")
@@ -50,16 +68,12 @@ pub(crate) fn search(api: &Authed<'_>, params: &Value) -> Result<Value, PluginEr
         return Ok(json!({ "items": [], "total": 0, "has_more": false, "degraded": null }));
     }
     let (offset, limit) = page_args(params, SEARCH_MAX, SEARCH_MAX);
-    let types = params
-        .get("type")
-        .and_then(Value::as_str)
-        .filter(|t| matches!(*t, "track" | "album" | "artist" | "playlist"))
-        .unwrap_or("track,album,artist,playlist");
+    let types = search_types(params);
     let r: SearchResp = api.get(
         "/search",
         &[
             ("q", query.to_owned()),
-            ("type", types.to_owned()),
+            ("type", types),
             ("limit", limit.to_string()),
             ("offset", offset.to_string()),
             market(),

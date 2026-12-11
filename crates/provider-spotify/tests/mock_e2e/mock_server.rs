@@ -28,19 +28,22 @@ pub(crate) struct Stats {
     pub(crate) audio_ranges: AtomicUsize,
     pub(crate) rate_limited: AtomicUsize,
     pub(crate) expected_challenge: Mutex<Option<String>>,
+    pub(crate) following_calls: AtomicUsize,
+    pub(crate) writes: Mutex<Vec<String>>,
 }
 
-struct Req {
-    method: String,
-    path: String,
-    query: HashMap<String, String>,
+pub(crate) struct Req {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) query: HashMap<String, String>,
     headers: HashMap<String, String>,
     form: HashMap<String, String>,
+    pub(crate) body: String,
 }
 
-struct Reply(u16, Vec<String>, Vec<u8>);
+pub(crate) struct Reply(pub(crate) u16, pub(crate) Vec<String>, pub(crate) Vec<u8>);
 
-fn json_reply(status: u16, v: &Value) -> Reply {
+pub(crate) fn json_reply(status: u16, v: &Value) -> Reply {
     Reply(
         status,
         vec!["Content-Type: application/json".into()],
@@ -140,6 +143,7 @@ fn read_req(stream: &TcpStream) -> Option<Req> {
         query: kv(q),
         headers,
         form: kv(&String::from_utf8_lossy(&body)),
+        body: String::from_utf8_lossy(&body).into_owned(),
     })
 }
 
@@ -160,13 +164,16 @@ fn serve(mut stream: TcpStream, stats: &Stats, audio: &[u8]) {
     let _ = stream.flush();
 }
 
-fn token(req: &Req) -> Option<&str> {
+pub(crate) fn token(req: &Req) -> Option<&str> {
     req.headers.get("authorization")?.strip_prefix("Bearer ")
 }
 
 fn route(req: &Req, stats: &Stats, audio: &[u8]) -> Reply {
     if req.method == "POST" && req.path == "/api/token" {
         return route_token(req, stats);
+    }
+    if let Some(r) = crate::mock_routes::extra(req, stats) {
+        return r;
     }
     if !token(req).is_some_and(|t| GOOD_TOKENS.contains(&t)) {
         return json_reply(
@@ -210,6 +217,7 @@ fn route(req: &Req, stats: &Stats, audio: &[u8]) -> Reply {
             num("limit", 20),
         ),
         "/me/following" => {
+            stats.following_calls.fetch_add(1, Ordering::Relaxed);
             let (items, after) = if q("after").is_empty() {
                 (vec![artist(AR)], json!("c1"))
             } else {
@@ -289,15 +297,21 @@ fn route_search(req: &Req, stats: &Stats) -> Reply {
         r.1.push(format!("Retry-After: {secs}"));
         return r;
     }
-    json_reply(
-        200,
-        &json!({
-            "tracks": paging(&[track(T_OK), track(T_TWO)], 2, false),
-            "albums": paging(&[album_full()], 1, false),
-            "artists": paging(&[artist(AR)], 1, false),
-            "playlists": paging(&[Value::Null, playlist(PL_PUBLIC)], 2, false)
-        }),
-    )
+    let types = req.query.get("type").map_or("", String::as_str);
+    let all = json!({
+        "tracks": paging(&[track(T_OK), track(T_TWO)], 2, false),
+        "albums": paging(&[album_full()], 1, false),
+        "artists": paging(&[artist(AR)], 1, false),
+        "playlists": paging(&[Value::Null, playlist(PL_PUBLIC)], 2, false)
+    });
+    let picked: serde_json::Map<String, Value> = all
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| types.split(',').any(|t| k.starts_with(t)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    json_reply(200, &Value::Object(picked))
 }
 
 fn route_token(req: &Req, stats: &Stats) -> Reply {

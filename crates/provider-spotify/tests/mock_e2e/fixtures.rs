@@ -11,6 +11,7 @@ pub(crate) const T_GONE: &str = "TrackDoesNotExist00005";
 pub(crate) const T_FREE_AUDIO: &str = "TrackFreeAccount000006";
 pub(crate) const T_DRM: &str = "TrackOnlyDrmFiles00007";
 pub(crate) const AL: &str = "AlbumSynthetic00000001";
+pub(crate) const AL_LONG: &str = "AlbumSynthetic00000002";
 pub(crate) const AR: &str = "ArtistSynthetic0000001";
 pub(crate) const AR2: &str = "ArtistSynthetic0000002";
 pub(crate) const PL_PRIVATE: &str = "PlaylistPrivate0000001";
@@ -115,4 +116,23 @@ pub(crate) fn playlist(id: &str) -> Value {
 
 pub(crate) fn paging(items: &[Value], total: usize, next: bool) -> Value {
     json!({ "items": items, "total": total, "next": if next { json!("https://api.spotify.com/v1/next") } else { Value::Null } })
+}
+
+/// Album whose embedded first track page is short, so the rest is paged.
+pub(crate) fn album_long() -> Value {
+    let mut a = album_full();
+    if let Some(m) = a.as_object_mut() {
+        m.insert("id".into(), json!(AL_LONG));
+        m.insert("album_type".into(), json!("single"));
+        m.insert("release_date".into(), json!("1999-01-01"));
+        m.insert("release_date_precision".into(), json!("year"));
+        m.insert("label".into(), json!("Synthetic Records"));
+        if let Some(t) = m.get_mut("tracks").and_then(Value::as_object_mut) {
+            if let Some(items) = t.get_mut("items").and_then(Value::as_array_mut) {
+                items.truncate(2);
+            }
+            t.insert("next".into(), json!("https://api.spotify.com/v1/next"));
+        }
+    }
+    a
 }

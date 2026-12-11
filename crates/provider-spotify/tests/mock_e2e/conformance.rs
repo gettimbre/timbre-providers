@@ -1,5 +1,5 @@
 //! `timbre-plugin-conformance --mock-network --format json` against the mock,
-//! requiring `pass` on every capability check.
+//! requiring `pass` on every declared capability check.
 
 use crate::fixtures::{AL, PL_PRIVATE, T_DRM, T_FREE_AUDIO, T_GEO, T_GONE, T_OK, T_PREMIUM};
 use crate::mock_server::MockSpotify;
@@ -56,6 +56,10 @@ fn passes_timbre_plugin_conformance_cli() -> Result<(), String> {
         output.status.success(),
         "conformance failed:\n{stdout}\n{stderr}"
     );
+    let _ = fs::write(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("spotify-conformance.json"),
+        stdout.as_bytes(),
+    );
     let report: Value = serde_json::from_str(&stdout).map_err(|e| format!("{e}\n{stdout}"))?;
     assert_eq!(
         report.get("failed").and_then(Value::as_u64),
@@ -79,6 +83,10 @@ fn passes_timbre_plugin_conformance_cli() -> Result<(), String> {
         "ops.collections",
         "ops.locate",
         "stream.read_window_backpressure",
+        "items.metadata_types",
+        "ops.album",
+        "ops.artist",
+        "ops.typed_collections",
     ] {
         assert_eq!(status_of(id).as_deref(), Some("pass"), "{id}: {stdout}");
     }

@@ -1,7 +1,7 @@
 //! Per-request authenticated view of the Web API: resolves the access token
 //! through [`TokenManager`] and retries once with a forced refresh on `401`.
 
-use crate::client::{TokenResponse, WebClient};
+use crate::client::{Method, TokenResponse, WebClient};
 use crate::token::{CredentialSink, Refresher, TokenManager};
 use serde::de::DeserializeOwned;
 use timbre_provider_sdk::{AccountContext, PluginError};
@@ -49,6 +49,23 @@ impl Authed<'_> {
             Err(e) if e.status == 401 => {
                 let token = self.token(true)?;
                 self.web.get_json(path, query, &token)
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn write(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<(), PluginError> {
+        let token = self.token(false)?;
+        match self.web.write(method, path, query, body, &token) {
+            Err(e) if e.status == 401 => {
+                let token = self.token(true)?;
+                self.web.write(method, path, query, body, &token)
             }
             other => other,
         }

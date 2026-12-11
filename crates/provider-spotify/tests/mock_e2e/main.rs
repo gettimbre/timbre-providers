@@ -2,8 +2,10 @@
 //! Accounts, the Development Mode Web API, and an audio range source.
 
 mod conformance;
+mod discovery;
 mod fixtures;
 mod ipc;
+mod mock_routes;
 mod mock_server;
 mod streaming;
 
@@ -65,7 +67,7 @@ pub(crate) fn code(r: Result<Value, Value>) -> Option<String> {
         .and_then(|e| e.get("code").and_then(Value::as_str).map(str::to_owned))
 }
 
-fn natives(v: &Value) -> Vec<String> {
+pub(crate) fn natives(v: &Value) -> Vec<String> {
     v.get("items")
         .and_then(Value::as_array)
         .map_or_default(|a| {
@@ -75,7 +77,7 @@ fn natives(v: &Value) -> Vec<String> {
         })
 }
 
-fn item<'a>(v: &'a Value, native: &str) -> Option<&'a Value> {
+pub(crate) fn item<'a>(v: &'a Value, native: &str) -> Option<&'a Value> {
     v.get("items")?
         .as_array()?
         .iter()
@@ -243,7 +245,7 @@ fn search_and_fetch_carry_full_metadata_with_batch_fallback() -> Result<(), Stri
         Some("https://i.scdn.co/image/ab67616d00000640aa")
     );
     assert_eq!(
-        s(t, "external_url"),
+        s(t, "permalink_url"),
         Some(format!("https://open.spotify.com/track/{T_OK}").as_str())
     );
     assert_eq!(s(t, "scope"), Some("public"));

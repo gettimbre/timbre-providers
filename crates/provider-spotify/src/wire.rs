@@ -2,6 +2,7 @@
 //! (`album_ref`, `isrc`, `track_number`, ...) plus the remaining Web API
 //! metadata as extra keys.
 
+use crate::meta::{formats, plain_text, release_date, role};
 use crate::model::{Album, Artist, Native, Playlist, Track, art_key, art_url, best_image};
 use serde_json::{Map, Value, json};
 
@@ -16,15 +17,33 @@ pub(crate) fn wire_id(native: &Native) -> String {
     format!("{PROVIDER_ID}~{}", native.encode())
 }
 
-fn credits(artists: &[Artist]) -> Vec<Value> {
+fn credits(artists: &[Artist], album_artists: Option<&[Artist]>) -> Vec<Value> {
+    let lead: Vec<Option<&str>> = album_artists
+        .unwrap_or(artists)
+        .iter()
+        .map(|a| a.id.as_deref())
+        .collect();
     artists
         .iter()
-        .filter(|a| !a.name.is_empty())
-        .filter_map(|a| {
+        .enumerate()
+        .filter(|(_, a)| !a.name.is_empty())
+        .filter_map(|(i, a)| {
             let id = a.id.clone()?;
-            Some(json!({ "id": wire_id(&Native::Artist(id)), "name": a.name }))
+            let role = if album_artists.is_some() {
+                role(i, a.id.as_deref(), &lead)
+            } else {
+                "main"
+            };
+            Some(json!({ "id": wire_id(&Native::Artist(id)), "name": a.name, "role": role }))
         })
         .collect()
+}
+
+fn album_date(a: &Album) -> Option<String> {
+    release_date(
+        a.release_date.as_deref(),
+        a.release_date_precision.as_deref(),
+    )
 }
 
 fn art(images: Option<&Vec<crate::model::Image>>) -> (Option<String>, Option<String>) {
@@ -53,7 +72,14 @@ pub(crate) fn track_to_wire(t: &Track, scope: &str, liked: Option<bool>) -> Opti
     put(&mut m, "native", json!(native.encode()));
     put(&mut m, "kind", json!("track"));
     put(&mut m, "title", json!(t.name));
-    put(&mut m, "artists", json!(credits(&t.artists)));
+    put(
+        &mut m,
+        "artists",
+        json!(credits(
+            &t.artists,
+            Some(album.map_or(&[][..], |a| a.artists.as_slice()))
+        )),
+    );
     put(
         &mut m,
         "album_ref",
@@ -67,7 +93,7 @@ pub(crate) fn track_to_wire(t: &Track, scope: &str, liked: Option<bool>) -> Opti
     put(
         &mut m,
         "album_artists",
-        json!(album.map(|a| credits(&a.artists))),
+        json!(album.map(|a| credits(&a.artists, None))),
     );
     put(&mut m, "duration_ms", json!(t.duration_ms));
     put(
@@ -81,12 +107,8 @@ pub(crate) fn track_to_wire(t: &Track, scope: &str, liked: Option<bool>) -> Opti
     put(&mut m, "track_number", json!(t.track_number));
     put(&mut m, "disc_number", json!(t.disc_number));
     put(&mut m, "year", json!(album.and_then(Album::year)));
-    put(
-        &mut m,
-        "release_date",
-        json!(album.and_then(|a| a.release_date.clone())),
-    );
-    put(&mut m, "external_url", json!(t.external_urls.spotify));
+    put(&mut m, "release_date", json!(album.and_then(album_date)));
+    put(&mut m, "permalink_url", json!(t.external_urls.spotify));
     put(&mut m, "popularity", json!(t.popularity));
     put(
         &mut m,
@@ -96,6 +118,7 @@ pub(crate) fn track_to_wire(t: &Track, scope: &str, liked: Option<bool>) -> Opti
     put(&mut m, "restriction", json!(restriction));
     put(&mut m, "provider_liked", json!(liked));
     put(&mut m, "playable_formats", json!([FORMAT_ID]));
+    put(&mut m, "formats", formats());
     put(
         &mut m,
         "audio",
@@ -114,16 +137,11 @@ pub(crate) fn album_to_wire(a: &Album, scope: &str) -> Option<Value> {
     put(&mut m, "native", json!(native.encode()));
     put(&mut m, "kind", json!("album"));
     put(&mut m, "title", json!(a.name));
-    put(&mut m, "artists", json!(credits(&a.artists)));
+    put(&mut m, "artists", json!(credits(&a.artists, None)));
     put(&mut m, "album_type", json!(a.album_type));
     put(&mut m, "track_count", json!(a.total_tracks));
     put(&mut m, "year", json!(a.year()));
-    put(&mut m, "release_date", json!(a.release_date));
-    put(
-        &mut m,
-        "release_date_precision",
-        json!(a.release_date_precision),
-    );
+    put(&mut m, "release_date", json!(album_date(a)));
     put(
         &mut m,
         "upc",
@@ -144,7 +162,7 @@ pub(crate) fn album_to_wire(a: &Album, scope: &str) -> Option<Value> {
     );
     put(&mut m, "art_key", json!(art_key));
     put(&mut m, "art_url", json!(art_url));
-    put(&mut m, "external_url", json!(a.external_urls.spotify));
+    put(&mut m, "permalink_url", json!(a.external_urls.spotify));
     put(
         &mut m,
         "restriction",
@@ -167,13 +185,14 @@ pub(crate) fn artist_to_wire(a: &Artist, scope: &str) -> Option<Value> {
     put(&mut m, "genres", json!(a.genres));
     put(
         &mut m,
-        "followers",
+        "like_count",
         json!(a.followers.as_ref().and_then(|f| f.total)),
     );
     put(&mut m, "popularity", json!(a.popularity));
     put(&mut m, "art_key", json!(art_key));
     put(&mut m, "art_url", json!(art_url));
-    put(&mut m, "external_url", json!(a.external_urls.spotify));
+    put(&mut m, "permalink_url", json!(a.external_urls.spotify));
+    put(&mut m, "delivery", json!("bytes"));
     put(&mut m, "scope", json!(scope));
     Some(Value::Object(m))
 }
@@ -200,7 +219,7 @@ pub(crate) fn playlist_to_wire(p: &Playlist, scope: &str) -> Option<Value> {
     put(
         &mut m,
         "description",
-        json!(p.description.as_deref().filter(|d| !d.is_empty())),
+        json!(p.description.as_deref().and_then(plain_text)),
     );
     put(&mut m, "owner_id", json!(owner.and_then(|o| o.id.clone())));
     put(
@@ -212,7 +231,7 @@ pub(crate) fn playlist_to_wire(p: &Playlist, scope: &str) -> Option<Value> {
     put(&mut m, "public", json!(p.public));
     put(&mut m, "art_key", json!(art_key));
     put(&mut m, "art_url", json!(art_url));
-    put(&mut m, "external_url", json!(p.external_urls.spotify));
+    put(&mut m, "permalink_url", json!(p.external_urls.spotify));
     put(&mut m, "delivery", json!("bytes"));
     put(&mut m, "scope", json!(scope));
     Some(Value::Object(m))

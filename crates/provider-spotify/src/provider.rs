@@ -6,12 +6,15 @@ use crate::audio::AudioSource;
 use crate::audio::http_source::HttpSource;
 use crate::catalog::{BatchSupport, fetch, search};
 use crate::client::{Config, WebClient};
+use crate::discovery::{album, artist};
 use crate::library::{collection_items, collections};
 use crate::model::{Me, art_url};
 use crate::pkce::PendingLinks;
 use crate::stream::Streamer;
 use crate::token::{Credential, TokenManager};
+use crate::typed::FollowCursors;
 use crate::wire::PROVIDER_ID;
+use crate::write::library_write;
 use serde_json::{Value, json};
 use timbre_provider_sdk::{
     AuthKind, Capability, Delivery, PROTOCOL_VERSION, PluginError, PluginHello, ProviderHandler,
@@ -19,7 +22,8 @@ use timbre_provider_sdk::{
 };
 
 pub(crate) const SCOPES: &str = "streaming user-read-private user-read-email user-library-read \
-playlist-read-private playlist-read-collaborative user-follow-read";
+playlist-read-private playlist-read-collaborative user-follow-read user-library-modify \
+user-follow-modify playlist-modify-public playlist-modify-private";
 
 pub(crate) struct SpotifyProvider {
     web: WebClient,
@@ -27,6 +31,7 @@ pub(crate) struct SpotifyProvider {
     links: PendingLinks,
     batch: BatchSupport,
     streamer: Streamer,
+    follow: FollowCursors,
 }
 
 fn audio_source(cfg: &Config, web: &WebClient) -> Result<Box<dyn AudioSource>, String> {
@@ -59,6 +64,7 @@ impl SpotifyProvider {
             links: PendingLinks::default(),
             batch: BatchSupport::default(),
             streamer: Streamer::new(source),
+            follow: FollowCursors::default(),
         })
     }
 
@@ -133,6 +139,10 @@ impl ProviderHandler for SpotifyProvider {
                 Capability::Collections,
                 Capability::Locate,
                 Capability::Read,
+                Capability::Album,
+                Capability::Artist,
+                Capability::TypedCollections,
+                Capability::LibraryWrite,
             ],
             fetch_hosts: vec![
                 "i.scdn.co".to_owned(),
@@ -161,7 +171,8 @@ impl ProviderHandler for SpotifyProvider {
                     json!({ "url": url, "expires_at_ms": null }),
                 ));
             }
-            "search" | "fetch" | "collections" | "collection_items" | "locate" | "read" => {}
+            "search" | "fetch" | "collections" | "collection_items" | "locate" | "read"
+            | "album" | "artist" | "library.write" => {}
             other => {
                 return Err(PluginError::invalid_request(format!(
                     "unknown op `{other}`"
@@ -182,7 +193,13 @@ impl ProviderHandler for SpotifyProvider {
         let json = match req.op.as_str() {
             "search" => search(&api, p),
             "fetch" => fetch(&api, &self.batch, p),
-            "collections" => collections(&api, p),
+            "collections" => match p.get("collection_kind").and_then(Value::as_str) {
+                Some(kind) => crate::typed::collections(&api, &self.follow, kind, p),
+                None => collections(&api, p),
+            },
+            "album" => album(&api, p),
+            "artist" => artist(&api, p),
+            "library.write" => library_write(&api, p),
             "collection_items" => collection_items(&api, p),
             "locate" => self.streamer.locate(&api, p),
             _ => return self.streamer.read(&api, p),

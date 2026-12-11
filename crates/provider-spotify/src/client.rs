@@ -69,6 +69,13 @@ pub(crate) struct TokenResponse {
     pub(crate) scope: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Method {
+    Put,
+    Post,
+    Delete,
+}
+
 pub(crate) struct WebClient {
     agent: Agent,
     pub(crate) cfg: Config,
@@ -129,6 +136,38 @@ impl WebClient {
             req.call()
         })?;
         decode(status, retry_after, &body)
+    }
+
+    /// `PUT` / `POST` / `DELETE` with an optional JSON body; any 2xx is success.
+    pub(crate) fn write(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&serde_json::Value>,
+        token: &str,
+    ) -> Result<(), PluginError> {
+        let url = format!("{}{path}", self.cfg.api_base);
+        let (status, retry_after, _) = self.send_with_backoff(|| {
+            let mut req = match method {
+                Method::Put => self.agent.put(&url),
+                Method::Post => self.agent.post(&url),
+                Method::Delete => self.agent.delete(&url).force_send_body(),
+            }
+            .header("User-Agent", USER_AGENT)
+            .header("Authorization", &format!("Bearer {token}"));
+            for (k, v) in query {
+                req = req.query(*k, v);
+            }
+            match body {
+                Some(b) => req.send_json(b),
+                None => req.send_empty(),
+            }
+        })?;
+        match status {
+            200..=299 => Ok(()),
+            _ => Err(status_error(status, retry_after)),
+        }
     }
 
     pub(crate) fn token_request(
