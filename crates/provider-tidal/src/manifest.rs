@@ -1,0 +1,324 @@
+//! `playbackinfo` manifests: base64 BTS JSON (`application/vnd.tidal.bts`)
+//! and DASH MPD (`application/dash+xml`) without DRM, as one direct file or
+//! an init segment plus numbered media segments.
+
+use serde_json::Value;
+use timbre_provider_sdk::PluginError;
+
+const MAX_SEGMENTS: u64 = 4_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Media {
+    Single(String),
+    Segmented(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Manifest {
+    pub(crate) media: Media,
+    pub(crate) codec: String,
+    pub(crate) container: String,
+    pub(crate) mime: String,
+    pub(crate) sample_rate: Option<u32>,
+    pub(crate) duration_ms: Option<u64>,
+}
+
+pub(crate) fn drm() -> PluginError {
+    PluginError::new(
+        "unavailable.drm",
+        "TIDAL only offers this stream encrypted",
+        false,
+    )
+    .with_status(409)
+}
+
+fn bad(msg: &str) -> PluginError {
+    PluginError::new("upstream.decode", msg, true).with_status(502)
+}
+
+pub(crate) fn b64_decode(raw: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len() * 3 / 4);
+    let (mut acc, mut bits) = (0_u32, 0_u32);
+    for c in raw.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
+fn codec_of(codecs: &str) -> &'static str {
+    let c = codecs.to_ascii_lowercase();
+    if c.starts_with("mp4a") {
+        "aac"
+    } else if c.contains("flac") || c.contains("mqa") {
+        "flac"
+    } else {
+        "unknown"
+    }
+}
+
+pub(crate) fn parse(mime: &str, b64: &str) -> Result<Manifest, PluginError> {
+    let bytes = b64_decode(b64).ok_or_else(|| bad("manifest is not base64"))?;
+    let text = String::from_utf8(bytes).map_err(|_| bad("manifest is not UTF-8"))?;
+    match mime {
+        "application/vnd.tidal.bts" => bts(&text),
+        "application/dash+xml" => dash(&text),
+        other => Err(bad(&format!("unsupported manifest type `{other}`"))),
+    }
+}
+
+fn bts(text: &str) -> Result<Manifest, PluginError> {
+    let v: Value = serde_json::from_str(text).map_err(|_| bad("BTS manifest is not JSON"))?;
+    let enc = v
+        .get("encryptionType")
+        .and_then(Value::as_str)
+        .unwrap_or("NONE");
+    if !enc.eq_ignore_ascii_case("NONE") || v.get("keyId").is_some_and(|k| !k.is_null()) {
+        return Err(drm());
+    }
+    let url = v
+        .pointer("/urls/0")
+        .and_then(Value::as_str)
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .ok_or_else(|| bad("BTS manifest has no URL"))?;
+    let mime = v
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("audio/flac");
+    let codec = codec_of(v.get("codecs").and_then(Value::as_str).unwrap_or(mime));
+    let container = if mime.contains("mp4") { "mp4" } else { codec };
+    Ok(Manifest {
+        media: Media::Single(url.to_owned()),
+        codec: codec.to_owned(),
+        container: container.to_owned(),
+        mime: mime.to_owned(),
+        sample_rate: None,
+        duration_ms: None,
+    })
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Opening tag `<name ...>` text, attributes included.
+fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}");
+    let mut from = 0;
+    while let Some(i) = xml.get(from..)?.find(&open) {
+        let start = from + i;
+        let after = xml.get(start + open.len()..)?;
+        if after.starts_with([' ', '>', '/', '\n', '\t', '\r']) {
+            let end = after.find('>')?;
+            return xml.get(start..start + open.len() + end + 1);
+        }
+        from = start + open.len();
+    }
+    None
+}
+
+fn attr(tag: &str, name: &str) -> Option<String> {
+    let key = format!(" {name}=\"");
+    let i = tag.find(&key)? + key.len();
+    let rest = tag.get(i..)?;
+    Some(unescape(rest.get(..rest.find('"')?)?))
+}
+
+fn element_text(xml: &str, name: &str) -> Option<String> {
+    let open = format!("<{name}>");
+    let i = xml.find(&open)? + open.len();
+    let rest = xml.get(i..)?;
+    let end = rest.find(&format!("</{name}>"))?;
+    Some(unescape(rest.get(..end)?.trim())).filter(|s| !s.is_empty())
+}
+
+/// `PT3M20.5S` into milliseconds.
+pub(crate) fn iso_duration_ms(raw: &str) -> Option<u64> {
+    let body = raw.trim().strip_prefix("PT")?;
+    let (mut ms, mut acc) = (0.0_f64, String::new());
+    for c in body.chars() {
+        let unit = match c {
+            'H' => 3_600_000.0,
+            'M' => 60_000.0,
+            'S' => 1_000.0,
+            _ => {
+                acc.push(c);
+                continue;
+            }
+        };
+        ms += acc.parse::<f64>().ok()? * unit;
+        acc.clear();
+    }
+    crate::model::whole(ms)
+}
+
+fn fill(template: &str, number: u64, rep: &str) -> String {
+    let mut out = template.replace("$RepresentationID$", rep);
+    while let Some(i) = out.find("$Number") {
+        let Some(len) = out.get(i + 1..).and_then(|r| r.find('$')) else {
+            break;
+        };
+        let spec = out.get(i + 7..i + 1 + len).unwrap_or_default();
+        let width = spec
+            .strip_prefix("%0")
+            .and_then(|w| w.strip_suffix('d'))
+            .and_then(|w| w.parse::<usize>().ok())
+            .unwrap_or(0);
+        out.replace_range(i..i + len + 2, &format!("{number:0width$}"));
+    }
+    out
+}
+
+fn resolve(base: Option<&str>, rel: &str) -> Result<String, PluginError> {
+    if rel.starts_with("https://") || rel.starts_with("http://") {
+        return Ok(rel.to_owned());
+    }
+    let base = base.ok_or_else(|| bad("relative DASH URL without BaseURL"))?;
+    url::Url::parse(base)
+        .and_then(|b| b.join(rel))
+        .map(String::from)
+        .map_err(|_| bad("bad DASH URL"))
+}
+
+fn segment_count(xml: &str, tmpl: &str, duration_ms: Option<u64>) -> Option<u64> {
+    if xml.contains("<SegmentTimeline") {
+        let mut n = 0_u64;
+        let mut rest = xml;
+        while let Some(i) = rest.find("<S ") {
+            let t = tag(rest.get(i..)?, "S")?;
+            let r = attr(t, "r")
+                .and_then(|r| r.parse::<i64>().ok())
+                .unwrap_or(0);
+            n += 1 + u64::try_from(r.max(0)).ok()?;
+            rest = rest.get(i + 2..)?;
+        }
+        return (n > 0).then_some(n);
+    }
+    let seg = attr(tmpl, "duration")?.parse::<u64>().ok()?;
+    let scale = attr(tmpl, "timescale")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1);
+    let total = duration_ms?.checked_mul(scale)?;
+    let unit = seg.checked_mul(1000).filter(|u| *u > 0)?;
+    Some(total.div_ceil(unit))
+}
+
+fn dash(xml: &str) -> Result<Manifest, PluginError> {
+    if xml.contains("ContentProtection") || xml.contains("cenc:") {
+        return Err(drm());
+    }
+    let rep = tag(xml, "Representation").ok_or_else(|| bad("MPD without Representation"))?;
+    let set = tag(xml, "AdaptationSet").unwrap_or_default();
+    let codecs = attr(rep, "codecs")
+        .or_else(|| attr(set, "codecs"))
+        .unwrap_or_default();
+    let mime = attr(rep, "mimeType")
+        .or_else(|| attr(set, "mimeType"))
+        .unwrap_or_else(|| "audio/mp4".to_owned());
+    let duration_ms = tag(xml, "MPD")
+        .and_then(|m| attr(m, "mediaPresentationDuration"))
+        .and_then(|d| iso_duration_ms(&d));
+    let base = element_text(xml, "BaseURL");
+    let media = match tag(xml, "SegmentTemplate") {
+        Some(tmpl) => {
+            let rep_id = attr(rep, "id").unwrap_or_default();
+            let start = attr(tmpl, "startNumber")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1_u64);
+            let count = segment_count(xml, tmpl, duration_ms)
+                .filter(|n| *n <= MAX_SEGMENTS)
+                .ok_or_else(|| bad("DASH manifest without a usable segment list"))?;
+            let media = attr(tmpl, "media").ok_or_else(|| bad("SegmentTemplate without media"))?;
+            let mut urls = Vec::new();
+            if let Some(init) = attr(tmpl, "initialization") {
+                urls.push(resolve(base.as_deref(), &fill(&init, start, &rep_id))?);
+            }
+            for n in start..start + count {
+                urls.push(resolve(base.as_deref(), &fill(&media, n, &rep_id))?);
+            }
+            Media::Segmented(urls)
+        }
+        None => Media::Single(
+            base.filter(|b| b.starts_with("https://") || b.starts_with("http://"))
+                .ok_or_else(|| bad("DASH manifest without media URL"))?,
+        ),
+    };
+    Ok(Manifest {
+        media,
+        codec: codec_of(&codecs).to_owned(),
+        container: "mp4".to_owned(),
+        mime,
+        sample_rate: attr(rep, "audioSamplingRate").and_then(|s| s.parse().ok()),
+        duration_ms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_durations_and_templates() {
+        assert_eq!(b64_decode("aGVsbG8=").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(b64_decode("aGk").as_deref(), Some(&b"hi"[..]));
+        assert_eq!(b64_decode("**"), None);
+        assert_eq!(iso_duration_ms("PT3M20.5S"), Some(200_500));
+        assert_eq!(iso_duration_ms("PT1H"), Some(3_600_000));
+        assert_eq!(fill("seg-$Number$.mp4", 7, "r"), "seg-7.mp4");
+        assert_eq!(
+            fill("$RepresentationID$/$Number%03d$.m4s", 7, "fl"),
+            "fl/007.m4s"
+        );
+    }
+
+    #[test]
+    fn dash_variants() -> Result<(), PluginError> {
+        let seg = r#"<MPD mediaPresentationDuration="PT8S"><Period><AdaptationSet mimeType="audio/mp4">
+<Representation id="FLAC,24" codecs="flac" audioSamplingRate="96000" bandwidth="2000000">
+<SegmentTemplate timescale="96000" initialization="https://m.invalid/i.mp4?a=1&amp;b=2" media="https://m.invalid/$Number$.mp4" startNumber="1">
+<SegmentTimeline><S d="384000" r="1"/><S d="100"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+        let m = dash(seg)?;
+        assert_eq!(m.sample_rate, Some(96_000));
+        assert_eq!(m.codec, "flac");
+        let Media::Segmented(urls) = &m.media else {
+            return Err(PluginError::internal("not segmented"));
+        };
+        assert_eq!(urls.len(), 4);
+        assert_eq!(
+            urls.first().map(String::as_str),
+            Some("https://m.invalid/i.mp4?a=1&b=2")
+        );
+        assert_eq!(
+            urls.get(3).map(String::as_str),
+            Some("https://m.invalid/3.mp4")
+        );
+        let single = "<MPD><Representation id=\"a\" codecs=\"mp4a.40.2\"><BaseURL>https://m.invalid/f.mp4</BaseURL></Representation></MPD>";
+        assert_eq!(
+            dash(single)?.media,
+            Media::Single("https://m.invalid/f.mp4".into())
+        );
+        let prot = "<MPD><ContentProtection schemeIdUri=\"x\"/><Representation id=\"a\"/></MPD>";
+        assert_eq!(
+            dash(prot).err().map(|e| e.code),
+            Some("unavailable.drm".into())
+        );
+        Ok(())
+    }
+}

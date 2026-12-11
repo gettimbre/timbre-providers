@@ -79,10 +79,20 @@ from the Timbre server core.
     locators pinned by `format_id`, or `proxied` reads under
     `TIMBRE_PROXY_URL` / `TIMBRE_QOBUZ_DELIVERY=proxied`.
 
+- `provider-tidal` (`crates/provider-tidal`):
+  - BYOC device-flow OAuth (`TIMBRE_TIDAL_CLIENT_ID`, optional
+    `TIMBRE_TIDAL_CLIENT_SECRET`) with transparent refresh through the
+    `CredentialsUpdated` CAS; no client id answers `config.client_id_missing`.
+  - Search by `kinds`, fetch, album (discs, label, UPC, release type), artist
+    (bio, top tracks, discography, similar), related, lyrics (synced LRC and
+    plain), typed collections and `library.write` for favorites and playlists;
+    loudness, BPM, musical key, ISRC and explicit flags.
+  - `playbackinfo` BTS and single-file DASH as `http` locators, segmented DASH
+    through `proxied` reads, `unavailable.drm` for any encrypted stream.
 ## Building & Verifying
 
 ```sh
-cargo build --release --bin provider-soundcloud --bin provider-spotify --bin provider-yandex --bin provider-ytm --bin provider-qobuz
+cargo build --release --bin provider-soundcloud --bin provider-spotify --bin provider-yandex --bin provider-ytm --bin provider-qobuz --bin provider-tidal
 cargo test
 ```
 

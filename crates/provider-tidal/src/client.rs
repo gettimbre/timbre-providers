@@ -1,0 +1,344 @@
+//! TIDAL transport: BYOC client id, OAuth form posts to the auth host, bearer
+//! calls to `api.tidal.com/v1` with `countryCode`, `429 Retry-After` backoff,
+//! closed status mapping and ranged media reads through the egress proxy.
+
+use serde::Deserialize;
+use serde_json::Value;
+use std::time::Duration;
+use timbre_provider_sdk::PluginError;
+use ureq::http::Response;
+use ureq::{Agent, Body};
+
+const MAX_RETRY_SLEEP_SECS: u64 = 5;
+pub(crate) const UA: &str = "timbre-provider-tidal";
+pub(crate) const SCOPE: &str = "r_usr w_usr w_sub";
+
+fn env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) struct Config {
+    pub(crate) auth_base: String,
+    pub(crate) api_base: String,
+    pub(crate) art_base: String,
+    pub(crate) client_id: Option<String>,
+    pub(crate) client_secret: Option<String>,
+    pub(crate) country: String,
+    pub(crate) proxy: Option<String>,
+    pub(crate) proxied: bool,
+}
+
+impl Config {
+    pub(crate) fn from_env() -> Self {
+        let proxy = env("TIMBRE_PROXY_URL");
+        let proxied = match env("TIMBRE_TIDAL_DELIVERY").as_deref() {
+            Some("proxied") => true,
+            Some("http") => false,
+            _ => proxy.is_some(),
+        };
+        Self {
+            auth_base: env("TIMBRE_TIDAL_AUTH_BASE")
+                .unwrap_or_else(|| "https://auth.tidal.com/v1/oauth2".to_owned()),
+            api_base: env("TIMBRE_TIDAL_API_BASE")
+                .unwrap_or_else(|| "https://api.tidal.com/v1".to_owned()),
+            art_base: env("TIMBRE_TIDAL_ART_BASE")
+                .unwrap_or_else(|| "https://resources.tidal.com/images".to_owned()),
+            client_id: env("TIMBRE_TIDAL_CLIENT_ID"),
+            client_secret: env("TIMBRE_TIDAL_CLIENT_SECRET"),
+            country: env("TIMBRE_TIDAL_COUNTRY")
+                .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()))
+                .map_or_else(|| "US".to_owned(), |c| c.to_ascii_uppercase()),
+            proxy,
+            proxied,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct TokenResponse {
+    pub(crate) access_token: String,
+    #[serde(default)]
+    pub(crate) refresh_token: Option<String>,
+    #[serde(default)]
+    pub(crate) expires_in: Option<u64>,
+    #[serde(default)]
+    pub(crate) user_id: Option<Value>,
+    #[serde(default)]
+    pub(crate) user: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Method {
+    Get,
+    Post,
+    Delete,
+}
+
+pub(crate) struct Reply {
+    pub(crate) body: Value,
+    pub(crate) etag: Option<String>,
+}
+
+pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
+    match status {
+        401 => PluginError::new(
+            "auth.unauthorized",
+            "TIDAL rejected the access token; link the account again",
+            false,
+        )
+        .with_status(401),
+        403 => PluginError::new(
+            "auth.forbidden",
+            "TIDAL refused this request for the account",
+            false,
+        )
+        .with_status(403),
+        404 => PluginError::new("not_found", "TIDAL has no such entity", false).with_status(404),
+        412 => PluginError::new("upstream.conflict", "playlist changed meanwhile", true)
+            .with_status(409),
+        429 => PluginError::new(
+            "upstream.rate_limited",
+            format!("rate limited; retry after {}s", retry_after.unwrap_or(60)),
+            true,
+        )
+        .with_status(429),
+        400 => PluginError::invalid_request("TIDAL rejected the request").with_status(400),
+        s => PluginError::new("upstream.http", format!("TIDAL returned {s}"), s >= 500)
+            .with_status(502),
+    }
+}
+
+pub(crate) fn transport(err: &ureq::Error) -> PluginError {
+    PluginError::new("upstream.transport", format!("HTTP error: {err}"), true).with_status(502)
+}
+
+pub(crate) fn media_status(status: u16) -> PluginError {
+    match status {
+        401 | 403 | 410 => {
+            PluginError::new("upstream.url_expired", "stream URL expired", true).with_status(410)
+        }
+        451 => PluginError::new("unavailable.geo", "stream blocked in this region", false)
+            .with_status(451),
+        s => PluginError::new("upstream.media", format!("media host returned {s}"), true)
+            .with_status(502),
+    }
+}
+
+fn retry_after(resp: &Response<Body>) -> Option<u64> {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse().ok())
+}
+
+fn decode(text: &str) -> Result<Value, PluginError> {
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(text).map_err(|_| {
+        PluginError::new("upstream.decode", "TIDAL returned non-JSON", true).with_status(502)
+    })
+}
+
+fn form(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs.iter().copied())
+        .finish()
+}
+
+pub(crate) struct TidalClient {
+    agent: Agent,
+    pub(crate) cfg: Config,
+}
+
+impl TidalClient {
+    pub(crate) fn new(cfg: Config) -> Result<Self, String> {
+        let mut builder = Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(25)))
+            .http_status_as_error(false);
+        if let Some(p) = cfg.proxy.as_deref() {
+            let proxy =
+                ureq::Proxy::new(p).map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?;
+            builder = builder.proxy(Some(proxy));
+        }
+        Ok(Self {
+            agent: builder.build().into(),
+            cfg,
+        })
+    }
+
+    pub(crate) fn agent(&self) -> Agent {
+        self.agent.clone()
+    }
+
+    pub(crate) fn client_id(&self) -> Result<&str, PluginError> {
+        self.cfg.client_id.as_deref().ok_or_else(|| {
+            PluginError::new(
+                "config.client_id_missing",
+                "set TIMBRE_TIDAL_CLIENT_ID to your own TIDAL application client id",
+                false,
+            )
+            .with_status(503)
+        })
+    }
+
+    /// Form `POST {auth}/{endpoint}`; returns the status with the decoded body
+    /// so device-flow errors (`authorization_pending`) stay readable.
+    pub(crate) fn auth_post(
+        &self,
+        endpoint: &str,
+        pairs: &[(&str, &str)],
+    ) -> Result<(u16, Value), PluginError> {
+        let client_id = self.client_id()?;
+        let mut all: Vec<(&str, &str)> = vec![("client_id", client_id)];
+        all.extend_from_slice(pairs);
+        if let Some(secret) = self.cfg.client_secret.as_deref() {
+            all.push(("client_secret", secret));
+        }
+        let url = format!("{}/{endpoint}", self.cfg.auth_base);
+        let mut resp = self
+            .agent
+            .post(&url)
+            .header("User-Agent", UA)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send(form(&all).as_str())
+            .map_err(|e| transport(&e))?;
+        let status = resp.status().as_u16();
+        if status == 429 {
+            return Err(status_error(429, retry_after(&resp)));
+        }
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| transport(&e))?;
+        Ok((status, decode(&text).unwrap_or(Value::Null)))
+    }
+
+    /// Bearer call to `{api}{path}` with `countryCode`; `form` is the body for writes.
+    pub(crate) fn call(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        form_body: &[(&str, String)],
+        headers: &[(&str, String)],
+        token: &str,
+    ) -> Result<Reply, PluginError> {
+        let mut url = url::Url::parse(&format!("{}{path}", self.cfg.api_base))
+            .map_err(|_| PluginError::internal("bad TIDAL API URL"))?;
+        url.query_pairs_mut()
+            .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
+        let body: String = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form_body.iter().map(|(k, v)| (*k, v.as_str())))
+            .finish();
+        let bearer = format!("Bearer {token}");
+        for attempt in 0..3_u8 {
+            let mut resp = match method {
+                Method::Get => {
+                    let mut req = self.agent.get(url.as_str());
+                    for (k, v) in headers {
+                        req = req.header(*k, v.as_str());
+                    }
+                    req.header("User-Agent", UA)
+                        .header("Authorization", bearer.as_str())
+                        .call()
+                }
+                Method::Post | Method::Delete => {
+                    let mut req = if method == Method::Post {
+                        self.agent.post(url.as_str())
+                    } else {
+                        self.agent.delete(url.as_str()).force_send_body()
+                    };
+                    for (k, v) in headers {
+                        req = req.header(*k, v.as_str());
+                    }
+                    req.header("User-Agent", UA)
+                        .header("Authorization", bearer.as_str())
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .send(body.as_str())
+                }
+            }
+            .map_err(|e| transport(&e))?;
+            let status = resp.status().as_u16();
+            if status == 429 {
+                let wait = retry_after(&resp);
+                if attempt < 2 && wait.is_some_and(|s| s <= MAX_RETRY_SLEEP_SECS) {
+                    std::thread::sleep(Duration::from_secs(wait.unwrap_or(0)));
+                    continue;
+                }
+                return Err(status_error(429, wait));
+            }
+            if !(200..300).contains(&status) {
+                return Err(status_error(status, None));
+            }
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let text = resp
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| transport(&e))?;
+            return Ok(Reply {
+                body: decode(&text)?,
+                etag,
+            });
+        }
+        Err(status_error(429, None))
+    }
+
+    pub(crate) fn get_range(
+        &self,
+        url: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Response<Body>, PluginError> {
+        range(&self.agent, url, start, end)
+    }
+
+    /// Exact size from `Content-Range: bytes 0-0/<total>`.
+    pub(crate) fn probe_size(&self, url: &str) -> Result<Option<u64>, PluginError> {
+        let resp = self.get_range(url, 0, 0)?;
+        if !matches!(resp.status().as_u16(), 200 | 206) {
+            return Err(media_status(resp.status().as_u16()));
+        }
+        Ok(resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit_once('/'))
+            .and_then(|(_, t)| t.trim().parse().ok()))
+    }
+}
+
+pub(crate) fn range(
+    agent: &Agent,
+    url: &str,
+    start: u64,
+    end: u64,
+) -> Result<Response<Body>, PluginError> {
+    agent
+        .get(url)
+        .header("User-Agent", UA)
+        .header("Range", &format!("bytes={start}-{end}"))
+        .call()
+        .map_err(|e| transport(&e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statuses() {
+        assert_eq!(status_error(401, None).code, "auth.unauthorized");
+        assert!(status_error(429, Some(30)).message.contains("30"));
+        assert_eq!(status_error(412, None).status, 409);
+        assert_eq!(media_status(403).code, "upstream.url_expired");
+        assert_eq!(form(&[("a", "b c")]), "a=b+c");
+    }
+}

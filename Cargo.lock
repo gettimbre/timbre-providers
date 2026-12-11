@@ -1697,6 +1697,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "provider-tidal"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "timbre-provider-sdk",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "provider-yandex"
 version = "0.1.0"
 dependencies = [
