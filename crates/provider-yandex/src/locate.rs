@@ -1,0 +1,224 @@
+//! `locate` (direct `http` for `raw` transport, `proxied` for `encraw`) and the
+//! ranged `read` stream that decrypts `encraw` media on the fly.
+
+use crate::client::{YmHttpClient, media_status_err};
+use crate::crypto::EncrawDecryptor;
+use crate::fileinfo::{
+    FileInfoResolver, Resolved, Transport, URL_TTL_MS, geo_blocked, now_ms, removed,
+};
+use crate::model::{Native, YmTrack};
+use serde_json::{Map, Value, json};
+use std::io::Read;
+use std::sync::Arc;
+use timbre_provider_sdk::{DataWriter, PluginError, ResponseOutcome};
+use ureq::Body;
+use ureq::http::Response;
+
+const CHUNK: usize = 16_384;
+
+pub(crate) struct Streamer {
+    pub(crate) client: Arc<YmHttpClient>,
+    pub(crate) resolver: FileInfoResolver,
+}
+
+fn track_id_param(params: &Value) -> Result<String, PluginError> {
+    let raw = params
+        .get("native")
+        .or_else(|| params.get("id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| PluginError::invalid_request("missing track native id"))?;
+    match Native::parse(raw) {
+        Some(Native::Track(id)) => Ok(id),
+        _ => Err(PluginError::invalid_request(format!(
+            "invalid track id `{raw}`"
+        ))),
+    }
+}
+
+/// `available: false` with premium availability means the account lacks Plus;
+/// plain `available: false` is how the catalog hides region-locked tracks.
+pub(crate) fn check_availability(track: &YmTrack) -> Result<(), PluginError> {
+    if track.error.is_some() {
+        return Err(removed("track was removed from the catalog"));
+    }
+    match (track.available, track.available_for_premium_users) {
+        (Some(false), Some(true)) => Err(PluginError::new(
+            "unavailable.preview_only",
+            "track requires a Yandex Plus subscription",
+            false,
+        )
+        .with_status(409)),
+        (Some(false), _) => Err(geo_blocked()),
+        _ => Ok(()),
+    }
+}
+
+impl Streamer {
+    pub(crate) fn locate(&self, params: &Value, token: Option<&str>) -> Result<Value, PluginError> {
+        let track_id = track_id_param(params)?;
+        let pin = params.get("variant").and_then(Value::as_str);
+        let tracks: Vec<YmTrack> = self
+            .client
+            .get_json(&format!("/tracks/{track_id}"), &[], token)
+            .map_err(|e| {
+                if e.status == 404 {
+                    removed("track not found")
+                } else {
+                    e
+                }
+            })?;
+        let track = tracks
+            .into_iter()
+            .next()
+            .ok_or_else(|| removed("track not found"))?;
+        check_availability(&track)?;
+
+        let resolved = self
+            .resolver
+            .resolve(&self.client, &track_id, pin, token, true)?;
+        let mut meta = Map::new();
+        meta.insert("format".into(), json!(resolved.format_id()));
+        meta.insert("mime".into(), json!(resolved.spec.mime));
+        meta.insert("container".into(), json!(resolved.spec.container));
+        meta.insert("codec".into(), json!(resolved.spec.codec));
+        meta.insert("bitrate_kbps".into(), json!(resolved.bitrate_kbps));
+        meta.insert("duration_ms".into(), json!(track.duration_ms));
+        if resolved.spec.codec == "flac" {
+            meta.insert("bit_depth".into(), json!(16));
+            meta.insert("sample_rate".into(), json!(44_100));
+        }
+        match resolved.transport {
+            Transport::Raw => {
+                meta.insert("url".into(), json!(resolved.url));
+                meta.insert("size".into(), json!(resolved.size));
+                meta.insert("variant".into(), json!(resolved.spec.codec_id));
+                let expires = now_ms().saturating_add(URL_TTL_MS);
+                meta.insert("expires_at_ms".into(), json!(expires));
+                Ok(json!({ "http": meta }))
+            }
+            Transport::Encraw(_) => {
+                let size = resolved.size.ok_or_else(|| {
+                    PluginError::new("upstream.size_unknown", "media size unknown", true)
+                        .with_status(502)
+                })?;
+                meta.insert("size".into(), json!(size));
+                Ok(json!({ "proxied": meta }))
+            }
+        }
+    }
+
+    pub(crate) fn read(
+        &self,
+        params: &Value,
+        token: Option<&str>,
+    ) -> Result<ResponseOutcome, PluginError> {
+        let track_id = track_id_param(params)?;
+        let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let want_format = params.get("format").and_then(Value::as_str);
+
+        let mut resolved = self.resolve_for_read(&track_id, want_format, token)?;
+        let size = resolved
+            .size
+            .ok_or_else(|| PluginError::new("upstream.size_unknown", "media size unknown", true))?;
+        if offset > size {
+            return Err(PluginError::invalid_request("offset exceeds track size"));
+        }
+        let len = params
+            .get("len")
+            .and_then(Value::as_u64)
+            .unwrap_or(size - offset)
+            .min(size - offset);
+        if len == 0 {
+            return Ok(ResponseOutcome::stream(None, DataWriter::finish));
+        }
+        let end = offset + len - 1;
+
+        let mut resp = self.client.open_range(&resolved.url, offset, end)?;
+        if matches!(resp.status().as_u16(), 401 | 403 | 410) {
+            self.resolver.invalidate(&track_id, None);
+            resolved = self.resolve_for_read(&track_id, want_format, token)?;
+            resp = self.client.open_range(&resolved.url, offset, end)?;
+        }
+        let skip = match resp.status().as_u16() {
+            206 => 0,
+            200 => offset,
+            other => return Err(media_status_err(other)),
+        };
+        let decryptor = match resolved.transport {
+            Transport::Encraw(key) => Some(EncrawDecryptor::at_offset(&key, offset)),
+            Transport::Raw => None,
+        };
+        Ok(ResponseOutcome::stream(None, move |writer| {
+            pump(resp, skip, len, decryptor, writer)
+        }))
+    }
+
+    fn resolve_for_read(
+        &self,
+        track_id: &str,
+        want_format: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<Resolved, PluginError> {
+        let resolved = self
+            .resolver
+            .resolve(&self.client, track_id, None, token, true)?;
+        match want_format {
+            Some(f) if f != resolved.format_id() => Err(PluginError::new(
+                "format.mismatch",
+                format!("format `{f}` is no longer offered"),
+                false,
+            )
+            .with_status(409)),
+            _ => Ok(resolved),
+        }
+    }
+}
+
+fn pump(
+    resp: Response<Body>,
+    skip: u64,
+    len: u64,
+    mut decryptor: Option<EncrawDecryptor>,
+    mut writer: DataWriter,
+) -> Result<(), PluginError> {
+    let mut reader = resp.into_body().into_reader();
+    if skip > 0 {
+        let skipped = std::io::copy(&mut (&mut reader).take(skip), &mut std::io::sink())
+            .map_err(|e| body_err(&e))?;
+        if skipped < skip {
+            return Err(short_body());
+        }
+    }
+    let mut buf = vec![0_u8; CHUNK];
+    let mut remaining = len;
+    while remaining > 0 {
+        if writer.is_cancelled() {
+            return Err(PluginError::cancelled());
+        }
+        let want = usize::try_from(remaining).unwrap_or(CHUNK).min(CHUNK);
+        let slot = buf
+            .get_mut(..want)
+            .ok_or_else(|| PluginError::internal("chunk bounds"))?;
+        let n = reader.read(slot).map_err(|e| body_err(&e))?;
+        if n == 0 {
+            return Err(short_body());
+        }
+        let piece = slot
+            .get_mut(..n)
+            .ok_or_else(|| PluginError::internal("chunk bounds"))?;
+        if let Some(dec) = decryptor.as_mut() {
+            dec.apply(piece);
+        }
+        writer.write_chunk(piece)?;
+        remaining = remaining.saturating_sub(u64::try_from(n).unwrap_or(remaining));
+    }
+    writer.finish()
+}
+
+fn body_err(err: &std::io::Error) -> PluginError {
+    PluginError::new("upstream.body", format!("media read error: {err}"), true).with_status(502)
+}
+
+fn short_body() -> PluginError {
+    PluginError::new("upstream.short_body", "media body ended early", true).with_status(502)
+}

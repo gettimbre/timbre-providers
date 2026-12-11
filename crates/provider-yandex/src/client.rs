@@ -1,0 +1,349 @@
+//! HTTP client for the Yandex Music API: shared `TIMBRE_PROXY_URL` egress,
+//! token-bucket pacing, `429 Retry-After` backoff, `{"result": ...}` envelope
+//! unwrapping, and ranged media requests for `read`.
+
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use timbre_provider_sdk::PluginError;
+use ureq::http::Response;
+use ureq::{Agent, Body};
+
+const DEFAULT_API_BASE: &str = "https://api.music.yandex.net";
+const DEFAULT_ART_BASE: &str = "https://avatars.yandex.net";
+const DEFAULT_CLIENT_HEADER: &str = "YandexMusicDesktopAppWindows/5.95.0";
+const USER_AGENT: &str = "timbre-provider-yandex";
+
+const BUCKET_CAPACITY: f64 = 10.0;
+const BUCKET_REFILL_PER_SEC: f64 = 5.0;
+const MAX_RATE_LIMIT_RETRIES: u8 = 2;
+const MAX_RETRY_AFTER_SECS: u64 = 5;
+
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+    bypass: bool,
+}
+
+impl TokenBucket {
+    fn take(&mut self) -> Option<Duration> {
+        if self.bypass {
+            return None;
+        }
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * BUCKET_REFILL_PER_SEC).min(BUCKET_CAPACITY);
+        self.last_refill = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            return None;
+        }
+        let need = (1.0 - self.tokens) / BUCKET_REFILL_PER_SEC;
+        self.tokens = 0.0;
+        Some(Duration::from_secs_f64(need.clamp(0.01, 2.0)))
+    }
+}
+
+pub(crate) struct YmHttpClient {
+    api: Agent,
+    media: Agent,
+    api_base: String,
+    art_base: String,
+    client_header: String,
+    sign_key: Option<Vec<u8>>,
+    bucket: Mutex<TokenBucket>,
+}
+
+pub(crate) struct RawResponse {
+    pub(crate) status: u16,
+    pub(crate) body: String,
+}
+
+impl YmHttpClient {
+    pub(crate) fn from_env() -> Result<Self, String> {
+        let proxy = match std::env::var("TIMBRE_PROXY_URL") {
+            Ok(raw) if !raw.trim().is_empty() => Some(
+                ureq::Proxy::new(raw.trim())
+                    .map_err(|err| format!("invalid TIMBRE_PROXY_URL: {err}"))?,
+            ),
+            _ => None,
+        };
+        let api: Agent = Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .http_status_as_error(false)
+            .proxy(proxy.clone())
+            .build()
+            .into();
+        // Media bodies can take minutes to drain under host backpressure.
+        let media: Agent = Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(20)))
+            .http_status_as_error(false)
+            .proxy(proxy)
+            .build()
+            .into();
+        let api_base = env_or("TIMBRE_YM_API_BASE", DEFAULT_API_BASE);
+        let is_loopback =
+            api_base.starts_with("http://127.0.0.1") || api_base.starts_with("http://localhost");
+        Ok(Self {
+            api,
+            media,
+            art_base: env_or("TIMBRE_YM_ART_BASE", DEFAULT_ART_BASE),
+            client_header: env_or("TIMBRE_YM_CLIENT", DEFAULT_CLIENT_HEADER),
+            sign_key: std::env::var("TIMBRE_YM_SIGN_KEY")
+                .ok()
+                .map(|s| s.trim().as_bytes().to_vec())
+                .filter(|k| !k.is_empty()),
+            api_base,
+            bucket: Mutex::new(TokenBucket {
+                tokens: BUCKET_CAPACITY,
+                last_refill: Instant::now(),
+                bypass: is_loopback,
+            }),
+        })
+    }
+
+    pub(crate) fn art_base(&self) -> &str {
+        &self.art_base
+    }
+
+    pub(crate) fn sign_key(&self) -> Option<&[u8]> {
+        self.sign_key.as_deref()
+    }
+
+    pub(crate) fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        token: Option<&str>,
+    ) -> Result<T, PluginError> {
+        let raw = self.get_raw(path, query, token)?;
+        decode_result(raw.status, &raw.body)
+    }
+
+    pub(crate) fn post_form_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: &[(&str, String)],
+        token: Option<&str>,
+    ) -> Result<T, PluginError> {
+        let url = self.api_url(path);
+        let raw = self.with_backoff(|| {
+            let mut req = self
+                .api
+                .post(&url)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/json")
+                .header("X-Yandex-Music-Client", &self.client_header);
+            if let Some(tok) = token {
+                req = req.header("Authorization", &format!("OAuth {tok}"));
+            }
+            req.send_form(form.iter().map(|(k, v)| (*k, v.as_str())))
+        })?;
+        decode_result(raw.status, &raw.body)
+    }
+
+    pub(crate) fn get_raw(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        token: Option<&str>,
+    ) -> Result<RawResponse, PluginError> {
+        let url = self.api_url(path);
+        self.with_backoff(|| {
+            let mut req = self
+                .api
+                .get(&url)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/json")
+                .header("X-Yandex-Music-Client", &self.client_header);
+            for (k, v) in query {
+                req = req.query(*k, v);
+            }
+            if let Some(tok) = token {
+                req = req.header("Authorization", &format!("OAuth {tok}"));
+            }
+            req.call()
+        })
+    }
+
+    /// Open `url` at `[start, end_inclusive]`; the caller handles a `200`
+    /// reply from servers that ignore `Range`.
+    pub(crate) fn open_range(
+        &self,
+        url: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Response<Body>, PluginError> {
+        for attempt in 0_u8..=MAX_RATE_LIMIT_RETRIES {
+            let resp = self
+                .media
+                .get(url)
+                .header("User-Agent", USER_AGENT)
+                .header("Range", &format!("bytes={start}-{end_inclusive}"))
+                .call()
+                .map_err(|e| transport_err(&e))?;
+            if resp.status().as_u16() == 429 && attempt < MAX_RATE_LIMIT_RETRIES {
+                std::thread::sleep(retry_delay(&resp, attempt));
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(rate_limited())
+    }
+
+    /// Exact media size from `Content-Range: bytes 0-0/<total>`.
+    pub(crate) fn probe_size(&self, url: &str) -> Result<Option<u64>, PluginError> {
+        let resp = self.open_range(url, 0, 0)?;
+        let status = resp.status().as_u16();
+        let total = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.rsplit('/').next())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        match status {
+            206 => Ok(total),
+            200 => Ok(resp.body().content_length()),
+            other => Err(media_status_err(other)),
+        }
+    }
+
+    fn api_url(&self, path: &str) -> String {
+        format!("{}{}", self.api_base.trim_end_matches('/'), path)
+    }
+
+    fn with_backoff<F>(&self, send: F) -> Result<RawResponse, PluginError>
+    where
+        F: Fn() -> Result<Response<Body>, ureq::Error>,
+    {
+        for attempt in 0_u8..=MAX_RATE_LIMIT_RETRIES {
+            self.wait_token();
+            let mut resp = send().map_err(|e| transport_err(&e))?;
+            let status = resp.status().as_u16();
+            if status == 429 && attempt < MAX_RATE_LIMIT_RETRIES {
+                std::thread::sleep(retry_delay(&resp, attempt));
+                continue;
+            }
+            let body = resp.body_mut().read_to_string().map_err(|err| {
+                PluginError::new("upstream.body", format!("response read error: {err}"), true)
+                    .with_status(502)
+            })?;
+            return Ok(RawResponse { status, body });
+        }
+        Err(rate_limited())
+    }
+
+    fn wait_token(&self) {
+        let sleep_for = self
+            .bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(dur) = sleep_for {
+            std::thread::sleep(dur);
+        }
+    }
+}
+
+fn retry_delay(resp: &Response<Body>, attempt: u8) -> Duration {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or_else(
+            || Duration::from_millis(250_u64 << u32::from(attempt)),
+            |secs| Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)),
+        )
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_owned())
+}
+
+fn transport_err(err: &ureq::Error) -> PluginError {
+    PluginError::new("upstream.transport", format!("HTTP error: {err}"), true).with_status(502)
+}
+
+fn rate_limited() -> PluginError {
+    PluginError::new("upstream.rate_limited", "upstream returned 429", true).with_status(429)
+}
+
+pub(crate) fn media_status_err(status: u16) -> PluginError {
+    match status {
+        401 | 403 | 410 => PluginError::new(
+            "upstream.media_expired",
+            format!("media URL rejected with HTTP {status}"),
+            true,
+        )
+        .with_status(502),
+        404 => PluginError::not_found("media object not found"),
+        416 => PluginError::invalid_request("requested range not satisfiable"),
+        other => PluginError::new(
+            "upstream.http_error",
+            format!("media host returned HTTP {other}"),
+            other >= 500,
+        )
+        .with_status(502),
+    }
+}
+
+/// Upstream error name from `{"error": {"name": ...}}` or `{"error": "..."}`.
+pub(crate) fn error_name(body: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(body).ok()?;
+    let err = val.get("error")?;
+    err.get("name")
+        .and_then(Value::as_str)
+        .or_else(|| err.as_str())
+        .map(str::to_owned)
+}
+
+pub(crate) fn decode_result<T: DeserializeOwned>(
+    status: u16,
+    body: &str,
+) -> Result<T, PluginError> {
+    match status {
+        200..=299 => {
+            let mut envelope: Value = serde_json::from_str(body).map_err(invalid_json)?;
+            let inner = envelope
+                .get_mut("result")
+                .map(Value::take)
+                .ok_or_else(|| invalid_json("missing `result` envelope"))?;
+            serde_json::from_value(inner).map_err(invalid_json)
+        }
+        400 => Err(PluginError::invalid_request(
+            error_name(body).unwrap_or_else(|| "upstream rejected request".to_owned()),
+        )),
+        401 => Err(PluginError::new(
+            "auth.unauthorized",
+            "Yandex rejected the OAuth token",
+            false,
+        )
+        .with_status(401)),
+        403 => {
+            Err(PluginError::new("auth.forbidden", "Yandex denied access", false).with_status(403))
+        }
+        404 => Err(PluginError::not_found("upstream resource was not found")),
+        429 => Err(rate_limited()),
+        other => Err(PluginError::new(
+            "upstream.http_error",
+            format!("upstream API returned HTTP {other}"),
+            other >= 500,
+        )
+        .with_status(502)),
+    }
+}
+
+fn invalid_json(err: impl std::fmt::Display) -> PluginError {
+    PluginError::new(
+        "upstream.invalid_json",
+        format!("JSON decode error: {err}"),
+        false,
+    )
+    .with_status(502)
+}
