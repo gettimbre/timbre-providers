@@ -96,6 +96,9 @@ from the Timbre server core.
     collection, wishlist and followed artists as `account` items; purchases
     carry download availability flags in `ext`, never download links.
 
+Setting up credentials and `timbre.toml` blocks for each provider:
+[SETUP_PROVIDERS.md](SETUP_PROVIDERS.md).
+
 ## Building & Verifying
 
 ```sh

@@ -42,7 +42,45 @@ fn typed_collections_list_each_kind_as_account() -> Result<(), String> {
             &json!({ "collection_kind": "playlists" }),
         )
         .and_then(ok)?;
-    assert_eq!(natives(&lists), ["pl.likes", "pl.42.1003"]);
+    assert_eq!(
+        natives(&lists),
+        [
+            "pl.likes",
+            "pl.42.1003",
+            "pl.503.9001",
+            "pl.503.9002",
+            "pl.77.3"
+        ]
+    );
+    let items = lists
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        items.get(2).and_then(|v| v.get("title")),
+        Some(&json!("Плейлист дня"))
+    );
+    assert_eq!(
+        items.get(2).and_then(|v| v.get("generated")),
+        Some(&json!("playlistOfTheDay"))
+    );
+    assert_eq!(
+        items.get(4).and_then(|v| v.get("provider_liked")),
+        Some(&json!(true))
+    );
+    server
+        .stats
+        .fail_extra_lists
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let degraded = p
+        .rpc(
+            "collections",
+            Some(&acct),
+            &json!({ "collection_kind": "playlists" }),
+        )
+        .and_then(ok)?;
+    assert_eq!(natives(&degraded), ["pl.likes", "pl.42.1003"]);
     let bad = p.rpc(
         "collections",
         Some(&acct),

@@ -163,6 +163,9 @@ pub(crate) fn route(req: &Req, base: &str, stats: &MockStats) -> Option<Reply> {
             _ => Reply::err(404, "not-found"),
         });
     }
+    if p == "/feed" || p == "/users/42/likes/playlists" {
+        return Some(extra_lists(req, stats));
+    }
     if !p.starts_with("/users/42/") {
         return None;
     }
@@ -185,4 +188,41 @@ pub(crate) fn route(req: &Req, base: &str, stats: &MockStats) -> Option<Reply> {
         }
         _ => None,
     }
+}
+
+fn foreign_list(uid: u64, kind: u64, title: &str) -> Value {
+    json!({
+        "kind": kind,
+        "title": title,
+        "owner": { "uid": uid, "login": format!("user{uid}") },
+        "trackCount": 30,
+        "visibility": "public"
+    })
+}
+
+/// Liked lists of other users and the generated lists from `/feed`.
+fn extra_lists(req: &Req, stats: &MockStats) -> Reply {
+    if !authed(req) {
+        return Reply::err(401, "session-expired");
+    }
+    if stats
+        .fail_extra_lists
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Reply::err(500, "internal-error");
+    }
+    if req.path == "/feed" {
+        return Reply::ok(&json!({
+            "generatedPlaylists": [
+                { "type": "playlistOfTheDay", "ready": true, "data": foreign_list(503, 9001, "Плейлист дня") },
+                { "type": "neverHeard", "ready": true, "data": foreign_list(503, 9002, "Дежавю") },
+                { "type": "missedLikes", "ready": false, "data": foreign_list(503, 9003, "Тайник") },
+                { "type": "recentTracks", "ready": true, "data": foreign_list(503, 9001, "Плейлист дня") }
+            ]
+        }));
+    }
+    Reply::ok(&json!([
+        { "timestamp": "2026-01-01T00:00:00+00:00", "playlist": foreign_list(77, 3, "Friend Mix") },
+        { "timestamp": "2026-01-02T00:00:00+00:00", "playlist": { "kind": 1003, "title": "Synthetic Mix", "owner": { "uid": 42 } } }
+    ]))
 }

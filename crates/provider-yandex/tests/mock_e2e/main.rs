@@ -168,9 +168,10 @@ fn byoc_link_collections_and_order_preserving_hydration() -> Result<(), String> 
 
     let acct = account();
     let cols = plugin
-        .rpc("collections", Some(&acct), &json!({ "limit": 10 }))
+        .rpc("collections", Some(&acct), &json!({ "limit": 2 }))
         .and_then(ok)?;
     assert_eq!(natives(&cols), ["pl.likes", "pl.42.1003"]);
+    assert_eq!(cols.get("total"), Some(&json!(5)));
 
     let likes = plugin
         .rpc(

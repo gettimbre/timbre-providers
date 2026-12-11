@@ -11,6 +11,7 @@ mod library;
 mod locate;
 mod meta;
 mod model;
+mod playlists;
 mod provider;
 mod search;
 mod sign;

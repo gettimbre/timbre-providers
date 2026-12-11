@@ -6,10 +6,7 @@ use crate::model::YmTrackPosition;
 use crate::model::{
     Native, YmAlbum, YmArtist, YmLikes, YmPlaylist, YmStatus, YmTrack, YmTrackShort,
 };
-use crate::wire::{
-    PRIVATE, PUBLIC, album_to_wire, artist_to_wire, likes_collection_wire, playlist_scope,
-    playlist_to_wire, track_to_wire,
-};
+use crate::wire::{PRIVATE, PUBLIC, album_to_wire, artist_to_wire, playlist_scope, track_to_wire};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -127,15 +124,7 @@ pub(crate) fn list_collections(
             )));
         }
     }
-    let playlists: Vec<YmPlaylist> =
-        client.get_json(&format!("/users/{uid}/playlists/list"), &[], Some(token))?;
-    let mut all = Vec::with_capacity(playlists.len() + 1);
-    all.push(likes_collection_wire(None));
-    all.extend(
-        playlists
-            .iter()
-            .filter_map(|pl| playlist_to_wire(pl, client.art_base(), PRIVATE)),
-    );
+    let all = crate::playlists::all_playlists(client, &uid, token)?;
     let total = all.len();
     let items: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
     Ok(page_json(&items, total, offset, limit))

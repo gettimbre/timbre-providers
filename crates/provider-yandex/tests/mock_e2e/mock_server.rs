@@ -30,6 +30,7 @@ pub(crate) struct MockStats {
     pub(crate) media_hits: AtomicUsize,
     pub(crate) rate_limit_hits: AtomicUsize,
     pub(crate) search_pages: AtomicUsize,
+    pub(crate) fail_extra_lists: AtomicBool,
     pub(crate) hits: Mutex<Vec<Hit>>,
 }
 

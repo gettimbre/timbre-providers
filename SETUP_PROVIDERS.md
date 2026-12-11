@@ -1,0 +1,76 @@
+# Provider setup checklist
+
+Each provider is a separate binary that `timbre` launches from
+`[providers.plugins.<id>]` in `timbre.toml`. Every credential below is your
+own: nothing ships in this repository, and nothing here should be committed.
+
+1. Build and print the config blocks:
+   `pwsh -File scripts/print-toml.ps1 -Build`
+2. Paste the blocks you want into `timbre.toml`, fill the `<...>`
+   placeholders (optional keys come commented out), restart `timbre`.
+3. Open Sources in the client, pick the provider and press Link (or just
+   browse if the provider works without an account).
+
+Common options for every block: `proxy_url = "socks5://..."` (becomes
+`TIMBRE_PROXY_URL`), `requires_account = true|false` to override what the
+plugin announces.
+
+## soundcloud
+
+- Works without an account: search, artist and album pages, free streams.
+- `TIMBRE_SC_CLIENT_ID` is optional; without it the plugin discovers the
+  public web client id itself. Set it only if discovery breaks.
+- Link: paste the `oauth_token` from your logged-in soundcloud.com session.
+  Opens likes, followings and Go+ full tracks.
+
+## yandex
+
+- Link: paste your Yandex Music OAuth token. Opens My Wave, likes, own,
+  liked and generated playlists (Плейлист дня, Дежавю, Премьера, Тайник).
+- `TIMBRE_YM_SIGN_KEY`: the `get-file-info` signing key. Without it the
+  catalog works and playback / lyrics answer `config.*` errors.
+- Optional: `TIMBRE_YM_QUALITY` (`lossless` | `hq` | `nq`),
+  `TIMBRE_YM_CLIENT` if the signing key belongs to another client header.
+
+## spotify
+
+- Register an app in the Spotify developer dashboard, add your redirect URI
+  (the one the client opens after login) and your account as a user.
+- `TIMBRE_SPOTIFY_CLIENT_ID`, `TIMBRE_SPOTIFY_REDIRECT_URI` (same value as in
+  the dashboard). PKCE, no secret.
+- Account required. Accounts linked before the library scopes were added
+  need one relink.
+
+## ytm
+
+- Works without an account. Link: paste the `Cookie` request header of a
+  logged-in `music.youtube.com` tab (it must contain `SAPISID`).
+- Playback falls back to `yt-dlp`: put it on `PATH` or set
+  `TIMBRE_YTDLP_BIN`; `TIMBRE_YTM_YTDLP=off` disables it.
+- Optional when YouTube demands it: `TIMBRE_YTM_PO_TOKEN`,
+  `TIMBRE_YTM_VISITOR_DATA`.
+
+## qobuz
+
+- `TIMBRE_QOBUZ_APP_ID` (needed for every call) and
+  `TIMBRE_QOBUZ_APP_SECRET` (needed only for playback; without it the
+  catalog works and playback answers `config.app_secret_missing`).
+- Link: paste the `user_auth_token` of your Qobuz session.
+- Hi-Res needs a subscription that allows it; otherwise the best allowed
+  format is served.
+
+## tidal
+
+- `TIMBRE_TIDAL_CLIENT_ID` (plus `TIMBRE_TIDAL_CLIENT_SECRET` if your client
+  has one). Without it every op answers `config.client_id_missing`.
+- Link is a device flow: the client shows a code and a link, confirm it on
+  the TIDAL page, then press Complete. Tokens refresh on their own.
+- Optional: `TIMBRE_TIDAL_COUNTRY` when the session has no country.
+- Encrypted streams answer `unavailable.drm`.
+
+## bandcamp
+
+- Works without an account: search, album and artist pages, public MP3-128.
+- Link (optional): paste the `identity` cookie of your bandcamp.com session.
+  Opens your purchases, wishlist and followed artists. Downloads are never
+  fetched.
