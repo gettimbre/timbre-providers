@@ -40,6 +40,19 @@ fn release_date(track: &ScTrack) -> Option<&str> {
     .or_else(|| non_empty(track.created_at.as_deref()))
 }
 
+/// `2018-11-30T00:00:00Z` and `2018/11/30 00:00:00 +0000` both become
+/// `2018-11-30`; anything else is dropped.
+fn calendar_date(raw: &str) -> Option<String> {
+    let head = raw.get(..10)?.replace('/', "-");
+    let parts: Vec<&str> = head.split('-').collect();
+    let ok = parts.len() == 3
+        && parts
+            .iter()
+            .zip([4, 2, 2])
+            .all(|(p, n)| p.len() == n && p.bytes().all(|b| b.is_ascii_digit()));
+    ok.then_some(head)
+}
+
 /// Stable credit id for a publisher artist string that has no `SoundCloud` user.
 fn publisher_artist_id(name: &str) -> String {
     let slug: String = name
@@ -136,7 +149,7 @@ pub(crate) fn track_to_wire(track: &ScTrack, art_base: &str, scope: &str) -> Val
         "art_url": art_url,
         "explicit": explicit,
         "year": parse_year(release_date(track)),
-        "release_date": release_date(track),
+        "release_date": release_date(track).and_then(calendar_date),
         "uploader": uploader,
         "delivery": delivery,
         "scope": scope,

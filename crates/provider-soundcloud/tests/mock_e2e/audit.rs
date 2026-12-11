@@ -48,6 +48,7 @@ fn previews_report_full_length_and_publisher_credits() -> Result<(), String> {
         Some(&json!("Big Label Uploads"))
     );
     assert_eq!(label.get("year"), Some(&json!(2018)));
+    assert_eq!(label.get("release_date"), Some(&json!("2018-11-30")));
     assert_eq!(label.get("preview_only"), Some(&json!(false)));
     assert_eq!(label.get("scope"), Some(&json!("public")));
 
