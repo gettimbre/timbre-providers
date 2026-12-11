@@ -30,6 +30,7 @@ pub(crate) fn track_json(id: u64, title: &str, base: &str) -> Value {
         "https://i3.sndcdn.com/artworks-00012345-abcd-large.jpg"
     };
     json!({
+        "kind": "track",
         "id": id,
         "title": title,
         "duration": 180_000,
@@ -41,6 +42,13 @@ pub(crate) fn track_json(id: u64, title: &str, base: &str) -> Value {
         "streamable": true,
         "track_authorization": "auth-tok-fresh",
         "user": { "id": 7, "username": "Demo Artist" },
+        "genre": "Ambient",
+        "tag_list": "drone \"field recording\" ambient",
+        "playback_count": 1_000 + id,
+        "likes_count": 10 + id,
+        "permalink_url": format!("https://soundcloud.invalid/demo/track-{id}"),
+        "description": "Synthetic description",
+        "label_name": "Synthetic Records",
         "media": {
             "transcodings": [
                 {
@@ -259,7 +267,7 @@ pub(crate) fn label_track_json(id: u64, base: &str) -> Value {
     set(
         &mut t,
         "publisher_metadata",
-        json!({ "artist": "Real Performer", "isrc": "QZSYN1900001", "release_date": "2018-11-30T00:00:00Z" }),
+        json!({ "artist": "Real Performer feat. Guest Star", "isrc": "QZSYN1900001", "release_date": "2018-11-30T00:00:00Z", "upc_or_ean": "0600000000017" }),
     );
     t
 }

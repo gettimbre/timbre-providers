@@ -4,7 +4,7 @@
 
 use crate::client::ScHttpClient;
 use crate::expiry::parse_cdn_expiry_ms;
-use crate::model::{ScTrack, ScTranscoding, is_he_aac_mime, parse_track_key};
+use crate::model::{ScTrack, ScTranscoding, is_he_aac_mime, parse_track_key, preset_kbps};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use timbre_provider_sdk::PluginError;
@@ -31,22 +31,6 @@ impl CandidateKind {
         }
     }
 
-    const fn variant_id(self) -> &'static str {
-        match self {
-            Self::HlsAacLc => "hls_aac_160",
-            Self::HlsMp3 => "hls_mp3_128",
-            Self::ProgressiveMp3 => "prog_mp3_128",
-        }
-    }
-
-    const fn format_id(self) -> &'static str {
-        match self {
-            Self::HlsAacLc => "aac_hls_160",
-            Self::HlsMp3 => "mp3_hls_128",
-            Self::ProgressiveMp3 => "mp3_prog_128",
-        }
-    }
-
     const fn mime(self) -> &'static str {
         match self {
             Self::HlsAacLc => "audio/mp4",
@@ -68,10 +52,36 @@ impl CandidateKind {
         }
     }
 
-    const fn bitrate_kbps(self) -> u32 {
+    const fn default_kbps(self) -> u32 {
         match self {
             Self::HlsAacLc => 160,
             Self::HlsMp3 | Self::ProgressiveMp3 => 128,
+        }
+    }
+}
+
+/// One playable transcoding with the bitrate its preset declares.
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    kind: CandidateKind,
+    kbps: u32,
+    tc: &'a ScTranscoding,
+}
+
+impl Candidate<'_> {
+    fn variant_id(&self) -> String {
+        match self.kind {
+            CandidateKind::HlsAacLc => format!("hls_aac_{}", self.kbps),
+            CandidateKind::HlsMp3 => format!("hls_mp3_{}", self.kbps),
+            CandidateKind::ProgressiveMp3 => format!("prog_mp3_{}", self.kbps),
+        }
+    }
+
+    fn format_id(&self) -> String {
+        match self.kind {
+            CandidateKind::HlsAacLc => format!("aac_hls_{}", self.kbps),
+            CandidateKind::HlsMp3 => format!("mp3_hls_{}", self.kbps),
+            CandidateKind::ProgressiveMp3 => format!("mp3_prog_{}", self.kbps),
         }
     }
 }
@@ -99,9 +109,10 @@ pub(crate) fn handle_locate(
         client.get_api_json(&format!("/tracks/{}", key.id), &query, oauth_token)?;
     check_track_availability(&track)?;
 
-    let (kind, transcoding) = select_transcoding(&track, variant_pin)?;
+    let pick = select_transcoding(&track, variant_pin)?;
+    let kind = pick.kind;
     let resolve_url = build_media_resolve_url(
-        &transcoding.url,
+        &pick.tc.url,
         track.track_authorization.as_deref(),
         key.secret_token
             .as_deref()
@@ -124,12 +135,12 @@ pub(crate) fn handle_locate(
         CandidateKind::HlsAacLc | CandidateKind::HlsMp3 => Ok(json!({
             "hls": {
                 "manifest_url": resolved.url,
-                "format": kind.format_id(),
-                "variant": kind.variant_id(),
+                "format": pick.format_id(),
+                "variant": pick.variant_id(),
                 "mime": kind.mime(),
                 "container": kind.container(),
                 "codec": kind.codec(),
-                "bitrate_kbps": kind.bitrate_kbps(),
+                "bitrate_kbps": pick.kbps,
                 "duration_ms": duration_ms,
                 "seekable": true,
                 "expires_at_ms": expires_at_ms
@@ -138,12 +149,12 @@ pub(crate) fn handle_locate(
         CandidateKind::ProgressiveMp3 => Ok(json!({
             "http": {
                 "url": resolved.url,
-                "format": kind.format_id(),
-                "variant": kind.variant_id(),
+                "format": pick.format_id(),
+                "variant": pick.variant_id(),
                 "mime": kind.mime(),
                 "container": kind.container(),
                 "codec": kind.codec(),
-                "bitrate_kbps": kind.bitrate_kbps(),
+                "bitrate_kbps": pick.kbps,
                 "duration_ms": duration_ms,
                 "expires_at_ms": expires_at_ms
             }
@@ -180,10 +191,10 @@ fn check_track_availability(track: &ScTrack) -> Result<(), PluginError> {
 fn select_transcoding<'a>(
     track: &'a ScTrack,
     variant_pin: Option<&str>,
-) -> Result<(CandidateKind, &'a ScTranscoding), PluginError> {
+) -> Result<Candidate<'a>, PluginError> {
     let mut saw_encrypted = false;
     let mut saw_snipped = false;
-    let mut candidates: Vec<(CandidateKind, &'a ScTranscoding)> = Vec::new();
+    let mut candidates: Vec<Candidate<'a>> = Vec::new();
 
     for tc in &track.media.transcodings {
         if tc.url.is_empty() {
@@ -198,16 +209,17 @@ fn select_transcoding<'a>(
             continue;
         }
         if let Some(kind) = classify_transcoding(tc) {
-            candidates.push((kind, tc));
+            let kbps = preset_kbps(&tc.preset).unwrap_or_else(|| kind.default_kbps());
+            candidates.push(Candidate { kind, kbps, tc });
         }
     }
 
-    candidates.sort_by_key(|(kind, _)| kind.rank());
+    candidates.sort_by_key(|c| (c.kind.rank(), std::cmp::Reverse(c.kbps)));
 
     if let Some(pin) = variant_pin {
         return candidates
             .into_iter()
-            .find(|(kind, _)| kind.variant_id() == pin)
+            .find(|c| c.variant_id() == pin)
             .ok_or_else(|| {
                 PluginError::new(
                     "format.mismatch",

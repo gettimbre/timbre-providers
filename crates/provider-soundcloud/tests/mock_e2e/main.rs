@@ -2,6 +2,9 @@
 //! `provider-soundcloud` (zero copyrighted URLs or external network access).
 
 mod audit;
+mod conformance;
+mod discovery;
+mod discovery_mock;
 mod fixtures;
 mod ipc;
 mod mock_server;
@@ -9,9 +12,6 @@ mod mock_server;
 use ipc::PluginHarness;
 use mock_server::{MockScServer, PRIVATE_SECRET, VALID_OAUTH_TOKEN};
 use serde_json::{Value, json};
-use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::Ordering;
 use timbre_provider_sdk::AccountContext;
 
@@ -42,7 +42,7 @@ fn search_fetch_art_and_stub_playlist_hydration() -> Result<(), String> {
         .rpc(
             "search",
             None,
-            &json!({ "query": "ambient", "limit": 10, "offset": 0 }),
+            &json!({ "query": "ambient", "kinds": ["track"], "limit": 10, "offset": 0 }),
         )?
         .map_err(|e| format!("search err: {e}"))?;
     let items = search
@@ -65,9 +65,9 @@ fn search_fetch_art_and_stub_playlist_hydration() -> Result<(), String> {
         Some("https://i1.sndcdn.com/artworks-00012345-abcd-t500x500.jpg")
     );
 
-    // Track 102 uses default_avatar_large.png -> art_key must be null.
+    // Track 102 uses default_avatar_large.png -> no art_key.
     let second = items.get(1).ok_or_else(|| "missing item 1".to_owned())?;
-    assert_eq!(second.get("art_key"), Some(&Value::Null));
+    assert_eq!(second.get("art_key"), None);
 
     // art.url resolves safe keys and rejects traversal.
     let art_ok = plugin
@@ -311,81 +311,4 @@ fn byoc_link_collections_and_mixed_likes() -> Result<(), String> {
         .ok_or_else(|| "missing likes".to_owned())?;
     assert_eq!(like_tracks.len(), 5);
     Ok(())
-}
-
-#[test]
-fn passes_timbre_plugin_conformance_cli() -> Result<(), String> {
-    let Some(conformance_bin) = locate_conformance_binary() else {
-        return Err(
-            "timbre-plugin-conformance binary not found (build plugin-sdk or set TIMBRE_CONFORMANCE_BIN)"
-                .to_owned(),
-        );
-    };
-    let server = MockScServer::start()?;
-    let base = server.base_url();
-    let tmp = std::env::temp_dir().join(format!("sc-conformance-{}", std::process::id()));
-    let _ = fs::create_dir_all(&tmp);
-    let fixtures_path = tmp.join("fixtures.json");
-    let account_path = tmp.join("account.json");
-    fs::write(
-        &fixtures_path,
-        json!({
-            "queries": ["ambient"],
-            "track_ids": ["t.101", "t.102", "t.103", "t.104", "t.105", "t.106"],
-            "collection_ids": ["pl.501", "pl.likes"]
-        })
-        .to_string(),
-    )
-    .map_err(|e| format!("write fixtures: {e}"))?;
-    fs::write(
-        &account_path,
-        serde_json::to_string(&demo_account()).map_err(|e| format!("encode acct: {e}"))?,
-    )
-    .map_err(|e| format!("write account: {e}"))?;
-
-    let output = Command::new(&conformance_bin)
-        .arg("--mock-network")
-        .arg("--env")
-        .arg(format!("TIMBRE_SC_API_BASE={base}"))
-        .arg("--env")
-        .arg(format!("TIMBRE_SC_WEB_BASE={base}"))
-        .arg("--env")
-        .arg("TIMBRE_SC_ART_BASE=https://i1.sndcdn.com")
-        .arg("--fixtures")
-        .arg(&fixtures_path)
-        .arg("--account-file")
-        .arg(&account_path)
-        .arg("--format")
-        .arg("json")
-        .arg(env!("CARGO_BIN_EXE_provider-soundcloud"))
-        .output()
-        .map_err(|e| format!("run conformance: {e}"))?;
-    let _ = fs::remove_dir_all(&tmp);
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "conformance failed (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        output.status.code()
-    );
-    let report: Value =
-        serde_json::from_str(&stdout).map_err(|e| format!("parse report: {e}\n{stdout}"))?;
-    assert_eq!(report.get("failed").and_then(Value::as_u64), Some(0));
-    assert!(report.get("passed").and_then(Value::as_u64).unwrap_or(0) >= 10);
-    Ok(())
-}
-
-fn locate_conformance_binary() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("TIMBRE_CONFORMANCE_BIN") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    let exe = format!("timbre-plugin-conformance{}", std::env::consts::EXE_SUFFIX);
-    let sibling = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../timbre/plugin-sdk/target/debug")
-        .join(exe);
-    sibling.is_file().then_some(sibling)
 }

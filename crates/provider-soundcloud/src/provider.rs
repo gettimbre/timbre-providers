@@ -2,14 +2,27 @@
 //! `collections`, `collection_items`, `locate`, BYOC `TokenPrompt`, `art.url`).
 
 use crate::client::ScHttpClient;
-use crate::fetch::{fetch_tracks_batched, handle_fetch};
-use crate::likes::{LikesCursors, likes_page};
+use crate::discovery::{album, artist, related, set_tracks};
+use crate::fetch::handle_fetch;
+use crate::likes::{AccountList, LikesCursors, likes_page};
 use crate::locate::handle_locate;
 use crate::model::{
     CollectionKey, ScCollectionResp, ScPlaylist, ScTrack, ScUser, parse_collection_key,
     resolve_art_url,
 };
-use crate::wire::{PRIVATE, likes_collection_wire, playlist_to_wire, track_scope, track_to_wire};
+use crate::search::search;
+use crate::wire::{PRIVATE, likes_collection_wire, playlist_to_wire};
+
+fn require(token: Option<&str>, what: &str) -> Result<String, PluginError> {
+    token.map(str::to_owned).ok_or_else(|| {
+        PluginError::new(
+            "auth.required",
+            format!("link a SoundCloud OAuth token to {what}"),
+            false,
+        )
+        .with_status(401)
+    })
+}
 use serde_json::{Value, json};
 use timbre_provider_sdk::{
     AuthKind, Capability, Delivery, PROTOCOL_VERSION, PluginError, PluginHello, ProviderHandler,
@@ -29,67 +42,27 @@ impl SoundCloudProvider {
         })
     }
 
-    fn handle_search(
-        &self,
-        params: &Value,
-        oauth_token: Option<&str>,
-    ) -> Result<ResponseOutcome, PluginError> {
-        let query = params
-            .get("query")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if query.is_empty() {
-            return Ok(ResponseOutcome::json(json!({
-                "items": [], "total": 0, "has_more": false, "degraded": null
-            })));
-        }
-        let limit = params
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(20)
-            .clamp(1, 50)
-            .to_string();
-        let offset = params
-            .get("offset")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .to_string();
-        let resp: ScCollectionResp<ScTrack> = self.client.get_api_json(
-            "/search/tracks",
-            &[
-                ("q", query),
-                ("limit", &limit),
-                ("offset", &offset),
-                ("linked_partitioning", "1"),
-            ],
-            oauth_token,
-        )?;
-        let items: Vec<Value> = resp
-            .collection
-            .iter()
-            .map(|t| track_to_wire(t, self.client.art_base(), track_scope(t)))
-            .collect();
-        Ok(ResponseOutcome::json(json!({
-            "items": items,
-            "total": resp.total_results,
-            "has_more": resp.next_href.is_some(),
-            "degraded": null
-        })))
-    }
-
     fn handle_collections(
         &self,
         params: &Value,
         oauth_token: Option<&str>,
     ) -> Result<ResponseOutcome, PluginError> {
-        let Some(token) = oauth_token else {
-            return Err(PluginError::new(
-                "auth.required",
-                "link a SoundCloud OAuth token to browse your playlists and likes",
-                false,
-            )
-            .with_status(401));
+        let token = require(oauth_token, "browse your library")?;
+        let token = token.as_str();
+        let list = match params
+            .get("collection_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("playlists")
+        {
+            "playlists" => None,
+            "liked_tracks" => Some(AccountList::LikedTracks),
+            "saved_albums" => Some(AccountList::LikedSets),
+            "followed_artists" => Some(AccountList::Followings),
+            other => {
+                return Err(PluginError::invalid_request(format!(
+                    "unknown collection kind `{other}`"
+                )));
+            }
         };
         let me: ScUser = self.client.get_api_json("/me", &[], Some(token))?;
         let limit = params
@@ -98,6 +71,21 @@ impl SoundCloudProvider {
             .unwrap_or(25)
             .clamp(1, 50);
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(list) = list {
+            let (offset, limit) = (
+                usize::try_from(offset).unwrap_or(usize::MAX),
+                usize::try_from(limit).unwrap_or(50),
+            );
+            return likes_page(
+                &self.client,
+                &self.likes,
+                list,
+                (me.id, token),
+                offset,
+                limit,
+            )
+            .map(ResponseOutcome::json);
+        }
 
         let resp: ScCollectionResp<ScPlaylist> = self.client.get_api_json(
             &format!("/users/{}/playlists", me.id),
@@ -143,60 +131,40 @@ impl SoundCloudProvider {
 
         match key {
             CollectionKey::Likes => {
-                let Some(token) = oauth_token else {
-                    return Err(PluginError::new(
-                        "auth.required",
-                        "link a SoundCloud OAuth token to read likes",
-                        false,
-                    )
-                    .with_status(401));
-                };
-                let me: ScUser = self.client.get_api_json("/me", &[], Some(token))?;
-                likes_page(&self.client, &self.likes, me.id, token, offset, limit)
-                    .map(ResponseOutcome::json)
+                let token = require(oauth_token, "read likes")?;
+                let me: ScUser = self.client.get_api_json("/me", &[], Some(&token))?;
+                likes_page(
+                    &self.client,
+                    &self.likes,
+                    AccountList::LikedTracks,
+                    (me.id, &token),
+                    offset,
+                    limit,
+                )
+                .map(ResponseOutcome::json)
             }
             CollectionKey::Playlist { id, secret_token } => {
-                let mut q = Vec::new();
-                if let Some(sec) = secret_token.as_deref() {
-                    q.push(("secret_token", sec));
-                }
+                let q: Vec<(&str, &str)> = secret_token
+                    .as_deref()
+                    .map(|s| ("secret_token", s))
+                    .into_iter()
+                    .collect();
                 let pl: ScPlaylist =
                     self.client
                         .get_api_json(&format!("/playlists/{id}"), &q, oauth_token)?;
                 let total = pl.tracks.len();
                 let private_list = pl.is_private();
-                let scope_of = |t: &ScTrack| {
-                    if private_list {
-                        PRIVATE
-                    } else {
-                        track_scope(t)
-                    }
-                };
-                let page_slice: Vec<ScTrack> =
-                    pl.tracks.into_iter().skip(offset).take(limit).collect();
-                let stub_ids: Vec<u64> = page_slice
-                    .iter()
-                    .filter(|t| t.is_stub())
-                    .map(|t| t.id)
-                    .collect();
-                let hydrated = fetch_tracks_batched(&self.client, &stub_ids, oauth_token)?;
-                let mut items = Vec::with_capacity(page_slice.len());
-                for entry in page_slice {
-                    if !entry.is_stub() {
-                        items.push(track_to_wire(
-                            &entry,
-                            self.client.art_base(),
-                            scope_of(&entry),
-                        ));
-                    } else if let Some(full) = hydrated.get(&entry.id) {
-                        items.push(track_to_wire(full, self.client.art_base(), scope_of(full)));
+                let page: Vec<ScTrack> = pl.tracks.into_iter().skip(offset).take(limit).collect();
+                let mut items = set_tracks(&self.client, &page, oauth_token, private_list)?;
+                for item in &mut items {
+                    if let Some(m) = item.as_object_mut() {
+                        m.remove("track_number");
                     }
                 }
-                let has_more = offset.saturating_add(limit) < total;
                 Ok(ResponseOutcome::json(json!({
                     "items": items,
                     "total": total,
-                    "has_more": has_more
+                    "has_more": offset.saturating_add(limit) < total
                 })))
             }
         }
@@ -252,6 +220,10 @@ impl ProviderHandler for SoundCloudProvider {
                 Capability::Fetch,
                 Capability::Collections,
                 Capability::Locate,
+                Capability::Album,
+                Capability::Artist,
+                Capability::Related,
+                Capability::TypedCollections,
             ],
             fetch_hosts: vec!["*.sndcdn.com".to_owned(), "*.soundcloud.cloud".to_owned()],
             account_optional: true,
@@ -269,10 +241,13 @@ impl ProviderHandler for SoundCloudProvider {
             .map(|a| a.credential.as_str())
             .filter(|s| !s.is_empty());
         match req.op.as_str() {
-            "search" => self.handle_search(&req.params, oauth),
+            "search" => search(&self.client, &req.params, oauth).map(ResponseOutcome::json),
             "fetch" => handle_fetch(&self.client, &req.params, oauth),
             "collections" => self.handle_collections(&req.params, oauth),
             "collection_items" => self.handle_collection_items(&req.params, oauth),
+            "album" => album(&self.client, &req.params, oauth).map(ResponseOutcome::json),
+            "artist" => artist(&self.client, &req.params, oauth).map(ResponseOutcome::json),
+            "related" => related(&self.client, &req.params, oauth).map(ResponseOutcome::json),
             "locate" => handle_locate(&self.client, &req.params, oauth).map(ResponseOutcome::json),
             "account.begin_link" => Ok(ResponseOutcome::json(json!({
                 "kind": "token_prompt",

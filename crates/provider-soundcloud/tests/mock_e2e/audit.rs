@@ -30,8 +30,11 @@ fn previews_report_full_length_and_publisher_credits() -> Result<(), String> {
     let list = items(&found);
     let snip = list.first().ok_or("no snip track")?;
     assert_eq!(snip.get("duration_ms"), Some(&json!(245_000)));
-    assert_eq!(snip.get("preview_only"), Some(&json!(true)));
-    assert_eq!(snip.get("preview_duration_ms"), Some(&json!(30_000)));
+    assert_eq!(
+        snip.get("preview"),
+        Some(&json!({ "is_preview": true, "full_duration_ms": 245_000 }))
+    );
+    assert_eq!(snip.get("formats"), Some(&json!([])));
     assert_eq!(snip.get("playable_formats"), Some(&json!([])));
 
     let label = list.get(1).ok_or("no label track")?;
@@ -49,7 +52,13 @@ fn previews_report_full_length_and_publisher_credits() -> Result<(), String> {
     );
     assert_eq!(label.get("year"), Some(&json!(2018)));
     assert_eq!(label.get("release_date"), Some(&json!("2018-11-30")));
-    assert_eq!(label.get("preview_only"), Some(&json!(false)));
+    assert_eq!(label.pointer("/preview/is_preview"), Some(&json!(false)));
+    assert_eq!(label.pointer("/artists/0/role"), Some(&json!("main")));
+    assert_eq!(
+        label.pointer("/artists/1"),
+        Some(&json!({ "id": "soundcloud~a.guest-star", "name": "Guest Star", "role": "featured" }))
+    );
+    assert_eq!(label.get("upc"), Some(&json!("0600000000017")));
     assert_eq!(label.get("scope"), Some(&json!("public")));
 
     let loc = plugin.rpc("locate", None, &json!({ "native": "t.104" }))?;

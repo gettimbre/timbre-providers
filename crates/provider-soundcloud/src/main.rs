@@ -3,12 +3,15 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod discovery;
 mod expiry;
 mod fetch;
 mod likes;
 mod locate;
+mod meta;
 mod model;
 mod provider;
+mod search;
 mod wire;
 
 use provider::SoundCloudProvider;

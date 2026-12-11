@@ -11,6 +11,14 @@ pub(crate) struct ScUser {
     pub(crate) username: String,
     #[serde(default)]
     pub(crate) avatar_url: Option<String>,
+    #[serde(default)]
+    pub(crate) full_name: Option<String>,
+    #[serde(default)]
+    pub(crate) permalink_url: Option<String>,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
+    #[serde(default)]
+    pub(crate) followers_count: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -50,6 +58,29 @@ pub(crate) struct ScPublisherMeta {
     pub(crate) artist: Option<String>,
     #[serde(default)]
     pub(crate) release_date: Option<String>,
+    #[serde(default)]
+    pub(crate) upc_or_ean: Option<String>,
+}
+
+/// Catalog fields shared by tracks and sets.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct ScExtra {
+    #[serde(default)]
+    pub(crate) genre: Option<String>,
+    #[serde(default)]
+    pub(crate) tag_list: Option<String>,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
+    #[serde(default)]
+    pub(crate) permalink_url: Option<String>,
+    #[serde(default)]
+    pub(crate) likes_count: Option<u64>,
+    #[serde(default)]
+    pub(crate) playback_count: Option<u64>,
+    #[serde(default)]
+    pub(crate) label_name: Option<String>,
+    #[serde(default)]
+    pub(crate) bpm: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -87,6 +118,8 @@ pub(crate) struct ScTrack {
     pub(crate) sharing: Option<String>,
     #[serde(default)]
     pub(crate) publisher_metadata: Option<ScPublisherMeta>,
+    #[serde(flatten)]
+    pub(crate) extra: ScExtra,
 }
 
 impl ScTrack {
@@ -141,6 +174,14 @@ pub(crate) struct ScPlaylist {
     pub(crate) display_date: Option<String>,
     #[serde(default)]
     pub(crate) sharing: Option<String>,
+    #[serde(default)]
+    pub(crate) set_type: Option<String>,
+    #[serde(default)]
+    pub(crate) track_count: Option<u64>,
+    #[serde(default)]
+    pub(crate) published_at: Option<String>,
+    #[serde(flatten)]
+    pub(crate) extra: ScExtra,
 }
 
 impl ScPlaylist {
@@ -163,6 +204,8 @@ pub(crate) struct ScCollectionResp<T> {
 pub(crate) struct ScLikeEntry {
     #[serde(default)]
     pub(crate) track: Option<ScTrack>,
+    #[serde(default)]
+    pub(crate) playlist: Option<ScPlaylist>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,6 +350,12 @@ pub(crate) fn resolve_art_url(art_base: &str, art_key: &str) -> Option<String> {
         "{}/{clean}-t500x500.jpg",
         art_base.trim_end_matches('/')
     ))
+}
+
+/// `aac_160k` -> 160, `aac_96k` -> 96; presets like `mp3_0_1` carry no rate.
+pub(crate) fn preset_kbps(preset: &str) -> Option<u32> {
+    let tail = preset.rsplit('_').next()?.strip_suffix('k')?;
+    tail.parse().ok().filter(|k| (8..=1024).contains(k))
 }
 
 pub(crate) fn is_he_aac_mime(mime_lower: &str) -> bool {

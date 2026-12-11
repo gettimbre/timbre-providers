@@ -160,7 +160,11 @@ fn route(
             )
         }
         "/search/tracks" => route_search(query, base, stats),
-        "/tracks" => route_tracks_batch(query, base, stats),
+        "/search" => match query.get("q").map(String::as_str) {
+            Some("audit" | "rate_limit" | "real performer") => route_search(query, base, stats),
+            _ => crate::discovery_mock::mixed_search(base),
+        },
+        "/tracks" => crate::discovery_mock::route_tracks_batch(query, base, stats),
         "/me" => route_me(auth),
         "/users/42/playlists" => route_user_playlists(auth, base),
         "/users/42/likes" => route_user_likes(auth, query, base),
@@ -176,9 +180,14 @@ fn route(
                 private_playlist_json(base).to_string(),
             )
         }
+        p if p.starts_with("/tracks/") && p.ends_with("/related") => {
+            crate::discovery_mock::route(p, query, auth, base)
+                .unwrap_or_else(|| (404, "application/json", None, "{}".to_owned()))
+        }
         p if p.starts_with("/tracks/") => route_single_track(p, query, base, stats),
         p if p.starts_with("/media/") => route_media(p, query),
-        _ => (404, "application/json", None, "{}".to_owned()),
+        p => crate::discovery_mock::route(p, query, auth, base)
+            .unwrap_or_else(|| (404, "application/json", None, "{}".to_owned())),
     }
 }
 
@@ -201,6 +210,9 @@ fn route_search(
             "{}".to_owned(),
         );
     }
+    if q == "real performer" {
+        return crate::discovery_mock::label_search(base);
+    }
     if q == "audit" {
         let body = json!({
             "collection": [snip_track_json(110, base), label_track_json(109, base)],
@@ -220,24 +232,6 @@ fn route_search(
     })
     .to_string();
     (200, "application/json", None, body)
-}
-
-fn route_tracks_batch(
-    query: &HashMap<String, String>,
-    base: &str,
-    stats: &MockStats,
-) -> (u16, &'static str, Option<&'static str>, String) {
-    stats.batch_fetches.fetch_add(1, Ordering::Relaxed);
-    let ids = query.get("ids").map_or("", String::as_str);
-    let mut out = Vec::new();
-    for raw in ids.split(',').filter(|s| !s.is_empty()) {
-        if let Ok(id) = raw.parse::<u64>()
-            && id != 9999
-        {
-            out.push(track_json(id, &format!("Hydrated Track {id}"), base));
-        }
-    }
-    (200, "application/json", None, Value::Array(out).to_string())
 }
 
 fn route_single_track(
@@ -276,6 +270,7 @@ fn route_single_track(
         105 => policy_track_json(105, "BLOCK", "blocked"),
         106 => encrypted_only_track_json(106, base),
         108 => track_json(108, "Rotated ClientId Track", base),
+        112 => crate::discovery_mock::aac96_only_json(112, base),
         _ => return (404, "application/json", None, "{}".to_owned()),
     };
     (200, "application/json", None, val.to_string())
