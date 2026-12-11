@@ -1656,6 +1656,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "provider-bandcamp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "timbre-provider-sdk",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "provider-qobuz"
 version = "0.1.0"
 dependencies = [

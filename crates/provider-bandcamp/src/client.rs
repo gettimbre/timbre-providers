@@ -1,0 +1,205 @@
+//! Bandcamp transport: public pages and JSON APIs, optional `identity`
+//! cookie, artist subdomains through a site template, `429 Retry-After`
+//! backoff, closed status mapping and ranged media reads over one egress.
+
+use serde_json::Value;
+use std::time::Duration;
+use timbre_provider_sdk::PluginError;
+use ureq::http::Response;
+use ureq::{Agent, Body};
+
+const MAX_RETRY_SLEEP_SECS: u64 = 5;
+const UA: &str = "timbre-provider-bandcamp";
+
+fn env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) struct Config {
+    pub(crate) base: String,
+    pub(crate) site_template: String,
+    pub(crate) proxy: Option<String>,
+    pub(crate) proxied: bool,
+}
+
+impl Config {
+    pub(crate) fn from_env() -> Self {
+        let proxy = env("TIMBRE_PROXY_URL");
+        let proxied = match env("TIMBRE_BANDCAMP_DELIVERY").as_deref() {
+            Some("proxied") => true,
+            Some("http") => false,
+            _ => proxy.is_some(),
+        };
+        let base = env("TIMBRE_BANDCAMP_BASE").unwrap_or_else(|| "https://bandcamp.com".to_owned());
+        let site_template = env("TIMBRE_BANDCAMP_SITE_TEMPLATE")
+            .unwrap_or_else(|| "https://{sub}.bandcamp.com".to_owned())
+            .replace("{base}", &base);
+        Self {
+            base,
+            site_template,
+            proxy,
+            proxied,
+        }
+    }
+}
+
+pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
+    match status {
+        401 | 403 => PluginError::new(
+            "auth.unauthorized",
+            "Bandcamp rejected the identity cookie; link the account again",
+            false,
+        )
+        .with_status(401),
+        404 | 410 => {
+            PluginError::new("not_found", "Bandcamp has no such page", false).with_status(404)
+        }
+        429 => PluginError::new(
+            "upstream.rate_limited",
+            format!("rate limited; retry after {}s", retry_after.unwrap_or(60)),
+            true,
+        )
+        .with_status(429),
+        s => PluginError::new("upstream.http", format!("Bandcamp returned {s}"), s >= 500)
+            .with_status(502),
+    }
+}
+
+pub(crate) fn transport(err: &ureq::Error) -> PluginError {
+    PluginError::new("upstream.transport", format!("HTTP error: {err}"), true).with_status(502)
+}
+
+fn retry_after(resp: &Response<Body>) -> Option<u64> {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse().ok())
+}
+
+pub(crate) fn media_status(status: u16) -> PluginError {
+    match status {
+        401 | 403 | 410 => {
+            PluginError::new("upstream.url_expired", "stream URL expired", true).with_status(410)
+        }
+        404 => PluginError::new("unavailable.removed", "stream is gone", false).with_status(409),
+        s => PluginError::new("upstream.media", format!("media host returned {s}"), true)
+            .with_status(502),
+    }
+}
+
+pub(crate) struct BcClient {
+    agent: Agent,
+    pub(crate) cfg: Config,
+}
+
+impl BcClient {
+    pub(crate) fn new(cfg: Config) -> Result<Self, String> {
+        let mut builder = Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(25)))
+            .http_status_as_error(false);
+        if let Some(p) = cfg.proxy.as_deref() {
+            let proxy =
+                ureq::Proxy::new(p).map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?;
+            builder = builder.proxy(Some(proxy));
+        }
+        Ok(Self {
+            agent: builder.build().into(),
+            cfg,
+        })
+    }
+
+    /// Absolute URL of `path` on the artist or label site `sub`.
+    pub(crate) fn site(&self, sub: &str, path: &str) -> String {
+        format!("{}{path}", self.cfg.site_template.replace("{sub}", sub))
+    }
+
+    fn send(
+        &self,
+        url: &str,
+        body: Option<&Value>,
+        cookie: Option<&str>,
+    ) -> Result<String, PluginError> {
+        for attempt in 0..3_u8 {
+            let cookie_header = cookie.map(|c| format!("identity={c}"));
+            let mut resp = if let Some(b) = body {
+                let mut req = self
+                    .agent
+                    .post(url)
+                    .header("User-Agent", UA)
+                    .header("Content-Type", "application/json");
+                if let Some(h) = cookie_header.as_deref() {
+                    req = req.header("Cookie", h);
+                }
+                req.send(b.to_string().as_str())
+            } else {
+                let mut req = self.agent.get(url).header("User-Agent", UA);
+                if let Some(h) = cookie_header.as_deref() {
+                    req = req.header("Cookie", h);
+                }
+                req.call()
+            }
+            .map_err(|e| transport(&e))?;
+            let status = resp.status().as_u16();
+            if status == 429 {
+                let wait = retry_after(&resp);
+                if attempt < 2 && wait.is_some_and(|s| s <= MAX_RETRY_SLEEP_SECS) {
+                    std::thread::sleep(Duration::from_secs(wait.unwrap_or(0)));
+                    continue;
+                }
+                return Err(status_error(429, wait));
+            }
+            if !(200..300).contains(&status) {
+                return Err(status_error(status, None));
+            }
+            return resp.body_mut().read_to_string().map_err(|e| transport(&e));
+        }
+        Err(status_error(429, None))
+    }
+
+    pub(crate) fn page(&self, url: &str) -> Result<String, PluginError> {
+        self.send(url, None, None)
+    }
+
+    pub(crate) fn api(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        cookie: Option<&str>,
+    ) -> Result<Value, PluginError> {
+        let text = self.send(&format!("{}{path}", self.cfg.base), body, cookie)?;
+        serde_json::from_str(&text).map_err(|_| {
+            PluginError::new("upstream.decode", "Bandcamp returned non-JSON", true).with_status(502)
+        })
+    }
+
+    pub(crate) fn get_range(
+        &self,
+        url: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Response<Body>, PluginError> {
+        self.agent
+            .get(url)
+            .header("User-Agent", UA)
+            .header("Range", &format!("bytes={start}-{end}"))
+            .call()
+            .map_err(|e| transport(&e))
+    }
+
+    /// Exact size from `Content-Range: bytes 0-0/<total>`.
+    pub(crate) fn probe_size(&self, url: &str) -> Result<Option<u64>, PluginError> {
+        let resp = self.get_range(url, 0, 0)?;
+        if !matches!(resp.status().as_u16(), 200 | 206) {
+            return Err(media_status(resp.status().as_u16()));
+        }
+        Ok(resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit_once('/'))
+            .and_then(|(_, t)| t.trim().parse().ok()))
+    }
+}

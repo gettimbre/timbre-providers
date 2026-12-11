@@ -89,10 +89,17 @@ from the Timbre server core.
     loudness, BPM, musical key, ISRC and explicit flags.
   - `playbackinfo` BTS and single-file DASH as `http` locators, segmented DASH
     through `proxied` reads, `unavailable.drm` for any encrypted stream.
+- `provider-bandcamp` (`crates/provider-bandcamp`):
+  - Public search, album, track and artist pages without an account
+    (`account_optional`), public MP3-128 streams as `http` or `proxied`.
+  - An optional `identity` cookie (token prompt) opens the purchased
+    collection, wishlist and followed artists as `account` items; purchases
+    carry download availability flags in `ext`, never download links.
+
 ## Building & Verifying
 
 ```sh
-cargo build --release --bin provider-soundcloud --bin provider-spotify --bin provider-yandex --bin provider-ytm --bin provider-qobuz --bin provider-tidal
+cargo build --release --bin provider-soundcloud --bin provider-spotify --bin provider-yandex --bin provider-ytm --bin provider-qobuz --bin provider-tidal --bin provider-bandcamp
 cargo test
 ```
 

@@ -1,0 +1,362 @@
+//! Account side: `identity` cookie linking, the purchased collection, the
+//! wishlist and followed bands. Purchases expose availability flags only;
+//! redownload links from the fan API never leave this module.
+
+use crate::catalog::{native_param, page_args, release};
+use crate::client::BcClient;
+use crate::model::{Native, art_key, art_url, native_of_url, permalink, subdomain, wire_id};
+use crate::wire::{ACCOUNT, finish};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use timbre_provider_sdk::PluginError;
+
+const MAX_WALK: u64 = 500;
+const DOWNLOAD_FORMATS: [&str; 8] = [
+    "mp3-v0",
+    "mp3-320",
+    "flac",
+    "aac-hi",
+    "vorbis",
+    "alac",
+    "wav",
+    "aiff-lossless",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum List {
+    Purchased,
+    PurchasedTracks,
+    PurchasedAlbums,
+    Wishlist,
+    Following,
+}
+
+impl List {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Purchased | Self::PurchasedTracks | Self::PurchasedAlbums => {
+                "/api/fancollection/1/collection_items"
+            }
+            Self::Wishlist => "/api/fancollection/1/wishlist_items",
+            Self::Following => "/api/fancollection/1/following_bands",
+        }
+    }
+}
+
+pub(crate) fn auth_required() -> PluginError {
+    PluginError::new(
+        "auth.required",
+        "link a Bandcamp account (identity cookie) first",
+        false,
+    )
+    .with_status(401)
+}
+
+fn unauthorized() -> PluginError {
+    PluginError::new(
+        "auth.unauthorized",
+        "Bandcamp rejected the identity cookie; link the account again",
+        false,
+    )
+    .with_status(401)
+}
+
+pub(crate) struct Fan {
+    pub(crate) id: u64,
+    pub(crate) name: Option<String>,
+}
+
+/// `cookie -> fan`, plus token cursors keyed by `(fan, list, offset)`.
+#[derive(Default)]
+pub(crate) struct Library {
+    fans: Mutex<HashMap<String, u64>>,
+    cursors: Mutex<HashMap<(u64, List, u64), String>>,
+}
+
+impl Library {
+    pub(crate) fn summary(c: &BcClient, cookie: &str) -> Result<Fan, PluginError> {
+        let resp = match c.api("/api/fan/2/collection_summary", None, Some(cookie)) {
+            Err(e) if matches!(e.status, 401 | 403) => return Err(unauthorized()),
+            other => other?,
+        };
+        let id = resp
+            .get("fan_id")
+            .or_else(|| resp.pointer("/collection_summary/fan_id"))
+            .and_then(Value::as_u64)
+            .filter(|i| *i > 0)
+            .ok_or_else(unauthorized)?;
+        let name = resp
+            .pointer("/collection_summary/username")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok(Fan { id, name })
+    }
+
+    fn fan(&self, c: &BcClient, cookie: Option<&str>) -> Result<u64, PluginError> {
+        let cookie = cookie.ok_or_else(auth_required)?;
+        if let Some(id) = self.fans.lock().ok().and_then(|f| f.get(cookie).copied()) {
+            return Ok(id);
+        }
+        let fan = Self::summary(c, cookie)?;
+        if let Ok(mut f) = self.fans.lock() {
+            f.insert(cookie.to_owned(), fan.id);
+        }
+        Ok(fan.id)
+    }
+
+    /// Walks the token-paged list from the nearest cached cursor; entries are
+    /// filtered per list and the cursor of the last emitted one is kept.
+    fn page(
+        &self,
+        c: &BcClient,
+        cookie: Option<&str>,
+        list: List,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Value, PluginError> {
+        let fan = self.fan(c, cookie)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let start = format!("{now}::a::");
+        let (mut pos, mut token) = match self
+            .cursors
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(fan, list, offset)).cloned())
+        {
+            Some(t) => (offset, t),
+            None if offset > MAX_WALK => {
+                return Err(PluginError::invalid_request(
+                    "offset too deep; page sequentially",
+                ));
+            }
+            None => (0, start),
+        };
+        let mut items = Vec::new();
+        let mut more = true;
+        let mut leftover = false;
+        let mut last_token = token.clone();
+        let mut rounds = 0_u8;
+        while more && (items.len() as u64) < limit && rounds < 20 {
+            rounds += 1;
+            let count = (limit - items.len() as u64 + offset.saturating_sub(pos)).clamp(1, 100);
+            let body = json!({ "fan_id": fan, "older_than_token": token, "count": count });
+            let resp = match c.api(list.path(), Some(&body), cookie) {
+                Err(e) if matches!(e.status, 401 | 403) => return Err(unauthorized()),
+                other => other?,
+            };
+            if resp.get("error").and_then(Value::as_bool) == Some(true) {
+                return Err(unauthorized());
+            }
+            let raw = resp
+                .get("items")
+                .or_else(|| resp.get("followeers"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            more = resp
+                .get("more_available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && !raw.is_empty();
+            let links = resp.get("redownload_urls").and_then(Value::as_object);
+            for (i, entry) in raw.iter().enumerate() {
+                let Some(t) = entry.get("token").and_then(Value::as_str) else {
+                    continue;
+                };
+                t.clone_into(&mut token);
+                let Some(item) = to_item(entry, list, links) else {
+                    continue;
+                };
+                if pos >= offset {
+                    items.push(item);
+                    last_token.clone_from(&token);
+                }
+                pos += 1;
+                if (items.len() as u64) == limit {
+                    leftover = raw.len() > i + 1;
+                    break;
+                }
+            }
+            if pos > offset + MAX_WALK {
+                break;
+            }
+        }
+        let has_more = more || leftover;
+        if has_more && let Ok(mut m) = self.cursors.lock() {
+            if m.len() > 2048 {
+                m.clear();
+            }
+            m.insert((fan, list, offset + items.len() as u64), last_token);
+        }
+        Ok(json!({ "items": items, "has_more": has_more }))
+    }
+
+    pub(crate) fn collections(
+        &self,
+        c: &BcClient,
+        cookie: Option<&str>,
+        params: &Value,
+    ) -> Result<Value, PluginError> {
+        let (offset, limit) = page_args(params, 50, 200);
+        match params
+            .get("collection_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("playlists")
+        {
+            "liked_tracks" => self.page(c, cookie, List::PurchasedTracks, offset, limit),
+            "saved_albums" => self.page(c, cookie, List::PurchasedAlbums, offset, limit),
+            "followed_artists" => self.page(c, cookie, List::Following, offset, limit),
+            "playlists" => {
+                self.fan(c, cookie)?;
+                let all = [
+                    (Native::Collection, "Purchased collection"),
+                    (Native::Wishlist, "Wishlist"),
+                ];
+                let items: Vec<Value> = all
+                    .iter()
+                    .skip(usize::try_from(offset).unwrap_or(2))
+                    .take(usize::try_from(limit).unwrap_or(2))
+                    .map(|(n, title)| json!({ "kind": "playlist", "id": wire_id(n), "native": n.encode(), "title": title, "scope": ACCOUNT }))
+                    .collect();
+                Ok(
+                    json!({ "items": items, "total": 2, "has_more": offset + (items.len() as u64) < 2 }),
+                )
+            }
+            other => Err(PluginError::invalid_request(format!(
+                "unknown collection kind `{other}`"
+            ))),
+        }
+    }
+
+    pub(crate) fn collection_items(
+        &self,
+        c: &BcClient,
+        cookie: Option<&str>,
+        params: &Value,
+    ) -> Result<Value, PluginError> {
+        let (offset, limit) = page_args(params, 50, 200);
+        let native = params
+            .get("native")
+            .or_else(|| params.get("collection"))
+            .and_then(Value::as_str)
+            .and_then(Native::parse)
+            .map_or_else(|| native_param(params), Ok)?;
+        match native {
+            Native::Collection => self.page(c, cookie, List::Purchased, offset, limit),
+            Native::Wishlist => self.page(c, cookie, List::Wishlist, offset, limit),
+            n @ Native::Album(..) => {
+                let tracks = release(c, &n)?.track_items();
+                let total = tracks.len() as u64;
+                let items: Vec<Value> = tracks
+                    .into_iter()
+                    .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+                    .take(usize::try_from(limit).unwrap_or(200))
+                    .collect();
+                let has_more = offset + (items.len() as u64) < total;
+                Ok(json!({ "items": items, "total": total, "has_more": has_more }))
+            }
+            _ => Err(PluginError::not_found("no such collection")),
+        }
+    }
+}
+
+fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn to_item(e: &Value, list: List, links: Option<&Map<String, Value>>) -> Option<Value> {
+    if list == List::Following {
+        let sub = e
+            .pointer("/url_hints/subdomain")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| text(e, "url").and_then(subdomain))?;
+        let n = Native::parse(&format!("ar.{sub}"))?;
+        let art = art_key(e.get("image_id").and_then(Value::as_u64), false);
+        return Some(finish(json!({
+            "kind": "artist", "id": wire_id(&n), "native": n.encode(), "title": text(e, "name")?,
+            "art_key": art, "art_url": art.as_deref().and_then(art_url), "permalink_url": permalink(&n),
+            "provider_liked": true, "scope": ACCOUNT,
+        })));
+    }
+    let n = native_of_url(text(e, "item_url")?, None)?;
+    let kind = match (&n, e.get("tralbum_type").and_then(Value::as_str)) {
+        (Native::Track(..), _) | (_, Some("t")) => "track",
+        (Native::Album(..), _) => "album",
+        _ => return None,
+    };
+    let keep = match list {
+        List::PurchasedTracks => kind == "track",
+        List::PurchasedAlbums => kind == "album",
+        _ => true,
+    };
+    if !keep {
+        return None;
+    }
+    let sub = match &n {
+        Native::Album(s, _) | Native::Track(s, _) => s.clone(),
+        _ => return None,
+    };
+    let art = art_key(e.get("item_art_id").and_then(Value::as_u64), true);
+    let artist = text(e, "band_name").unwrap_or(&sub);
+    let mut m = Map::new();
+    m.insert("kind".into(), json!(kind));
+    m.insert("id".into(), json!(wire_id(&n)));
+    m.insert("native".into(), json!(n.encode()));
+    m.insert(
+        "title".into(),
+        json!(text(e, "item_title").or_else(|| text(e, "album_title"))?),
+    );
+    m.insert(
+        "artists".into(),
+        json!([{ "id": wire_id(&Native::Artist(sub.clone())), "name": artist, "role": "main" }]),
+    );
+    m.insert(
+        "album_name".into(),
+        json!(if kind == "track" {
+            text(e, "album_title")
+        } else {
+            None
+        }),
+    );
+    m.insert("art_key".into(), json!(art));
+    m.insert("art_url".into(), json!(art.as_deref().and_then(art_url)));
+    m.insert("permalink_url".into(), json!(permalink(&n)));
+    m.insert("scope".into(), json!(ACCOUNT));
+    if list == List::Wishlist {
+        m.insert("provider_liked".into(), json!(true));
+        m.insert(
+            "ext".into(),
+            json!({ "wishlisted": true, "purchased": false }),
+        );
+    } else {
+        let sale = match (
+            text(e, "sale_item_type"),
+            e.get("sale_item_id").and_then(Value::as_u64),
+        ) {
+            (Some(t), Some(id)) => Some(format!("{t}{id}")),
+            _ => None,
+        };
+        let downloadable = sale
+            .as_ref()
+            .is_some_and(|k| links.is_some_and(|l| l.contains_key(k)))
+            || e.get("download_available").and_then(Value::as_bool) == Some(true);
+        let physical = text(e, "item_type") == Some("package");
+        m.insert("ext".into(), finish(json!({
+            "purchased": true,
+            "archivable": downloadable,
+            "download_available": downloadable,
+            "purchase_format": if physical { "package" } else { "digital" },
+            "download_formats": if downloadable { json!(DOWNLOAD_FORMATS) } else { Value::Null },
+            "purchased_at": text(e, "purchased"),
+        })));
+    }
+    Some(finish(Value::Object(m)))
+}
