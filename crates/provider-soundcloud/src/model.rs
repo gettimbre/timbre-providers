@@ -46,6 +46,10 @@ pub(crate) struct ScPublisherMeta {
     pub(crate) explicit: Option<bool>,
     #[serde(default)]
     pub(crate) album_title: Option<String>,
+    #[serde(default)]
+    pub(crate) artist: Option<String>,
+    #[serde(default)]
+    pub(crate) release_date: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -76,6 +80,12 @@ pub(crate) struct ScTrack {
     #[serde(default)]
     pub(crate) created_at: Option<String>,
     #[serde(default)]
+    pub(crate) release_date: Option<String>,
+    #[serde(default)]
+    pub(crate) display_date: Option<String>,
+    #[serde(default)]
+    pub(crate) sharing: Option<String>,
+    #[serde(default)]
     pub(crate) publisher_metadata: Option<ScPublisherMeta>,
 }
 
@@ -83,6 +93,27 @@ impl ScTrack {
     pub(crate) fn is_stub(&self) -> bool {
         self.title.is_none()
     }
+
+    /// Go+ / label previews: the API serves a 30 s snippet and reports the
+    /// real length in `full_duration`.
+    pub(crate) fn is_preview(&self) -> bool {
+        self.policy
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("SNIP"))
+            || self
+                .access
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case("preview"))
+    }
+
+    pub(crate) fn is_private(&self) -> bool {
+        self.secret_token.is_some() || is_private_sharing(self.sharing.as_deref())
+    }
+}
+
+/// Anything but an explicit `"public"` is treated as private once the field is present.
+pub(crate) fn is_private_sharing(sharing: Option<&str>) -> bool {
+    sharing.is_some_and(|s| !s.eq_ignore_ascii_case("public"))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -104,6 +135,18 @@ pub(crate) struct ScPlaylist {
     pub(crate) duration: Option<u64>,
     #[serde(default)]
     pub(crate) created_at: Option<String>,
+    #[serde(default)]
+    pub(crate) release_date: Option<String>,
+    #[serde(default)]
+    pub(crate) display_date: Option<String>,
+    #[serde(default)]
+    pub(crate) sharing: Option<String>,
+}
+
+impl ScPlaylist {
+    pub(crate) fn is_private(&self) -> bool {
+        self.secret_token.is_some() || is_private_sharing(self.sharing.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

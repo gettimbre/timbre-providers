@@ -1,6 +1,7 @@
 //! End-to-end mock integration and `timbre-plugin-conformance` verification for
 //! `provider-yandex` (no real Yandex hosts, keys, or tokens).
 
+mod audit;
 mod conformance;
 mod fixtures;
 mod ipc;
@@ -13,7 +14,10 @@ use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use timbre_provider_sdk::AccountContext;
 
-fn spawn_with(server: &MockYmServer, sign_key: Option<&str>) -> Result<PluginHarness, String> {
+pub(crate) fn spawn_with(
+    server: &MockYmServer,
+    sign_key: Option<&str>,
+) -> Result<PluginHarness, String> {
     let base = server.base_url();
     let mut env = vec![
         ("TIMBRE_YM_API_BASE", base.as_str()),
@@ -33,7 +37,7 @@ pub(crate) fn account() -> AccountContext {
     }
 }
 
-fn natives(v: &Value) -> Vec<String> {
+pub(crate) fn natives(v: &Value) -> Vec<String> {
     v.get("items")
         .and_then(Value::as_array)
         .map_or_default(|a| {
@@ -43,11 +47,11 @@ fn natives(v: &Value) -> Vec<String> {
         })
 }
 
-fn ok<T>(r: Result<T, Value>) -> Result<T, String> {
+pub(crate) fn ok<T>(r: Result<T, Value>) -> Result<T, String> {
     r.map_err(|e| format!("plugin error: {e}"))
 }
 
-fn err_code(res: Result<Value, Value>) -> Option<String> {
+pub(crate) fn err_code(res: Result<Value, Value>) -> Option<String> {
     res.err()
         .and_then(|e| e.get("code").and_then(Value::as_str).map(str::to_owned))
 }
@@ -267,7 +271,8 @@ fn locate_proxied_encraw_and_byte_exact_range_reads() -> Result<(), String> {
         Some("format.mismatch".into())
     );
 
-    assert_eq!(server.stats.file_info_hits.load(Ordering::Relaxed), 1);
+    // locate + the `mp3_320` pin; every flac read reuses the cached resolution.
+    assert_eq!(server.stats.file_info_hits.load(Ordering::Relaxed), 2);
     assert_eq!(server.stats.bad_signs.load(Ordering::Relaxed), 0);
     assert!(server.stats.media_hits.load(Ordering::Relaxed) >= 40);
     Ok(())

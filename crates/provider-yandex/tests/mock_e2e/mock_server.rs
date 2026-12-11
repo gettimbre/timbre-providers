@@ -4,7 +4,7 @@
 
 use crate::fixtures::{
     album_json, album_with_tracks_json, download_info, encrypted_media, envelope, likes_json,
-    playlist_json, search_json, track_json,
+    paged_search_json, playlist_json, search_json, track_json,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -29,6 +29,7 @@ pub(crate) struct MockStats {
     pub(crate) bad_signs: AtomicUsize,
     pub(crate) media_hits: AtomicUsize,
     pub(crate) rate_limit_hits: AtomicUsize,
+    pub(crate) search_pages: AtomicUsize,
 }
 
 struct Req {
@@ -212,6 +213,15 @@ fn route(req: &Req, base: &str, stats: &MockStats, media: &[u8]) -> Reply {
                 r.headers.push("Retry-After: 0".to_owned());
                 return r;
             }
+            if text == "paged" {
+                stats.search_pages.fetch_add(1, Ordering::Relaxed);
+                let page = req
+                    .query
+                    .get("page")
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(0);
+                return Reply::ok(&paged_search_json(page));
+            }
             Reply::ok(&search_json())
         }
         ("POST", "/tracks") => {
@@ -232,6 +242,9 @@ fn route(req: &Req, base: &str, stats: &MockStats, media: &[u8]) -> Reply {
         ("GET", "/users/42/likes/tracks") if authed(req) => Reply::ok(&likes_json()),
         ("GET", "/users/42/playlists/1003") => Reply::ok(&playlist_json(true)),
         ("GET", "/users/42/likes/tracks" | "/users/42/playlists/list") => {
+            Reply::err(401, "session-expired")
+        }
+        ("GET", "/albums/55") if req.headers.contains_key("authorization") && !authed(req) => {
             Reply::err(401, "session-expired")
         }
         ("GET", "/albums/55") => Reply::ok(&album_json(55)),

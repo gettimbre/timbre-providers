@@ -1,6 +1,7 @@
 //! End-to-end mock integration and `timbre-plugin-conformance` verification for
 //! `provider-soundcloud` (zero copyrighted URLs or external network access).
 
+mod audit;
 mod fixtures;
 mod ipc;
 mod mock_server;
@@ -14,7 +15,7 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use timbre_provider_sdk::AccountContext;
 
-fn spawn_for(server: &MockScServer) -> Result<PluginHarness, String> {
+pub(crate) fn spawn_for(server: &MockScServer) -> Result<PluginHarness, String> {
     let base = server.base_url();
     PluginHarness::spawn(&[
         ("TIMBRE_SC_API_BASE", &base),
@@ -23,7 +24,7 @@ fn spawn_for(server: &MockScServer) -> Result<PluginHarness, String> {
     ])
 }
 
-fn demo_account() -> AccountContext {
+pub(crate) fn demo_account() -> AccountContext {
     AccountContext {
         id: "sc-42".to_owned(),
         version: 1,
@@ -308,7 +309,7 @@ fn byoc_link_collections_and_mixed_likes() -> Result<(), String> {
         .get("items")
         .and_then(Value::as_array)
         .ok_or_else(|| "missing likes".to_owned())?;
-    assert_eq!(like_tracks.len(), 2);
+    assert_eq!(like_tracks.len(), 5);
     Ok(())
 }
 

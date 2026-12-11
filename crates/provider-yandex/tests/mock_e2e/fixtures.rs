@@ -67,6 +67,13 @@ pub(crate) fn track_json(id: u64) -> Value {
         "albums": [album_json(55)],
         "coverUri": cover(&format!("t{id}")),
     });
+    if let Some(a) = t.get_mut("albums").and_then(|a| a.get_mut(0)) {
+        set(
+            a,
+            "trackPosition",
+            json!({ "volume": 1, "index": id % 100 }),
+        );
+    }
     match id {
         101 => set(&mut t, "contentWarning", json!("explicit")),
         103 | 104 => set(&mut t, "available", json!(false)),
@@ -108,6 +115,7 @@ pub(crate) fn playlist_json(with_tracks: bool) -> Value {
         "owner": { "uid": 42, "login": "demo", "name": "Demo User" },
         "trackCount": 4,
         "durationMs": 720_000,
+        "visibility": "private",
         "cover": { "uri": cover("pl1003") }
     });
     if with_tracks {
@@ -123,6 +131,16 @@ pub(crate) fn playlist_json(with_tracks: bool) -> Value {
         );
     }
     pl
+}
+
+/// Tracks section of `perPage` 2 over 5 results, honouring `page`.
+pub(crate) fn paged_search_json(page: u64) -> Value {
+    let ids: Vec<Value> = (0..2)
+        .map(|i| 101 + page * 2 + i)
+        .filter(|id| *id <= 105)
+        .map(track_json)
+        .collect();
+    json!({ "tracks": { "results": ids, "total": 5, "perPage": 2 } })
 }
 
 pub(crate) fn album_with_tracks_json() -> Value {

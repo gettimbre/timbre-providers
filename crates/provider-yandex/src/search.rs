@@ -1,0 +1,207 @@
+//! `search` paged over Yandex's fixed server page size. Yandex ignores the
+//! caller's limit and returns `perPage` results per section, so a host offset
+//! is mapped onto `(page, skip)` from the section totals of page 0.
+
+use crate::client::YmHttpClient;
+use crate::model::{YmAlbum, YmArtist, YmTrack};
+use crate::wire::{PUBLIC, album_to_wire, artist_to_wire, track_to_wire};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use timbre_provider_sdk::PluginError;
+
+const MAX_PAGES_PER_CALL: u64 = 10;
+const MAX_CACHED_QUERIES: usize = 64;
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Section<T> {
+    #[serde(default = "Vec::new")]
+    results: Vec<T>,
+    #[serde(default)]
+    total: u64,
+    #[serde(default)]
+    per_page: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct SearchResult {
+    #[serde(default)]
+    tracks: Option<Section<YmTrack>>,
+    #[serde(default)]
+    albums: Option<Section<YmAlbum>>,
+    #[serde(default)]
+    artists: Option<Section<YmArtist>>,
+}
+
+/// `(per_page, total)` of each section present in the response.
+type Shape = Vec<(u64, u64)>;
+
+fn shape_of<T>(s: Option<&Section<T>>, out: &mut Shape) {
+    if let Some(s) = s {
+        let per = if s.per_page > 0 {
+            s.per_page
+        } else {
+            u64::try_from(s.results.len()).unwrap_or(0)
+        };
+        out.push((per, s.total));
+    }
+}
+
+fn page_len(shape: &Shape, page: u64) -> u64 {
+    shape
+        .iter()
+        .map(|(per, total)| (*per).min(total.saturating_sub(page.saturating_mul(*per))))
+        .sum()
+}
+
+#[derive(Default)]
+pub(crate) struct SearchPager {
+    shapes: Mutex<HashMap<(String, String), Shape>>,
+}
+
+impl SearchPager {
+    fn cached(&self, key: &(String, String)) -> Option<Shape> {
+        self.shapes.lock().ok()?.get(key).cloned()
+    }
+
+    fn store(&self, key: (String, String), shape: Shape) {
+        if let Ok(mut m) = self.shapes.lock() {
+            if m.len() >= MAX_CACHED_QUERIES {
+                m.clear();
+            }
+            m.insert(key, shape);
+        }
+    }
+
+    pub(crate) fn search(
+        &self,
+        client: &YmHttpClient,
+        params: &Value,
+        token: Option<&str>,
+    ) -> Result<Value, PluginError> {
+        let query = params
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if query.is_empty() {
+            return Ok(json!({ "items": [], "total": 0, "has_more": false, "degraded": null }));
+        }
+        let limit = usize::try_from(
+            params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(20)
+                .clamp(1, 50),
+        )
+        .unwrap_or(20);
+        let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let kind = params
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|k| matches!(*k, "track" | "album" | "artist"))
+            .unwrap_or("all");
+        let key = (query.to_owned(), kind.to_owned());
+        let mut first: Option<Vec<Value>> = None;
+        let shape = if let Some(s) = self.cached(&key) {
+            s
+        } else {
+            let (items, shape) = fetch_page(client, query, kind, 0, token)?;
+            self.store(key, shape.clone());
+            first = Some(items);
+            shape
+        };
+        let total: u64 = shape.iter().map(|(_, t)| *t).sum();
+
+        let (mut page, mut skip) = (0_u64, offset);
+        loop {
+            let len = page_len(&shape, page);
+            if len == 0 || skip < len {
+                break;
+            }
+            skip -= len;
+            page += 1;
+        }
+        let mut out = Vec::with_capacity(limit);
+        for _ in 0..MAX_PAGES_PER_CALL {
+            if out.len() >= limit || page_len(&shape, page) == 0 {
+                break;
+            }
+            let items = match first.take().filter(|_| page == 0) {
+                Some(items) => items,
+                None => fetch_page(client, query, kind, page, token)?.0,
+            };
+            if items.is_empty() {
+                break;
+            }
+            let take = limit - out.len();
+            out.extend(
+                items
+                    .into_iter()
+                    .skip(usize::try_from(skip).unwrap_or(usize::MAX))
+                    .take(take),
+            );
+            skip = 0;
+            page += 1;
+        }
+        let served = offset.saturating_add(u64::try_from(out.len()).unwrap_or(0));
+        Ok(json!({
+            "items": out,
+            "total": total,
+            "has_more": served < total,
+            "degraded": null
+        }))
+    }
+}
+
+fn fetch_page(
+    client: &YmHttpClient,
+    query: &str,
+    kind: &str,
+    page: u64,
+    token: Option<&str>,
+) -> Result<(Vec<Value>, Shape), PluginError> {
+    let res: SearchResult = client.get_json(
+        "/search",
+        &[
+            ("text", query.to_owned()),
+            ("nocorrect", "false".to_owned()),
+            ("type", kind.to_owned()),
+            ("page", page.to_string()),
+            ("playlist-in-best", "false".to_owned()),
+        ],
+        token,
+    )?;
+    let mut shape = Shape::new();
+    shape_of(res.tracks.as_ref(), &mut shape);
+    shape_of(res.albums.as_ref(), &mut shape);
+    shape_of(res.artists.as_ref(), &mut shape);
+    let art = client.art_base();
+    let mut items = Vec::new();
+    if let Some(s) = res.tracks {
+        items.extend(s.results.iter().map(|t| track_to_wire(t, art, PUBLIC)));
+    }
+    if let Some(s) = res.albums {
+        items.extend(s.results.iter().map(|a| album_to_wire(a, art, PUBLIC)));
+    }
+    if let Some(s) = res.artists {
+        items.extend(s.results.iter().map(|a| artist_to_wire(a, art)));
+    }
+    Ok((items, shape))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_lengths_follow_section_totals() {
+        let shape = vec![(2, 5), (10, 1)];
+        assert_eq!(page_len(&shape, 0), 3);
+        assert_eq!(page_len(&shape, 1), 2);
+        assert_eq!(page_len(&shape, 2), 1);
+        assert_eq!(page_len(&shape, 3), 0);
+    }
+}

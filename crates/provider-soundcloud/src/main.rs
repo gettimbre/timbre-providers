@@ -4,6 +4,8 @@
 
 mod client;
 mod expiry;
+mod fetch;
+mod likes;
 mod locate;
 mod model;
 mod provider;

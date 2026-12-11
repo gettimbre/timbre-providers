@@ -7,9 +7,63 @@ use crate::model::{
 };
 use serde_json::{Value, json};
 
-fn parse_year(created_at: Option<&str>) -> Option<u32> {
-    let s = created_at?;
-    s.get(..4)?.parse::<u32>().ok()
+pub(crate) const PRIVATE: &str = "account";
+pub(crate) const PUBLIC: &str = "public";
+
+pub(crate) fn track_scope(track: &ScTrack) -> &'static str {
+    if track.is_private() { PRIVATE } else { PUBLIC }
+}
+
+pub(crate) fn playlist_scope(pl: &ScPlaylist) -> &'static str {
+    if pl.is_private() { PRIVATE } else { PUBLIC }
+}
+
+fn parse_year(date: Option<&str>) -> Option<u32> {
+    date?.get(..4)?.parse::<u32>().ok().filter(|y| *y > 0)
+}
+
+fn non_empty(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Label release date first; `display_date` is the public release date the
+/// uploader set and falls back to the upload time on `SoundCloud`'s side.
+fn release_date(track: &ScTrack) -> Option<&str> {
+    non_empty(
+        track
+            .publisher_metadata
+            .as_ref()
+            .and_then(|m| m.release_date.as_deref()),
+    )
+    .or_else(|| non_empty(track.release_date.as_deref()))
+    .or_else(|| non_empty(track.display_date.as_deref()))
+    .or_else(|| non_empty(track.created_at.as_deref()))
+}
+
+/// Stable credit id for a publisher artist string that has no `SoundCloud` user.
+fn publisher_artist_id(name: &str) -> String {
+    let slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    format!("soundcloud~a.{}", slug.trim_matches('-'))
+}
+
+fn track_artists(track: &ScTrack) -> Vec<Value> {
+    let publisher = non_empty(
+        track
+            .publisher_metadata
+            .as_ref()
+            .and_then(|m| m.artist.as_deref()),
+    );
+    match (publisher, &track.user) {
+        (Some(name), _) => vec![json!({ "id": publisher_artist_id(name), "name": name })],
+        (None, Some(u)) if !u.username.is_empty() => {
+            vec![json!({ "id": format!("soundcloud~u.{}", u.id), "name": u.username })]
+        }
+        _ => Vec::new(),
+    }
 }
 
 pub(crate) fn track_to_wire(track: &ScTrack, art_base: &str, scope: &str) -> Value {
@@ -18,12 +72,12 @@ pub(crate) fn track_to_wire(track: &ScTrack, art_base: &str, scope: &str) -> Val
         .title
         .clone()
         .unwrap_or_else(|| format!("Track {}", track.id));
-    let artists = match &track.user {
-        Some(u) if !u.username.is_empty() => {
-            vec![json!({ "id": format!("soundcloud~u.{}", u.id), "name": u.username })]
-        }
-        _ => Vec::new(),
-    };
+    let artists = track_artists(track);
+    let uploader = track
+        .user
+        .as_ref()
+        .filter(|u| !u.username.is_empty())
+        .map(|u| json!({ "id": format!("soundcloud~u.{}", u.id), "name": u.username }));
     let art_key = track
         .artwork_url
         .as_deref()
@@ -39,13 +93,8 @@ pub(crate) fn track_to_wire(track: &ScTrack, art_base: &str, scope: &str) -> Val
         .as_deref()
         .and_then(|k| resolve_art_url(art_base, k));
 
-    let is_preview =
-        track.policy.as_deref() == Some("SNIP") || track.access.as_deref() == Some("preview");
-    let duration_ms = if is_preview {
-        track.duration
-    } else {
-        track.full_duration.or(track.duration)
-    };
+    let is_preview = track.is_preview();
+    let duration_ms = track.full_duration.or(track.duration);
     let has_hls = track
         .media
         .transcodings
@@ -86,10 +135,19 @@ pub(crate) fn track_to_wire(track: &ScTrack, art_base: &str, scope: &str) -> Val
         "art_key": art_key,
         "art_url": art_url,
         "explicit": explicit,
-        "year": parse_year(track.created_at.as_deref()),
+        "year": parse_year(release_date(track)),
+        "release_date": release_date(track),
+        "uploader": uploader,
         "delivery": delivery,
         "scope": scope,
-        "playable_formats": playable_format_labels(&track.media.transcodings)
+        "preview_only": is_preview,
+        "preview_duration_ms": if is_preview { track.duration } else { None },
+        "restriction": if is_preview { Some("preview_only") } else { None },
+        "playable_formats": if is_preview {
+            Vec::new()
+        } else {
+            playable_format_labels(&track.media.transcodings)
+        }
     })
 }
 
@@ -135,7 +193,11 @@ pub(crate) fn playlist_to_wire(pl: &ScPlaylist, art_base: &str, scope: &str) -> 
         "duration_ms": pl.duration,
         "art_key": art_key,
         "art_url": art_url,
-        "year": parse_year(pl.created_at.as_deref()),
+        "year": parse_year(
+            non_empty(pl.release_date.as_deref())
+                .or_else(|| non_empty(pl.display_date.as_deref()))
+                .or_else(|| non_empty(pl.created_at.as_deref()))
+        ),
         "delivery": "timed",
         "scope": scope
     })

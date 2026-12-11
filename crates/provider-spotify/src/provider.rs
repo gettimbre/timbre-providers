@@ -140,6 +140,7 @@ impl ProviderHandler for SpotifyProvider {
                 "image-cdn-ak.spotifycdn.com".to_owned(),
                 "image-cdn-fa.spotifycdn.com".to_owned(),
             ],
+            account_optional: false,
         }
     }
 

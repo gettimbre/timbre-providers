@@ -2,8 +2,9 @@
 //! API v2 endpoints, signed media URL resolution, and rate-limit / auth rotation.
 
 use crate::fixtures::{
-    encode_cf_policy, encrypted_only_track_json, hls_mp3_only_json, playlist_501_json,
-    policy_track_json, private_track_json, prog_mp3_only_json, track_json,
+    encode_cf_policy, encrypted_only_track_json, hls_mp3_only_json, label_track_json,
+    likes_page_json, playlist_501_json, policy_track_json, private_playlist_json,
+    private_track_json, prog_mp3_only_json, snip_track_json, track_json,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -162,8 +163,19 @@ fn route(
         "/tracks" => route_tracks_batch(query, base, stats),
         "/me" => route_me(auth),
         "/users/42/playlists" => route_user_playlists(auth, base),
-        "/users/42/likes" => route_user_likes(auth, base),
+        "/users/42/likes" => route_user_likes(auth, query, base),
         "/playlists/501" => (200, "application/json", None, playlist_501_json(base)),
+        "/playlists/502" => {
+            if auth.is_some() && auth != Some(format!("OAuth {VALID_OAUTH_TOKEN}").as_str()) {
+                return (401, "application/json", None, "{}".to_owned());
+            }
+            (
+                200,
+                "application/json",
+                None,
+                private_playlist_json(base).to_string(),
+            )
+        }
         p if p.starts_with("/tracks/") => route_single_track(p, query, base, stats),
         p if p.starts_with("/media/") => route_media(p, query),
         _ => (404, "application/json", None, "{}".to_owned()),
@@ -188,6 +200,14 @@ fn route_search(
             Some("Retry-After: 0"),
             "{}".to_owned(),
         );
+    }
+    if q == "audit" {
+        let body = json!({
+            "collection": [snip_track_json(110, base), label_track_json(109, base)],
+            "total_results": 2,
+            "next_href": Value::Null
+        });
+        return (200, "application/json", None, body.to_string());
     }
     let body = json!({
         "collection": [
@@ -346,22 +366,14 @@ fn route_user_playlists(
 
 fn route_user_likes(
     auth: Option<&str>,
+    query: &HashMap<String, String>,
     base: &str,
 ) -> (u16, &'static str, Option<&'static str>, String) {
     let expected = format!("OAuth {VALID_OAUTH_TOKEN}");
     if auth != Some(expected.as_str()) {
         return (401, "application/json", None, "{}".to_owned());
     }
-    let body = json!({
-        "collection": [
-            { "track": track_json(101, "Liked Track One", base) },
-            { "playlist": { "id": 888, "title": "Ignored Liked Playlist" } },
-            { "track": track_json(102, "Liked Track Two", base) }
-        ],
-        "total_results": 3,
-        "next_href": Value::Null
-    })
-    .to_string();
+    let body = likes_page_json(query, base).to_string();
     (200, "application/json", None, body)
 }
 

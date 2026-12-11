@@ -221,3 +221,86 @@ pub(crate) fn encode_cf_policy(epoch_secs: u64) -> String {
     }
     out
 }
+
+fn set(v: &mut Value, key: &str, val: Value) {
+    if let Some(m) = v.as_object_mut() {
+        m.insert(key.to_owned(), val);
+    }
+}
+
+/// Go+ label preview: 30 s snippet, real length in `full_duration`.
+pub(crate) fn snip_track_json(id: u64, base: &str) -> Value {
+    let mut t = track_json(id, "Label Preview", base);
+    set(&mut t, "duration", json!(30_000));
+    set(&mut t, "full_duration", json!(245_000));
+    set(&mut t, "policy", json!("SNIP"));
+    set(&mut t, "access", json!("preview"));
+    if let Some(tcs) = t
+        .pointer_mut("/media/transcodings")
+        .and_then(Value::as_array_mut)
+    {
+        for tc in tcs {
+            set(tc, "snipped", json!(true));
+        }
+    }
+    t
+}
+
+/// Upload by a label account crediting the real performer.
+pub(crate) fn label_track_json(id: u64, base: &str) -> Value {
+    let mut t = track_json(id, "Label Single", base);
+    set(&mut t, "created_at", json!("2025-05-01T00:00:00Z"));
+    set(&mut t, "display_date", json!("2019-03-01T00:00:00Z"));
+    set(
+        &mut t,
+        "user",
+        json!({ "id": 900, "username": "Big Label Uploads" }),
+    );
+    set(
+        &mut t,
+        "publisher_metadata",
+        json!({ "artist": "Real Performer", "isrc": "QZSYN1900001", "release_date": "2018-11-30T00:00:00Z" }),
+    );
+    t
+}
+
+pub(crate) fn private_playlist_json(base: &str) -> Value {
+    json!({
+        "id": 502,
+        "title": "Private Drafts",
+        "sharing": "private",
+        "user": { "id": 42, "username": "demo_user" },
+        "tracks": [track_json(101, "Draft One", base)]
+    })
+}
+
+/// Likes paged by opaque `offset=cur-N` cursors two entries at a time; a
+/// numeric offset is ignored like the real API does.
+pub(crate) fn likes_page_json(
+    query: &std::collections::HashMap<String, String>,
+    base: &str,
+) -> Value {
+    let entries: Vec<Value> = [201_u64, 0, 202, 203, 0, 204, 205]
+        .iter()
+        .map(|id| {
+            if *id == 0 {
+                json!({ "playlist": { "id": 888, "title": "Ignored Liked Playlist" } })
+            } else {
+                json!({ "track": track_json(*id, &format!("Liked Track {id}"), base) })
+            }
+        })
+        .collect();
+    let start: usize = query
+        .get("offset")
+        .and_then(|o| o.strip_prefix("cur-"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let page: Vec<Value> = entries.iter().skip(start).take(2).cloned().collect();
+    let next = (start + 2 < entries.len()).then(|| {
+        format!(
+            "{base}/users/42/likes?offset=cur-{}&limit=2&linked_partitioning=1",
+            start + 2
+        )
+    });
+    json!({ "collection": page, "next_href": next })
+}

@@ -5,10 +5,11 @@ use crate::client::YmHttpClient;
 use crate::collections::{collection_items, hydrate_tracks, list_collections};
 use crate::fileinfo::FileInfoResolver;
 use crate::locate::Streamer;
-use crate::model::{Native, YmAlbum, YmArtist, YmPlaylist, YmStatus, YmTrack, resolve_art_url};
+use crate::model::{Native, YmAlbum, YmArtist, YmPlaylist, YmStatus, resolve_art_url};
+use crate::search::SearchPager;
 use crate::wire::{
-    PROVIDER_ID, album_to_wire, artist_to_wire, likes_collection_wire, playlist_to_wire,
-    track_to_wire,
+    PROVIDER_ID, PUBLIC, album_to_wire, artist_to_wire, likes_collection_wire, playlist_scope,
+    playlist_to_wire, track_to_wire,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,27 +19,6 @@ use timbre_provider_sdk::{
     Request, RequestCtx, ResponseOutcome,
 };
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SearchSection<T> {
-    #[serde(default = "Vec::new")]
-    results: Vec<T>,
-    #[serde(default)]
-    total: u64,
-    #[serde(default)]
-    per_page: u64,
-}
-
-#[derive(Default, Deserialize)]
-struct SearchResult {
-    #[serde(default)]
-    tracks: Option<SearchSection<YmTrack>>,
-    #[serde(default)]
-    albums: Option<SearchSection<YmAlbum>>,
-    #[serde(default)]
-    artists: Option<SearchSection<YmArtist>>,
-}
-
 #[derive(Deserialize)]
 struct ArtistBrief {
     artist: YmArtist,
@@ -47,6 +27,16 @@ struct ArtistBrief {
 pub(crate) struct YandexProvider {
     client: Arc<YmHttpClient>,
     streamer: Streamer,
+    pager: SearchPager,
+}
+
+/// Missing entities drop out of `fetch`; auth and upstream failures surface.
+fn skip_missing<T>(r: Result<T, PluginError>) -> Result<Option<T>, PluginError> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if matches!(e.status, 400 | 404) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 impl YandexProvider {
@@ -58,65 +48,8 @@ impl YandexProvider {
                 resolver: FileInfoResolver::from_env(),
             },
             client,
+            pager: SearchPager::default(),
         })
-    }
-
-    fn search(&self, params: &Value, token: Option<&str>) -> Result<Value, PluginError> {
-        let query = params
-            .get("query")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if query.is_empty() {
-            return Ok(json!({ "items": [], "total": 0, "has_more": false, "degraded": null }));
-        }
-        let limit = params
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(20)
-            .clamp(1, 50);
-        let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
-        let page = offset / limit;
-        let kind = params
-            .get("type")
-            .and_then(Value::as_str)
-            .filter(|k| matches!(*k, "track" | "album" | "artist"))
-            .unwrap_or("all");
-        let res: SearchResult = self.client.get_json(
-            "/search",
-            &[
-                ("text", query.to_owned()),
-                ("nocorrect", "false".to_owned()),
-                ("type", kind.to_owned()),
-                ("page", page.to_string()),
-                ("playlist-in-best", "false".to_owned()),
-            ],
-            token,
-        )?;
-        let art = self.client.art_base();
-        let mut items = Vec::new();
-        let mut total = 0_u64;
-        let mut has_more = false;
-        let mut account = |total_n: u64, per_page: u64, shown: usize| {
-            total = total.saturating_add(total_n);
-            let per = Some(per_page)
-                .filter(|p| *p > 0)
-                .unwrap_or_else(|| u64::try_from(shown).unwrap_or(0));
-            has_more |= (page + 1).saturating_mul(per) < total_n;
-        };
-        if let Some(s) = res.tracks {
-            account(s.total, s.per_page, s.results.len());
-            items.extend(s.results.iter().map(|t| track_to_wire(t, art, "public")));
-        }
-        if let Some(s) = res.albums {
-            account(s.total, s.per_page, s.results.len());
-            items.extend(s.results.iter().map(|a| album_to_wire(a, art, "public")));
-        }
-        if let Some(s) = res.artists {
-            account(s.total, s.per_page, s.results.len());
-            items.extend(s.results.iter().map(|a| artist_to_wire(a, art)));
-        }
-        Ok(json!({ "items": items, "total": total, "has_more": has_more, "degraded": null }))
     }
 
     fn fetch(&self, params: &Value, token: Option<&str>) -> Result<Value, PluginError> {
@@ -147,22 +80,27 @@ impl YandexProvider {
         let mut items = Vec::with_capacity(keys.len());
         for key in keys {
             let item = match key {
-                Native::Track(id) => tracks.get(&id).map(|t| track_to_wire(t, art, "public")),
-                Native::Album(id) => self
-                    .client
-                    .get_json::<YmAlbum>(&format!("/albums/{id}"), &[], token)
-                    .ok()
-                    .map(|a| album_to_wire(&a, art, "public")),
-                Native::Artist(id) => self
-                    .client
-                    .get_json::<ArtistBrief>(&format!("/artists/{id}/brief-info"), &[], token)
-                    .ok()
-                    .map(|b| artist_to_wire(&b.artist, art)),
-                Native::Playlist { uid, kind } => self
-                    .client
-                    .get_json::<YmPlaylist>(&format!("/users/{uid}/playlists/{kind}"), &[], token)
-                    .ok()
-                    .and_then(|p| playlist_to_wire(&p, art, "public")),
+                Native::Track(id) => tracks.get(&id).map(|t| track_to_wire(t, art, PUBLIC)),
+                Native::Album(id) => skip_missing(self.client.get_json::<YmAlbum>(
+                    &format!("/albums/{id}"),
+                    &[],
+                    token,
+                ))?
+                .map(|a| album_to_wire(&a, art, PUBLIC)),
+                Native::Artist(id) => skip_missing(self.client.get_json::<ArtistBrief>(
+                    &format!("/artists/{id}/brief-info"),
+                    &[],
+                    token,
+                ))?
+                .map(|b| artist_to_wire(&b.artist, art)),
+                Native::Playlist { uid, kind } => {
+                    skip_missing(self.client.get_json::<YmPlaylist>(
+                        &format!("/users/{uid}/playlists/{kind}"),
+                        &[],
+                        token,
+                    ))?
+                    .and_then(|p| playlist_to_wire(&p, art, playlist_scope(&p)))
+                }
                 Native::Likes => Some(likes_collection_wire(None)),
             };
             items.extend(item);
@@ -233,6 +171,7 @@ impl ProviderHandler for YandexProvider {
                 "*.strm.yandex.net".to_owned(),
                 "*.music.yandex.net".to_owned(),
             ],
+            account_optional: true,
         }
     }
 
@@ -248,7 +187,7 @@ impl ProviderHandler for YandexProvider {
             .filter(|s| !s.is_empty());
         let p = &req.params;
         let json = match req.op.as_str() {
-            "search" => self.search(p, token),
+            "search" => self.pager.search(&self.client, p, token),
             "fetch" => self.fetch(p, token),
             "collections" => list_collections(&self.client, p, token),
             "collection_items" => collection_items(&self.client, p, token),

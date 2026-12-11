@@ -50,9 +50,21 @@ pub(crate) struct YmAlbum {
     pub(crate) track_count: Option<u64>,
     #[serde(default)]
     pub(crate) content_warning: Option<String>,
+    /// Set on `track.albums[]`: where this track sits on that album.
+    #[serde(default)]
+    pub(crate) track_position: Option<YmTrackPosition>,
     /// Present on `/albums/{id}/with-tracks`: discs of tracks.
     #[serde(default)]
     pub(crate) volumes: Vec<Vec<YmTrack>>,
+}
+
+/// 1-based disc (`volume`) and track (`index`) numbers.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub(crate) struct YmTrackPosition {
+    #[serde(default)]
+    pub(crate) volume: Option<u32>,
+    #[serde(default)]
+    pub(crate) index: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -125,9 +137,18 @@ pub(crate) struct YmPlaylist {
     pub(crate) og_image: Option<String>,
     #[serde(default)]
     pub(crate) tracks: Vec<YmTrackShort>,
+    #[serde(default)]
+    pub(crate) visibility: Option<String>,
 }
 
 impl YmPlaylist {
+    /// Only an explicit `"public"` visibility may enter the shared cache.
+    pub(crate) fn is_public(&self) -> bool {
+        self.visibility
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("public"))
+    }
+
     pub(crate) fn owner_uid(&self) -> Option<&str> {
         self.owner
             .as_ref()

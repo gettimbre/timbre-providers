@@ -128,9 +128,8 @@ impl FileInfoResolver {
         }
     }
 
-    pub(crate) fn invalidate(&self, track_id: &str, pin: Option<&str>) {
-        self.lock()
-            .remove(&(track_id.to_owned(), pin.unwrap_or("").to_owned()));
+    pub(crate) fn invalidate(&self, track_id: &str) {
+        self.lock().retain(|(id, _), _| id != track_id);
     }
 
     /// Cached resolution keyed by `(track, variant pin)`; `need_size` probes the
@@ -144,11 +143,16 @@ impl FileInfoResolver {
         need_size: bool,
     ) -> Result<Resolved, PluginError> {
         let cache_key = (track_id.to_owned(), pin.unwrap_or("").to_owned());
-        if let Some((at, hit)) = self.lock().get(&cache_key)
-            && at.elapsed() < CACHE_TTL
-            && (hit.size.is_some() || !need_size)
-        {
-            return Ok(hit.clone());
+        let unpinned = (track_id.to_owned(), String::new());
+        let fresh = |hit: &Resolved| pin.is_none_or(|p| hit.spec.codec_id == p);
+        for key in [&cache_key, &unpinned] {
+            if let Some((at, hit)) = self.lock().get(key)
+                && at.elapsed() < CACHE_TTL
+                && (hit.size.is_some() || !need_size)
+                && fresh(hit)
+            {
+                return Ok(hit.clone());
+            }
         }
         let mut resolved = self.fetch(client, track_id, pin, token)?;
         if need_size {

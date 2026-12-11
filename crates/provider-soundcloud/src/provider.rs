@@ -2,29 +2,30 @@
 //! `collections`, `collection_items`, `locate`, BYOC `TokenPrompt`, `art.url`).
 
 use crate::client::ScHttpClient;
+use crate::fetch::{fetch_tracks_batched, handle_fetch};
+use crate::likes::{LikesCursors, likes_page};
 use crate::locate::handle_locate;
 use crate::model::{
-    CollectionKey, ScCollectionResp, ScLikeEntry, ScPlaylist, ScTrack, ScUser,
-    parse_collection_key, parse_track_key, resolve_art_url,
+    CollectionKey, ScCollectionResp, ScPlaylist, ScTrack, ScUser, parse_collection_key,
+    resolve_art_url,
 };
-use crate::wire::{likes_collection_wire, playlist_to_wire, track_to_wire};
+use crate::wire::{PRIVATE, likes_collection_wire, playlist_to_wire, track_scope, track_to_wire};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use timbre_provider_sdk::{
     AuthKind, Capability, Delivery, PROTOCOL_VERSION, PluginError, PluginHello, ProviderHandler,
     Request, RequestCtx, ResponseOutcome,
 };
 
-const MAX_BATCH_IDS: usize = 50;
-
 pub(crate) struct SoundCloudProvider {
     client: ScHttpClient,
+    likes: LikesCursors,
 }
 
 impl SoundCloudProvider {
     pub(crate) fn from_env() -> Result<Self, String> {
         Ok(Self {
             client: ScHttpClient::from_env()?,
+            likes: LikesCursors::default(),
         })
     }
 
@@ -67,7 +68,7 @@ impl SoundCloudProvider {
         let items: Vec<Value> = resp
             .collection
             .iter()
-            .map(|t| track_to_wire(t, self.client.art_base(), "public"))
+            .map(|t| track_to_wire(t, self.client.art_base(), track_scope(t)))
             .collect();
         Ok(ResponseOutcome::json(json!({
             "items": items,
@@ -75,73 +76,6 @@ impl SoundCloudProvider {
             "has_more": resp.next_href.is_some(),
             "degraded": null
         })))
-    }
-
-    fn handle_fetch(
-        &self,
-        params: &Value,
-        oauth_token: Option<&str>,
-    ) -> Result<ResponseOutcome, PluginError> {
-        let Some(refs) = params.get("refs").and_then(Value::as_array) else {
-            return Err(PluginError::invalid_request("missing refs array"));
-        };
-        let mut track_ids = Vec::new();
-        let mut ordered_keys: Vec<FetchKey> = Vec::with_capacity(refs.len());
-        for entry in refs {
-            let Some(raw) = entry.as_str().or_else(|| {
-                entry
-                    .get("native")
-                    .or_else(|| entry.get("id"))
-                    .and_then(Value::as_str)
-            }) else {
-                continue;
-            };
-            if let Some(ck) = parse_collection_key(raw) {
-                ordered_keys.push(FetchKey::Collection(ck));
-            } else if let Some(tk) = parse_track_key(raw) {
-                if tk.secret_token.is_none() {
-                    track_ids.push(tk.id);
-                }
-                ordered_keys.push(FetchKey::Track(tk));
-            }
-        }
-
-        let hydrated = self.fetch_tracks_batched(&track_ids, oauth_token)?;
-        let mut items = Vec::with_capacity(ordered_keys.len());
-        for key in ordered_keys {
-            match key {
-                FetchKey::Track(tk) => {
-                    if let Some(secret) = tk.secret_token.as_deref() {
-                        if let Ok(track) = self.client.get_api_json::<ScTrack>(
-                            &format!("/tracks/{}", tk.id),
-                            &[("secret_token", secret)],
-                            oauth_token,
-                        ) {
-                            items.push(track_to_wire(&track, self.client.art_base(), "account"));
-                        }
-                    } else if let Some(track) = hydrated.get(&tk.id) {
-                        items.push(track_to_wire(track, self.client.art_base(), "public"));
-                    }
-                }
-                FetchKey::Collection(CollectionKey::Playlist { id, secret_token }) => {
-                    let mut q = Vec::new();
-                    if let Some(sec) = secret_token.as_deref() {
-                        q.push(("secret_token", sec));
-                    }
-                    if let Ok(pl) = self.client.get_api_json::<ScPlaylist>(
-                        &format!("/playlists/{id}"),
-                        &q,
-                        oauth_token,
-                    ) {
-                        items.push(playlist_to_wire(&pl, self.client.art_base(), "public"));
-                    }
-                }
-                FetchKey::Collection(CollectionKey::Likes) => {
-                    items.push(likes_collection_wire());
-                }
-            }
-        }
-        Ok(ResponseOutcome::json(json!({ "items": items })))
     }
 
     fn handle_collections(
@@ -179,7 +113,7 @@ impl SoundCloudProvider {
             items.push(likes_collection_wire());
         }
         for pl in &resp.collection {
-            items.push(playlist_to_wire(pl, self.client.art_base(), "account"));
+            items.push(playlist_to_wire(pl, self.client.art_base(), PRIVATE));
         }
         Ok(ResponseOutcome::json(json!({
             "items": items,
@@ -218,26 +152,8 @@ impl SoundCloudProvider {
                     .with_status(401));
                 };
                 let me: ScUser = self.client.get_api_json("/me", &[], Some(token))?;
-                let resp: ScCollectionResp<ScLikeEntry> = self.client.get_api_json(
-                    &format!("/users/{}/likes", me.id),
-                    &[
-                        ("limit", &limit.min(50).to_string()),
-                        ("offset", &offset.to_string()),
-                        ("linked_partitioning", "1"),
-                    ],
-                    Some(token),
-                )?;
-                let items: Vec<Value> = resp
-                    .collection
-                    .iter()
-                    .filter_map(|e| e.track.as_ref())
-                    .map(|t| track_to_wire(t, self.client.art_base(), "account"))
-                    .collect();
-                Ok(ResponseOutcome::json(json!({
-                    "items": items,
-                    "total": resp.total_results,
-                    "has_more": resp.next_href.is_some()
-                })))
+                likes_page(&self.client, &self.likes, me.id, token, offset, limit)
+                    .map(ResponseOutcome::json)
             }
             CollectionKey::Playlist { id, secret_token } => {
                 let mut q = Vec::new();
@@ -248,6 +164,14 @@ impl SoundCloudProvider {
                     self.client
                         .get_api_json(&format!("/playlists/{id}"), &q, oauth_token)?;
                 let total = pl.tracks.len();
+                let private_list = pl.is_private();
+                let scope_of = |t: &ScTrack| {
+                    if private_list {
+                        PRIVATE
+                    } else {
+                        track_scope(t)
+                    }
+                };
                 let page_slice: Vec<ScTrack> =
                     pl.tracks.into_iter().skip(offset).take(limit).collect();
                 let stub_ids: Vec<u64> = page_slice
@@ -255,13 +179,17 @@ impl SoundCloudProvider {
                     .filter(|t| t.is_stub())
                     .map(|t| t.id)
                     .collect();
-                let hydrated = self.fetch_tracks_batched(&stub_ids, oauth_token)?;
+                let hydrated = fetch_tracks_batched(&self.client, &stub_ids, oauth_token)?;
                 let mut items = Vec::with_capacity(page_slice.len());
                 for entry in page_slice {
                     if !entry.is_stub() {
-                        items.push(track_to_wire(&entry, self.client.art_base(), "public"));
+                        items.push(track_to_wire(
+                            &entry,
+                            self.client.art_base(),
+                            scope_of(&entry),
+                        ));
                     } else if let Some(full) = hydrated.get(&entry.id) {
-                        items.push(track_to_wire(full, self.client.art_base(), "public"));
+                        items.push(track_to_wire(full, self.client.art_base(), scope_of(full)));
                     }
                 }
                 let has_more = offset.saturating_add(limit) < total;
@@ -272,31 +200,6 @@ impl SoundCloudProvider {
                 })))
             }
         }
-    }
-
-    fn fetch_tracks_batched(
-        &self,
-        ids: &[u64],
-        oauth_token: Option<&str>,
-    ) -> Result<HashMap<u64, ScTrack>, PluginError> {
-        let mut map = HashMap::new();
-        for chunk in ids.chunks(MAX_BATCH_IDS) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let joined = chunk
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let batch: Vec<ScTrack> =
-                self.client
-                    .get_api_json("/tracks", &[("ids", &joined)], oauth_token)?;
-            for track in batch {
-                map.insert(track.id, track);
-            }
-        }
-        Ok(map)
     }
 
     fn handle_complete_link(&self, params: &Value) -> Result<ResponseOutcome, PluginError> {
@@ -335,11 +238,6 @@ impl SoundCloudProvider {
     }
 }
 
-enum FetchKey {
-    Track(crate::model::TrackKey),
-    Collection(CollectionKey),
-}
-
 impl ProviderHandler for SoundCloudProvider {
     fn hello(&self) -> PluginHello {
         PluginHello {
@@ -356,6 +254,7 @@ impl ProviderHandler for SoundCloudProvider {
                 Capability::Locate,
             ],
             fetch_hosts: vec!["*.sndcdn.com".to_owned(), "*.soundcloud.cloud".to_owned()],
+            account_optional: true,
         }
     }
 
@@ -371,7 +270,7 @@ impl ProviderHandler for SoundCloudProvider {
             .filter(|s| !s.is_empty());
         match req.op.as_str() {
             "search" => self.handle_search(&req.params, oauth),
-            "fetch" => self.handle_fetch(&req.params, oauth),
+            "fetch" => handle_fetch(&self.client, &req.params, oauth),
             "collections" => self.handle_collections(&req.params, oauth),
             "collection_items" => self.handle_collection_items(&req.params, oauth),
             "locate" => handle_locate(&self.client, &req.params, oauth).map(ResponseOutcome::json),

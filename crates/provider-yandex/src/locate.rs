@@ -4,7 +4,8 @@
 use crate::client::{YmHttpClient, media_status_err};
 use crate::crypto::EncrawDecryptor;
 use crate::fileinfo::{
-    FileInfoResolver, Resolved, Transport, URL_TTL_MS, geo_blocked, now_ms, removed,
+    ALL_CODECS, FileInfoResolver, Resolved, Transport, URL_TTL_MS, codec_spec, geo_blocked, now_ms,
+    removed,
 };
 use crate::model::{Native, YmTrack};
 use serde_json::{Map, Value, json};
@@ -19,6 +20,17 @@ const CHUNK: usize = 16_384;
 pub(crate) struct Streamer {
     pub(crate) client: Arc<YmHttpClient>,
     pub(crate) resolver: FileInfoResolver,
+}
+
+/// Codec variant behind a `format_id` from `locate`, so `read` re-resolves the
+/// same quality the host pinned. Longest label wins (`flac_mp4` over `flac`).
+fn codec_for_format(format: &str) -> Option<&'static str> {
+    ALL_CODECS
+        .iter()
+        .filter_map(|c| codec_spec(c))
+        .filter(|s| format == s.label || format.starts_with(&format!("{}_", s.label)))
+        .max_by_key(|s| s.label.len())
+        .map(|s| s.codec_id)
 }
 
 fn track_id_param(params: &Value) -> Result<String, PluginError> {
@@ -135,7 +147,7 @@ impl Streamer {
 
         let mut resp = self.client.open_range(&resolved.url, offset, end)?;
         if matches!(resp.status().as_u16(), 401 | 403 | 410) {
-            self.resolver.invalidate(&track_id, None);
+            self.resolver.invalidate(&track_id);
             resolved = self.resolve_for_read(&track_id, want_format, token)?;
             resp = self.client.open_range(&resolved.url, offset, end)?;
         }
@@ -159,9 +171,10 @@ impl Streamer {
         want_format: Option<&str>,
         token: Option<&str>,
     ) -> Result<Resolved, PluginError> {
+        let pin = want_format.and_then(codec_for_format);
         let resolved = self
             .resolver
-            .resolve(&self.client, track_id, None, token, true)?;
+            .resolve(&self.client, track_id, pin, token, true)?;
         match want_format {
             Some(f) if f != resolved.format_id() => Err(PluginError::new(
                 "format.mismatch",
@@ -221,4 +234,19 @@ fn body_err(err: &std::io::Error) -> PluginError {
 
 fn short_body() -> PluginError {
     PluginError::new("upstream.short_body", "media body ended early", true).with_status(502)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::codec_for_format;
+
+    #[test]
+    fn format_ids_map_back_to_their_codec() {
+        assert_eq!(codec_for_format("flac_lossless"), Some("flac"));
+        assert_eq!(codec_for_format("flac_mp4_lossless"), Some("flac-mp4"));
+        assert_eq!(codec_for_format("he_aac_mp4_64"), Some("he-aac-mp4"));
+        assert_eq!(codec_for_format("aac_mp4_256"), Some("aac-mp4"));
+        assert_eq!(codec_for_format("mp3_320"), Some("mp3"));
+        assert_eq!(codec_for_format("opus_160"), None);
+    }
 }

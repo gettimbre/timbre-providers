@@ -99,6 +99,18 @@ impl ScHttpClient {
         &self.art_base
     }
 
+    pub(crate) fn api_base(&self) -> &str {
+        self.api_base.trim_end_matches('/')
+    }
+
+    /// `next_href` cursors carry the OAuth header, so they must stay on the API origin.
+    pub(crate) fn is_api_url(&self, raw: &str) -> bool {
+        match (Url::parse(raw), Url::parse(&self.api_base)) {
+            (Ok(a), Ok(b)) => a.origin() == b.origin(),
+            _ => false,
+        }
+    }
+
     /// Execute a `GET` request against `{api_base}{path}` with automatic
     /// `client_id` injection, single-flight rotation on `401`/`403`, optional
     /// OAuth bearer header, and `429` backoff.

@@ -2,8 +2,11 @@
 //! playlist item paging with order-preserving batch hydration of track stubs.
 
 use crate::client::YmHttpClient;
+use crate::model::YmTrackPosition;
 use crate::model::{Native, YmAlbum, YmLikes, YmPlaylist, YmStatus, YmTrack, YmTrackShort};
-use crate::wire::{likes_collection_wire, playlist_to_wire, track_to_wire};
+use crate::wire::{
+    PRIVATE, PUBLIC, likes_collection_wire, playlist_scope, playlist_to_wire, track_to_wire,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -117,11 +120,24 @@ pub(crate) fn list_collections(
     all.extend(
         playlists
             .iter()
-            .filter_map(|pl| playlist_to_wire(pl, client.art_base(), "account")),
+            .filter_map(|pl| playlist_to_wire(pl, client.art_base(), PRIVATE)),
     );
     let total = all.len();
     let items: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
     Ok(page_json(&items, total, offset, limit))
+}
+
+/// Album volumes carry order but tracks may lack `albums[].trackPosition`.
+fn with_position(mut t: YmTrack, disc: usize, index: usize) -> YmTrack {
+    if let Some(a) = t.albums.first_mut()
+        && a.track_position.is_none()
+    {
+        a.track_position = Some(YmTrackPosition {
+            volume: u32::try_from(disc + 1).ok(),
+            index: u32::try_from(index + 1).ok(),
+        });
+    }
+    t
 }
 
 #[derive(Deserialize)]
@@ -159,27 +175,38 @@ pub(crate) fn collection_items(
                 .skip(offset)
                 .take(limit)
                 .collect();
-            let items = hydrate_shorts(client, page, Some(token), "account")?;
+            let items = hydrate_shorts(client, page, Some(token), PRIVATE)?;
             Ok(page_json(&items, total, offset, limit))
         }
         Native::Playlist { uid, kind } => {
             let pl: YmPlaylist =
                 client.get_json(&format!("/users/{uid}/playlists/{kind}"), &[], token)?;
             let total = pl.tracks.len();
+            let scope = playlist_scope(&pl);
             let page: Vec<YmTrackShort> = pl.tracks.into_iter().skip(offset).take(limit).collect();
-            let items = hydrate_shorts(client, page, token, "public")?;
+            let items = hydrate_shorts(client, page, token, scope)?;
             Ok(page_json(&items, total, offset, limit))
         }
         Native::Album(id) => {
             let album: YmAlbum =
                 client.get_json(&format!("/albums/{id}/with-tracks"), &[], token)?;
-            let all: Vec<YmTrack> = album.volumes.into_iter().flatten().collect();
+            let all: Vec<YmTrack> = album
+                .volumes
+                .into_iter()
+                .enumerate()
+                .flat_map(|(disc, tracks)| {
+                    tracks
+                        .into_iter()
+                        .enumerate()
+                        .map(move |(i, t)| with_position(t, disc, i))
+                })
+                .collect();
             let total = all.len();
             let items: Vec<Value> = all
                 .iter()
                 .skip(offset)
                 .take(limit)
-                .map(|t| track_to_wire(t, art, "public"))
+                .map(|t| track_to_wire(t, art, PUBLIC))
                 .collect();
             Ok(page_json(&items, total, offset, limit))
         }
@@ -196,7 +223,7 @@ pub(crate) fn collection_items(
             let items: Vec<Value> = resp
                 .tracks
                 .iter()
-                .map(|t| track_to_wire(t, art, "public"))
+                .map(|t| track_to_wire(t, art, PUBLIC))
                 .collect();
             Ok(json!({ "items": items, "total": null, "has_more": count >= limit }))
         }

@@ -6,6 +6,13 @@ use crate::model::{
 use serde_json::{Value, json};
 
 pub(crate) const PROVIDER_ID: &str = "yandex";
+/// The host keeps only `"account"` out of the shared snapshot cache.
+pub(crate) const PRIVATE: &str = "account";
+pub(crate) const PUBLIC: &str = "public";
+
+pub(crate) fn playlist_scope(pl: &YmPlaylist) -> &'static str {
+    if pl.is_public() { PUBLIC } else { PRIVATE }
+}
 
 fn wire_id(native: &str) -> String {
     format!("{PROVIDER_ID}~{native}")
@@ -45,13 +52,16 @@ pub(crate) fn track_to_wire(track: &YmTrack, art_base: &str, scope: &str) -> Val
         ],
     );
     let album_ref = album.map(|a| wire_id(&Native::Album(a.id.clone()).encode()));
+    let position = album.and_then(|a| a.track_position);
     json!({
         "id": wire_id(&native),
         "native": native,
         "kind": "track",
         "title": title,
         "artists": artists_wire(&track.artists),
-        "album_id": album_ref,
+        "album_ref": album_ref,
+        "track_number": position.and_then(|p| p.index),
+        "disc_number": position.and_then(|p| p.volume),
         "album_name": album.and_then(|a| a.title.clone()),
         "duration_ms": track.duration_ms,
         "art_key": art_key,
@@ -95,7 +105,7 @@ pub(crate) fn artist_to_wire(artist: &YmArtist, art_base: &str) -> Value {
         "artists": [],
         "art_key": art_key,
         "art_url": art_url,
-        "scope": "public"
+        "scope": PUBLIC
     })
 }
 
@@ -139,6 +149,6 @@ pub(crate) fn likes_collection_wire(count: Option<usize>) -> Value {
         "artists": [],
         "track_count": count,
         "delivery": "bytes",
-        "scope": "account"
+        "scope": PRIVATE
     })
 }

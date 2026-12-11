@@ -9,6 +9,7 @@ mod fileinfo;
 mod locate;
 mod model;
 mod provider;
+mod search;
 mod sign;
 mod wire;
 
