@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/provider-soundcloud", "crates/provider-spotify", "crates/provider-yandex"]
+members = ["crates/provider-soundcloud", "crates/provider-spotify", "crates/provider-yandex", "crates/provider-ytm"]
 
 [workspace.package]
 version = "0.1.0"

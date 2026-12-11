@@ -49,10 +49,27 @@ from the Timbre server core.
     optional `TIMBRE_YM_QUALITY` (`lossless`/`hq`/`nq`), `TIMBRE_YM_TRANSPORT`
     (`encraw`/`raw`), `TIMBRE_YM_CLIENT`, `TIMBRE_YM_API_BASE`, `TIMBRE_YM_ART_BASE`.
 
+- `provider-ytm` (`crates/provider-ytm`):
+  - InnerTube `WEB_REMIX` search (songs, albums, artists, playlists with
+    continuation paging), `fetch` via `next` / `browse`, album and artist pages,
+    largest `lh3` / `yt3` / `i.ytimg.com` artwork.
+  - BYOC browser cookies (`Cookie` header, signed with `SAPISIDHASH`) for Liked
+    Music, saved playlists, albums and artists; personal lists use
+    `scope: "account"`; signed-out cookies surface as 401.
+  - Audio from `ANDROID_VR` `/player`: WebM Opus (itag 251) first, M4A AAC
+    (itag 140) fallback, `http` locators pinned by itag (`variant`), or
+    `proxied` reads when `TIMBRE_PROXY_URL` / `TIMBRE_YTM_DELIVERY=proxied`
+    binds stream URLs to the plugin's egress.
+  - Optional `yt-dlp` fallback (`TIMBRE_YTDLP_BIN` or `PATH`, disabled with
+    `TIMBRE_YTM_YTDLP=off`) started via the SDK spawner, passing
+    `TIMBRE_PROXY_URL` and `TIMBRE_YTM_PO_TOKEN`.
+  - Closed `unavailable.{geo,removed,preview_only}` / 401 mapping for
+    region-locked, removed, Premium-only, age- and sign-in-gated videos.
+
 ## Building & Verifying
 
 ```sh
-cargo build --release --bin provider-soundcloud --bin provider-spotify --bin provider-yandex
+cargo build --release --bin provider-soundcloud --bin provider-spotify --bin provider-yandex --bin provider-ytm
 cargo test
 ```
 

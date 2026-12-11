@@ -1,0 +1,287 @@
+//! `InnerTube` transport: JSON `POST`s with client context, BYOC cookie
+//! signing, `429 Retry-After` backoff, closed status mapping, and ranged
+//! media reads through the same egress proxy.
+
+use crate::auth::Session;
+use serde_json::{Value, json};
+use std::time::Duration;
+use timbre_provider_sdk::PluginError;
+use ureq::http::Response;
+use ureq::{Agent, Body};
+
+const MAX_RETRY_SLEEP_SECS: u64 = 5;
+const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Client {
+    /// Music web client: catalog, library, continuations.
+    WebRemix,
+    /// Player client that returns plain stream URLs without a JS signature.
+    AndroidVr,
+}
+
+pub(crate) struct Config {
+    pub(crate) api_base: String,
+    pub(crate) origin: String,
+    pub(crate) web_version: String,
+    pub(crate) vr_version: String,
+    pub(crate) visitor_data: Option<String>,
+    pub(crate) po_token: Option<String>,
+    pub(crate) proxy: Option<String>,
+}
+
+fn env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+impl Config {
+    pub(crate) fn from_env() -> Self {
+        Self {
+            api_base: env("TIMBRE_YTM_API_BASE")
+                .unwrap_or_else(|| "https://music.youtube.com/youtubei/v1".to_owned()),
+            origin: env("TIMBRE_YTM_ORIGIN")
+                .unwrap_or_else(|| "https://music.youtube.com".to_owned()),
+            web_version: env("TIMBRE_YTM_CLIENT_VERSION")
+                .unwrap_or_else(|| "1.20261201.01.00".to_owned()),
+            vr_version: env("TIMBRE_YTM_PLAYER_CLIENT_VERSION")
+                .unwrap_or_else(|| "1.65.10".to_owned()),
+            visitor_data: env("TIMBRE_YTM_VISITOR_DATA"),
+            po_token: env("TIMBRE_YTM_PO_TOKEN"),
+            proxy: env("TIMBRE_PROXY_URL"),
+        }
+    }
+}
+
+pub(crate) struct WebClient {
+    agent: Agent,
+    pub(crate) cfg: Config,
+}
+
+pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
+    match status {
+        401 | 403 => PluginError::new(
+            "auth.unauthorized",
+            "YouTube Music rejected the session; re-link fresh cookies",
+            false,
+        )
+        .with_status(401),
+        404 => PluginError::new("not_found", "YouTube Music has no such entity", false)
+            .with_status(404),
+        429 => PluginError::new(
+            "upstream.rate_limited",
+            format!("rate limited; retry after {}s", retry_after.unwrap_or(60)),
+            true,
+        )
+        .with_status(429),
+        400 => PluginError::invalid_request("InnerTube rejected the request").with_status(400),
+        s => PluginError::new("upstream.http", format!("InnerTube returned {s}"), s >= 500)
+            .with_status(502),
+    }
+}
+
+fn transport(err: &ureq::Error) -> PluginError {
+    PluginError::new("upstream.transport", format!("HTTP error: {err}"), true).with_status(502)
+}
+
+fn retry_after(resp: &Response<Body>) -> Option<u64> {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse().ok())
+}
+
+impl WebClient {
+    pub(crate) fn new(cfg: Config) -> Result<Self, String> {
+        let mut builder = Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(25)))
+            .http_status_as_error(false);
+        if let Some(p) = cfg.proxy.as_deref() {
+            let proxy =
+                ureq::Proxy::new(p).map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?;
+            builder = builder.proxy(Some(proxy));
+        }
+        Ok(Self {
+            agent: builder.build().into(),
+            cfg,
+        })
+    }
+
+    fn context(&self, client: Client) -> Value {
+        match client {
+            Client::WebRemix => json!({
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": self.cfg.web_version,
+                    "hl": "en",
+                    "visitorData": self.cfg.visitor_data
+                },
+                "user": { "lockedSafetyMode": false }
+            }),
+            Client::AndroidVr => json!({
+                "client": {
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": self.cfg.vr_version,
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "androidSdkVersion": 32,
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "hl": "en",
+                    "visitorData": self.cfg.visitor_data
+                }
+            }),
+        }
+    }
+
+    /// `POST {api}/{endpoint}`; the session is only sent with `WEB_REMIX`.
+    pub(crate) fn post(
+        &self,
+        endpoint: &str,
+        query: &[(&str, &str)],
+        mut body: Value,
+        client: Client,
+        session: Option<&Session>,
+    ) -> Result<Value, PluginError> {
+        if let Some(map) = body.as_object_mut() {
+            map.insert("context".into(), self.context(client));
+        }
+        let payload = body.to_string();
+        let mut url = url::Url::parse(&format!("{}/{endpoint}", self.cfg.api_base))
+            .map_err(|_| PluginError::internal("bad InnerTube URL"))?;
+        url.query_pairs_mut().append_pair("prettyPrint", "false");
+        for (k, v) in query {
+            url.query_pairs_mut().append_pair(k, v);
+        }
+        for attempt in 0..3_u8 {
+            let mut req = self
+                .agent
+                .post(url.as_str())
+                .header("Content-Type", "application/json")
+                .header("Origin", &self.cfg.origin)
+                .header("X-Origin", &self.cfg.origin);
+            req = match client {
+                Client::WebRemix => req
+                    .header("User-Agent", WEB_UA)
+                    .header("X-YouTube-Client-Name", "67")
+                    .header("X-YouTube-Client-Version", &self.cfg.web_version),
+                Client::AndroidVr => req
+                    .header("User-Agent", VR_UA)
+                    .header("X-YouTube-Client-Name", "28"),
+            };
+            if let Some(v) = self.cfg.visitor_data.as_deref() {
+                req = req.header("X-Goog-Visitor-Id", v);
+            }
+            if let (Client::WebRemix, Some(s)) = (client, session) {
+                req = req
+                    .header("Cookie", &s.cookie)
+                    .header("Authorization", &s.authorization(&self.cfg.origin))
+                    .header("X-Goog-AuthUser", "0");
+            }
+            let mut resp = req.send(payload.as_str()).map_err(|e| transport(&e))?;
+            let status = resp.status().as_u16();
+            if status == 429 {
+                let wait = retry_after(&resp);
+                if attempt < 2 && wait.is_some_and(|s| s <= MAX_RETRY_SLEEP_SECS) {
+                    std::thread::sleep(Duration::from_secs(wait.unwrap_or(0)));
+                    continue;
+                }
+                return Err(status_error(429, wait));
+            }
+            if !(200..300).contains(&status) {
+                return Err(status_error(status, None));
+            }
+            let text = resp
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| transport(&e))?;
+            return serde_json::from_str(&text).map_err(|_| {
+                PluginError::new("upstream.decode", "InnerTube returned non-JSON", true)
+                    .with_status(502)
+            });
+        }
+        Err(status_error(429, None))
+    }
+
+    /// Ranged media `GET` with optional extra headers from the resolver.
+    pub(crate) fn get_range(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        start: u64,
+        end: u64,
+    ) -> Result<Response<Body>, PluginError> {
+        let mut req = self
+            .agent
+            .get(url)
+            .header("Range", &format!("bytes={start}-{end}"));
+        for (k, v) in headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        req.call().map_err(|e| transport(&e))
+    }
+
+    /// Exact size from `Content-Range: bytes 0-0/<total>`.
+    pub(crate) fn probe_size(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<Option<u64>, PluginError> {
+        let resp = self.get_range(url, headers, 0, 0)?;
+        if !matches!(resp.status().as_u16(), 200 | 206) {
+            return Err(media_status(resp.status().as_u16()));
+        }
+        Ok(resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit_once('/'))
+            .and_then(|(_, t)| t.trim().parse().ok()))
+    }
+}
+
+pub(crate) fn media_status(status: u16) -> PluginError {
+    match status {
+        403 | 410 => {
+            PluginError::new("upstream.url_expired", "stream URL expired", true).with_status(410)
+        }
+        451 => PluginError::new("unavailable.geo", "stream blocked in this region", false)
+            .with_status(451),
+        s => PluginError::new("upstream.media", format!("media host returned {s}"), true)
+            .with_status(502),
+    }
+}
+
+/// `responseContext.serviceTrackingParams[].params[] {key: logged_in}`.
+pub(crate) fn logged_in(resp: &Value) -> Option<bool> {
+    resp.pointer("/responseContext/serviceTrackingParams")?
+        .as_array()?
+        .iter()
+        .filter_map(|s| s.get("params")?.as_array())
+        .flatten()
+        .find(|p| p.get("key").and_then(Value::as_str) == Some("logged_in"))
+        .and_then(|p| p.get("value")?.as_str())
+        .map(|v| v == "1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statuses_map_to_closed_codes() {
+        assert_eq!(status_error(401, None).status, 401);
+        assert_eq!(status_error(403, None).code, "auth.unauthorized");
+        assert!(status_error(429, Some(30)).message.contains("30"));
+        assert!(status_error(503, None).retryable);
+        assert_eq!(media_status(410).code, "upstream.url_expired");
+        let r = json!({ "responseContext": { "serviceTrackingParams": [
+            { "service": "GFEEDBACK", "params": [{ "key": "logged_in", "value": "0" }] }
+        ] } });
+        assert_eq!(logged_in(&r), Some(false));
+        assert_eq!(logged_in(&json!({})), None);
+    }
+}
