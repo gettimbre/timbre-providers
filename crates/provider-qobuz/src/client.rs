@@ -1,0 +1,276 @@
+//! Qobuz `api.json/0.2` transport: BYOC app id header, optional user token,
+//! `request_sig` signing, `429 Retry-After` backoff, closed status mapping
+//! and ranged media reads through the same egress proxy.
+
+use md5::{Digest, Md5};
+use serde_json::Value;
+use std::fmt::Write as _;
+use std::time::Duration;
+use timbre_provider_sdk::PluginError;
+use ureq::http::Response;
+use ureq::{Agent, Body};
+
+const MAX_RETRY_SLEEP_SECS: u64 = 5;
+const UA: &str = "timbre-provider-qobuz";
+
+fn env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) struct Config {
+    pub(crate) api_base: String,
+    pub(crate) app_id: Option<String>,
+    pub(crate) app_secret: Option<String>,
+    pub(crate) proxy: Option<String>,
+    pub(crate) proxied: bool,
+}
+
+impl Config {
+    pub(crate) fn from_env() -> Self {
+        let proxy = env("TIMBRE_PROXY_URL");
+        let proxied = match env("TIMBRE_QOBUZ_DELIVERY").as_deref() {
+            Some("proxied") => true,
+            Some("http") => false,
+            _ => proxy.is_some(),
+        };
+        Self {
+            api_base: env("TIMBRE_QOBUZ_API_BASE")
+                .unwrap_or_else(|| "https://www.qobuz.com/api.json/0.2".to_owned()),
+            app_id: env("TIMBRE_QOBUZ_APP_ID"),
+            app_secret: env("TIMBRE_QOBUZ_APP_SECRET"),
+            proxy,
+            proxied,
+        }
+    }
+}
+
+pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
+    match status {
+        401 => PluginError::new(
+            "auth.unauthorized",
+            "Qobuz rejected the user token; link the account again",
+            false,
+        )
+        .with_status(401),
+        403 => {
+            PluginError::new("auth.forbidden", "Qobuz refused this request", false).with_status(403)
+        }
+        404 => PluginError::new("not_found", "Qobuz has no such entity", false).with_status(404),
+        429 => PluginError::new(
+            "upstream.rate_limited",
+            format!("rate limited; retry after {}s", retry_after.unwrap_or(60)),
+            true,
+        )
+        .with_status(429),
+        400 => PluginError::invalid_request("Qobuz rejected the request").with_status(400),
+        s => PluginError::new("upstream.http", format!("Qobuz returned {s}"), s >= 500)
+            .with_status(502),
+    }
+}
+
+pub(crate) fn transport(err: &ureq::Error) -> PluginError {
+    PluginError::new("upstream.transport", format!("HTTP error: {err}"), true).with_status(502)
+}
+
+fn retry_after(resp: &Response<Body>) -> Option<u64> {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse().ok())
+}
+
+/// `md5("trackgetFileUrlformat_id{fid}intentstreamtrack_id{tid}{ts}{secret}")`.
+pub(crate) fn file_url_sig(track_id: &str, format_id: u32, ts: &str, secret: &str) -> String {
+    let raw =
+        format!("trackgetFileUrlformat_id{format_id}intentstreamtrack_id{track_id}{ts}{secret}");
+    hex(&Md5::digest(raw.as_bytes()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::with_capacity(32), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+pub(crate) struct QobuzClient {
+    agent: Agent,
+    pub(crate) cfg: Config,
+}
+
+impl QobuzClient {
+    pub(crate) fn new(cfg: Config) -> Result<Self, String> {
+        let mut builder = Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(25)))
+            .http_status_as_error(false);
+        if let Some(p) = cfg.proxy.as_deref() {
+            let proxy =
+                ureq::Proxy::new(p).map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?;
+            builder = builder.proxy(Some(proxy));
+        }
+        Ok(Self {
+            agent: builder.build().into(),
+            cfg,
+        })
+    }
+
+    pub(crate) fn app_id(&self) -> Result<&str, PluginError> {
+        self.cfg.app_id.as_deref().ok_or_else(|| {
+            PluginError::new(
+                "config.app_id_missing",
+                "set TIMBRE_QOBUZ_APP_ID to your own Qobuz application id",
+                false,
+            )
+            .with_status(503)
+        })
+    }
+
+    pub(crate) fn app_secret(&self) -> Result<&str, PluginError> {
+        self.cfg.app_secret.as_deref().ok_or_else(|| {
+            PluginError::new(
+                "config.app_secret_missing",
+                "set TIMBRE_QOBUZ_APP_SECRET to stream; the catalog works without it",
+                false,
+            )
+            .with_status(503)
+        })
+    }
+
+    /// `GET {api}/{endpoint}` (`post` sends the same pairs as a form body).
+    pub(crate) fn call(
+        &self,
+        endpoint: &str,
+        pairs: &[(&str, String)],
+        token: Option<&str>,
+        post: bool,
+    ) -> Result<Value, PluginError> {
+        let app_id = self.app_id()?;
+        let mut url = url::Url::parse(&format!("{}/{endpoint}", self.cfg.api_base))
+            .map_err(|_| PluginError::internal("bad Qobuz API URL"))?;
+        let form: String = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs.iter().map(|(k, v)| (*k, v.as_str())))
+            .finish();
+        if !post {
+            url.query_pairs_mut()
+                .extend_pairs(pairs.iter().map(|(k, v)| (*k, v.as_str())));
+        }
+        for attempt in 0..3_u8 {
+            let mut resp = if post {
+                let mut req = self
+                    .agent
+                    .post(url.as_str())
+                    .header("User-Agent", UA)
+                    .header("X-App-Id", app_id)
+                    .header("Content-Type", "application/x-www-form-urlencoded");
+                if let Some(t) = token {
+                    req = req.header("X-User-Auth-Token", t);
+                }
+                req.send(form.as_str())
+            } else {
+                let mut req = self
+                    .agent
+                    .get(url.as_str())
+                    .header("User-Agent", UA)
+                    .header("X-App-Id", app_id);
+                if let Some(t) = token {
+                    req = req.header("X-User-Auth-Token", t);
+                }
+                req.call()
+            }
+            .map_err(|e| transport(&e))?;
+            let status = resp.status().as_u16();
+            if status == 429 {
+                let wait = retry_after(&resp);
+                if attempt < 2 && wait.is_some_and(|s| s <= MAX_RETRY_SLEEP_SECS) {
+                    std::thread::sleep(Duration::from_secs(wait.unwrap_or(0)));
+                    continue;
+                }
+                return Err(status_error(429, wait));
+            }
+            if !(200..300).contains(&status) {
+                return Err(status_error(status, None));
+            }
+            let text = resp
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| transport(&e))?;
+            return serde_json::from_str(&text).map_err(|_| {
+                PluginError::new("upstream.decode", "Qobuz returned non-JSON", true)
+                    .with_status(502)
+            });
+        }
+        Err(status_error(429, None))
+    }
+
+    pub(crate) fn get(
+        &self,
+        endpoint: &str,
+        pairs: &[(&str, String)],
+        token: Option<&str>,
+    ) -> Result<Value, PluginError> {
+        self.call(endpoint, pairs, token, false)
+    }
+
+    pub(crate) fn get_range(
+        &self,
+        url: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Response<Body>, PluginError> {
+        self.agent
+            .get(url)
+            .header("User-Agent", UA)
+            .header("Range", &format!("bytes={start}-{end}"))
+            .call()
+            .map_err(|e| transport(&e))
+    }
+
+    /// Exact size from `Content-Range: bytes 0-0/<total>`.
+    pub(crate) fn probe_size(&self, url: &str) -> Result<Option<u64>, PluginError> {
+        let resp = self.get_range(url, 0, 0)?;
+        if !matches!(resp.status().as_u16(), 200 | 206) {
+            return Err(media_status(resp.status().as_u16()));
+        }
+        Ok(resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit_once('/'))
+            .and_then(|(_, t)| t.trim().parse().ok()))
+    }
+}
+
+pub(crate) fn media_status(status: u16) -> PluginError {
+    match status {
+        401 | 403 | 410 => {
+            PluginError::new("upstream.url_expired", "stream URL expired", true).with_status(410)
+        }
+        451 => PluginError::new("unavailable.geo", "stream blocked in this region", false)
+            .with_status(451),
+        s => PluginError::new("upstream.media", format!("media host returned {s}"), true)
+            .with_status(502),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_and_statuses() {
+        let raw = "trackgetFileUrlformat_id27intentstreamtrack_id1231700000000secret";
+        let expected = hex(&Md5::digest(raw.as_bytes()));
+        assert_eq!(file_url_sig("123", 27, "1700000000", "secret"), expected);
+        assert_eq!(file_url_sig("1", 5, "0", "").len(), 32);
+        assert_eq!(
+            hex(&Md5::digest(b"abc")),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        assert_eq!(status_error(401, None).code, "auth.unauthorized");
+        assert!(status_error(429, Some(30)).message.contains("30"));
+        assert_eq!(media_status(403).code, "upstream.url_expired");
+    }
+}

@@ -66,10 +66,23 @@ from the Timbre server core.
   - Closed `unavailable.{geo,removed,preview_only}` / 401 mapping for
     region-locked, removed, Premium-only, age- and sign-in-gated videos.
 
+- `provider-qobuz` (`crates/provider-qobuz`):
+  - BYOC only: `TIMBRE_QOBUZ_APP_ID` for every call, `TIMBRE_QOBUZ_APP_SECRET`
+    only for signed `track/getFileUrl` (without it the catalog still works and
+    playback answers `config.app_secret_missing`); `user_auth_token` is linked
+    through a token prompt.
+  - Search by `kinds`, fetch, album (discs, label, UPC, release type, best
+    bit depth and sample rate), artist (biography, top tracks, discography,
+    similar), typed collections over favorites and playlists, and
+    `library.write` for favorites and playlist edits.
+  - FLAC 24/192 (27), 24/96 (7), 16/44.1 (6) and MP3 320 (5) as `http`
+    locators pinned by `format_id`, or `proxied` reads under
+    `TIMBRE_PROXY_URL` / `TIMBRE_QOBUZ_DELIVERY=proxied`.
+
 ## Building & Verifying
 
 ```sh
-cargo build --release --bin provider-soundcloud --bin provider-spotify --bin provider-yandex --bin provider-ytm
+cargo build --release --bin provider-soundcloud --bin provider-spotify --bin provider-yandex --bin provider-ytm --bin provider-qobuz
 cargo test
 ```
 
