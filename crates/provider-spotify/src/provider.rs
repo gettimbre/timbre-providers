@@ -1,0 +1,191 @@
+//! `ProviderHandler` for Spotify: OAuth PKCE linking, Web API catalog and
+//! library, librespot-backed `locate` / `read`, `art.url`.
+
+use crate::api::{Authed, auth_required};
+use crate::audio::AudioSource;
+use crate::audio::http_source::HttpSource;
+use crate::catalog::{BatchSupport, fetch, search};
+use crate::client::{Config, WebClient};
+use crate::library::{collection_items, collections};
+use crate::model::{Me, art_url};
+use crate::pkce::PendingLinks;
+use crate::stream::Streamer;
+use crate::token::{Credential, TokenManager};
+use crate::wire::PROVIDER_ID;
+use serde_json::{Value, json};
+use timbre_provider_sdk::{
+    AuthKind, Capability, Delivery, PROTOCOL_VERSION, PluginError, PluginHello, ProviderHandler,
+    Request, RequestCtx, ResponseOutcome,
+};
+
+pub(crate) const SCOPES: &str = "streaming user-read-private user-read-email user-library-read \
+playlist-read-private playlist-read-collaborative user-follow-read";
+
+pub(crate) struct SpotifyProvider {
+    web: WebClient,
+    tokens: TokenManager,
+    links: PendingLinks,
+    batch: BatchSupport,
+    streamer: Streamer,
+}
+
+fn audio_source(cfg: &Config, web: &WebClient) -> Result<Box<dyn AudioSource>, String> {
+    if let Some(base) = cfg.audio_base.clone() {
+        return Ok(Box::new(HttpSource::new(web.agent().clone(), base)));
+    }
+    #[cfg(feature = "librespot")]
+    {
+        let client_id = cfg.client_id.clone().unwrap_or_default();
+        Ok(Box::new(
+            crate::audio::librespot_source::LibrespotSource::new(
+                client_id,
+                cfg.proxy_url.as_deref(),
+            )?,
+        ))
+    }
+    #[cfg(not(feature = "librespot"))]
+    {
+        Err("built without librespot; set TIMBRE_SPOTIFY_AUDIO_BASE".to_owned())
+    }
+}
+
+impl SpotifyProvider {
+    pub(crate) fn from_env() -> Result<Self, String> {
+        let web = WebClient::new(Config::from_env())?;
+        let source = audio_source(&web.cfg, &web)?;
+        Ok(Self {
+            web,
+            tokens: TokenManager::default(),
+            links: PendingLinks::default(),
+            batch: BatchSupport::default(),
+            streamer: Streamer::new(source),
+        })
+    }
+
+    fn begin_link(&self) -> Result<Value, PluginError> {
+        let client_id = self.web.cfg.require_client_id()?;
+        let redirect = self.web.cfg.redirect_uri.as_deref().ok_or_else(|| {
+            PluginError::new(
+                "config.redirect_uri_missing",
+                "set TIMBRE_SPOTIFY_REDIRECT_URI to a redirect URI registered in your Spotify app",
+                false,
+            )
+            .with_status(503)
+        })?;
+        let (state, challenge) = self.links.begin()?;
+        let mut url = url::Url::parse(&format!("{}/authorize", self.web.cfg.accounts_base))
+            .map_err(|_| PluginError::internal("bad accounts base"))?;
+        url.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", redirect)
+            .append_pair("scope", SCOPES)
+            .append_pair("state", &state)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("code_challenge", &challenge);
+        Ok(json!({ "kind": "oauth_url", "url": url.as_str(), "state": state }))
+    }
+
+    fn complete_link(&self, params: &Value) -> Result<Value, PluginError> {
+        let code = params
+            .get("secret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PluginError::invalid_request("missing authorization code"))?;
+        let state = params
+            .get("state")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PluginError::invalid_request("missing OAuth state"))?;
+        let verifier = self.links.take(state)?;
+        let client_id = self.web.cfg.require_client_id()?;
+        let redirect = self.web.cfg.redirect_uri.as_deref().unwrap_or_default();
+        let grant = self.web.token_request(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect),
+            ("client_id", client_id),
+            ("code_verifier", &verifier),
+        ])?;
+        let cred = Credential::from_grant(grant, None)?;
+        let me: Me = self.web.get_json("/me", &[], &cred.access_token)?;
+        Ok(json!({
+            "account_id": format!("sp-{}", me.id),
+            "display": me.display_name.filter(|d| !d.is_empty()).unwrap_or_else(|| me.id.clone()),
+            "generation": 1,
+            "credential": cred.encode()?
+        }))
+    }
+}
+
+impl ProviderHandler for SpotifyProvider {
+    fn hello(&self) -> PluginHello {
+        PluginHello {
+            protocol: PROTOCOL_VERSION,
+            provider_id: PROVIDER_ID.to_owned(),
+            display_name: "Spotify".to_owned(),
+            plugin_version: env!("CARGO_PKG_VERSION").to_owned(),
+            auth_kind: AuthKind::OAuthPkce,
+            deliveries: vec![Delivery::Bytes],
+            capabilities: vec![
+                Capability::Search,
+                Capability::Fetch,
+                Capability::Collections,
+                Capability::Locate,
+                Capability::Read,
+            ],
+            fetch_hosts: vec![
+                "i.scdn.co".to_owned(),
+                "mosaic.scdn.co".to_owned(),
+                "image-cdn-ak.spotifycdn.com".to_owned(),
+                "image-cdn-fa.spotifycdn.com".to_owned(),
+            ],
+        }
+    }
+
+    fn handle_request(
+        &self,
+        ctx: &RequestCtx,
+        req: Request,
+    ) -> Result<ResponseOutcome, PluginError> {
+        let p = &req.params;
+        match req.op.as_str() {
+            "account.begin_link" => return self.begin_link().map(ResponseOutcome::json),
+            "account.complete_link" => return self.complete_link(p).map(ResponseOutcome::json),
+            "art.url" => {
+                let key = p.get("art_key").and_then(Value::as_str).unwrap_or_default();
+                let url =
+                    art_url(key).ok_or_else(|| PluginError::invalid_request("invalid art_key"))?;
+                return Ok(ResponseOutcome::json(
+                    json!({ "url": url, "expires_at_ms": null }),
+                ));
+            }
+            "search" | "fetch" | "collections" | "collection_items" | "locate" | "read" => {}
+            other => {
+                return Err(PluginError::invalid_request(format!(
+                    "unknown op `{other}`"
+                )));
+            }
+        }
+        let acct = req
+            .account
+            .as_ref()
+            .filter(|a| !a.credential.is_empty())
+            .ok_or_else(auth_required)?;
+        let api = Authed {
+            web: &self.web,
+            tokens: &self.tokens,
+            acct,
+            sink: ctx,
+        };
+        let json = match req.op.as_str() {
+            "search" => search(&api, p),
+            "fetch" => fetch(&api, &self.batch, p),
+            "collections" => collections(&api, p),
+            "collection_items" => collection_items(&api, p),
+            "locate" => self.streamer.locate(&api, p),
+            _ => return self.streamer.read(&api, p),
+        };
+        json.map(ResponseOutcome::json)
+    }
+}

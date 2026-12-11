@@ -15,6 +15,26 @@ from the Timbre server core.
     truncated previews / geo-blocks / encrypted HLS, and shared `TIMBRE_PROXY_URL`
     egress support.
 
+- `provider-spotify` (`crates/provider-spotify`):
+  - BYOC OAuth 2.0 PKCE (S256) with your own Spotify app: no bundled client id.
+    Refresh is transparent and published as `CREDENTIALS_UPDATED`; the host CAS
+    answer decides whether the new generation is cached.
+  - Development Mode (February 2026) aware: search `limit <= 10`, batch
+    `?ids=` lookups fall back to single GETs once refused, playlist contents via
+    `/playlists/{id}/items`.
+  - Full metadata: ISRC/UPC, all artist credits, album ref, track/disc number,
+    release date and year, genres, copyrights, largest `i.scdn.co` cover,
+    `is_playable`/`restrictions`, codec and bitrate.
+  - Library: Liked Songs, `me/playlists`, saved albums and followed artists in
+    one honestly paged list; personal lists and their contents use
+    `scope: "account"`.
+  - Audio through `librespot` (Ogg Vorbis up to 320 kbps, Premium required),
+    exposed as `proxied` with the 167-byte Spotify header sliced off and
+    256 KiB chunked random access. No YouTube or other cross-provider fallback.
+  - Configuration: `TIMBRE_SPOTIFY_CLIENT_ID`, `TIMBRE_SPOTIFY_REDIRECT_URI`,
+    optional `TIMBRE_PROXY_URL`; `TIMBRE_SPOTIFY_API_BASE`,
+    `TIMBRE_SPOTIFY_ACCOUNTS_BASE` and `TIMBRE_SPOTIFY_AUDIO_BASE` exist for
+    mocks.
 - `provider-yandex` (`crates/provider-yandex`):
   - Search (tracks, albums, artists), batch `fetch` via `POST /tracks`, and
     `avatars.yandex.net` covers at `1000x1000`.
@@ -32,7 +52,7 @@ from the Timbre server core.
 ## Building & Verifying
 
 ```sh
-cargo build --release --bin provider-soundcloud --bin provider-yandex
+cargo build --release --bin provider-soundcloud --bin provider-spotify --bin provider-yandex
 cargo test
 ```
 

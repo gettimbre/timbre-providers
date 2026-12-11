@@ -1,0 +1,288 @@
+//! Spotify Web API / Accounts HTTP client: BYOC configuration, shared
+//! `TIMBRE_PROXY_URL` egress, token-bucket pacing, and `429 Retry-After`
+//! handling (short waits are slept, long bans are surfaced without sleeping).
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use timbre_provider_sdk::PluginError;
+use ureq::http::Response;
+use ureq::{Agent, Body};
+
+const DEFAULT_API_BASE: &str = "https://api.spotify.com/v1";
+const DEFAULT_ACCOUNTS_BASE: &str = "https://accounts.spotify.com";
+const USER_AGENT: &str = "timbre-provider-spotify";
+const MAX_RETRIES: u8 = 2;
+const MAX_SLEEP_SECS: u64 = 5;
+const BUCKET_CAPACITY: f64 = 8.0;
+const BUCKET_REFILL_PER_SEC: f64 = 4.0;
+
+pub(crate) struct Config {
+    pub(crate) client_id: Option<String>,
+    pub(crate) redirect_uri: Option<String>,
+    pub(crate) api_base: String,
+    pub(crate) accounts_base: String,
+    pub(crate) audio_base: Option<String>,
+    pub(crate) proxy_url: Option<String>,
+}
+
+impl Config {
+    pub(crate) fn from_env() -> Self {
+        let opt = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|s| s.trim().trim_end_matches('/').to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        Self {
+            client_id: opt("TIMBRE_SPOTIFY_CLIENT_ID"),
+            redirect_uri: opt("TIMBRE_SPOTIFY_REDIRECT_URI"),
+            api_base: opt("TIMBRE_SPOTIFY_API_BASE").unwrap_or_else(|| DEFAULT_API_BASE.into()),
+            accounts_base: opt("TIMBRE_SPOTIFY_ACCOUNTS_BASE")
+                .unwrap_or_else(|| DEFAULT_ACCOUNTS_BASE.into()),
+            audio_base: opt("TIMBRE_SPOTIFY_AUDIO_BASE"),
+            proxy_url: opt("TIMBRE_PROXY_URL"),
+        }
+    }
+
+    pub(crate) fn require_client_id(&self) -> Result<&str, PluginError> {
+        self.client_id.as_deref().ok_or_else(|| {
+            PluginError::new(
+                "config.client_id_missing",
+                "set TIMBRE_SPOTIFY_CLIENT_ID to your own Spotify app client id",
+                false,
+            )
+            .with_status(503)
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct TokenResponse {
+    pub(crate) access_token: String,
+    #[serde(default)]
+    pub(crate) refresh_token: Option<String>,
+    #[serde(default)]
+    pub(crate) expires_in: Option<u64>,
+    #[serde(default)]
+    pub(crate) scope: Option<String>,
+}
+
+pub(crate) struct WebClient {
+    agent: Agent,
+    pub(crate) cfg: Config,
+    bucket: Mutex<(f64, Instant)>,
+    bypass_bucket: bool,
+}
+
+impl WebClient {
+    pub(crate) fn new(cfg: Config) -> Result<Self, String> {
+        let proxy = match cfg.proxy_url.as_deref() {
+            Some(raw) => {
+                Some(ureq::Proxy::new(raw).map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?)
+            }
+            None => None,
+        };
+        let agent: Agent = Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .http_status_as_error(false)
+            .proxy(proxy)
+            .build()
+            .into();
+        let bypass_bucket = cfg.api_base.starts_with("http://127.0.0.1");
+        Ok(Self {
+            agent,
+            cfg,
+            bucket: Mutex::new((BUCKET_CAPACITY, Instant::now())),
+            bypass_bucket,
+        })
+    }
+
+    pub(crate) fn agent(&self) -> &Agent {
+        &self.agent
+    }
+
+    /// `GET {api_base}{path}` with a bearer token. `path` may be an absolute
+    /// `next` URL returned by a previous page.
+    pub(crate) fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        token: &str,
+    ) -> Result<T, PluginError> {
+        let url = if path.starts_with("http://") || path.starts_with("https://") {
+            path.to_owned()
+        } else {
+            format!("{}{path}", self.cfg.api_base)
+        };
+        let (status, retry_after, body) = self.send_with_backoff(|| {
+            let mut req = self
+                .agent
+                .get(&url)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/json")
+                .header("Authorization", &format!("Bearer {token}"));
+            for (k, v) in query {
+                req = req.query(*k, v);
+            }
+            req.call()
+        })?;
+        decode(status, retry_after, &body)
+    }
+
+    pub(crate) fn token_request(
+        &self,
+        form: &[(&str, &str)],
+    ) -> Result<TokenResponse, PluginError> {
+        let url = format!("{}/api/token", self.cfg.accounts_base);
+        let (status, retry_after, body) = self.send_with_backoff(|| {
+            self.agent
+                .post(&url)
+                .header("User-Agent", USER_AGENT)
+                .send_form(form.iter().copied())
+        })?;
+        if status == 400 || status == 401 {
+            return Err(PluginError::new(
+                "auth.unauthorized",
+                "Spotify rejected the authorization grant (revoked or expired); link the account again",
+                false,
+            )
+            .with_status(401));
+        }
+        decode(status, retry_after, &body)
+    }
+
+    fn send_with_backoff<F>(&self, send: F) -> Result<(u16, Option<u64>, String), PluginError>
+    where
+        F: Fn() -> Result<Response<Body>, ureq::Error>,
+    {
+        let mut attempt = 0_u8;
+        loop {
+            self.pace();
+            let mut resp = send().map_err(|e| {
+                PluginError::new("upstream.transport", format!("HTTP error: {e}"), true)
+                    .with_status(502)
+            })?;
+            let status = resp.status().as_u16();
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if status == 429 && attempt < MAX_RETRIES {
+                match retry_after {
+                    Some(secs) if secs > MAX_SLEEP_SECS => {}
+                    other => {
+                        let wait = other.map_or_else(
+                            || Duration::from_millis(250_u64 << u32::from(attempt)),
+                            Duration::from_secs,
+                        );
+                        std::thread::sleep(wait);
+                        attempt += 1;
+                        continue;
+                    }
+                }
+            }
+            let body = resp.body_mut().read_to_string().map_err(|e| {
+                PluginError::new("upstream.body", format!("read error: {e}"), true).with_status(502)
+            })?;
+            return Ok((status, retry_after, body));
+        }
+    }
+
+    fn pace(&self) {
+        if self.bypass_bucket {
+            return;
+        }
+        let wait = {
+            let mut g = self
+                .bucket
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            let tokens = (g.0 + now.duration_since(g.1).as_secs_f64() * BUCKET_REFILL_PER_SEC)
+                .min(BUCKET_CAPACITY);
+            *g = (tokens - 1.0, now);
+            (tokens < 1.0).then(|| Duration::from_secs_f64((1.0 - tokens) / BUCKET_REFILL_PER_SEC))
+        };
+        if let Some(d) = wait {
+            std::thread::sleep(d.min(Duration::from_secs(2)));
+        }
+    }
+}
+
+pub(crate) fn decode<T: DeserializeOwned>(
+    status: u16,
+    retry_after: Option<u64>,
+    body: &str,
+) -> Result<T, PluginError> {
+    match status {
+        200..=299 => {
+            serde_json::from_str(if body.is_empty() { "null" } else { body }).map_err(|e| {
+                PluginError::new(
+                    "upstream.invalid_json",
+                    format!("JSON decode error: {e}"),
+                    false,
+                )
+                .with_status(502)
+            })
+        }
+        _ => Err(status_error(status, retry_after)),
+    }
+}
+
+pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
+    match status {
+        400 => PluginError::invalid_request("Spotify rejected the request"),
+        401 => PluginError::new("auth.unauthorized", "Spotify access token rejected", false)
+            .with_status(401),
+        403 => PluginError::new(
+            "auth.forbidden",
+            "Spotify denied this endpoint for the app (Development Mode limits or missing scope)",
+            false,
+        )
+        .with_status(403),
+        404 => PluginError::not_found("Spotify resource not found"),
+        429 => PluginError::new(
+            "upstream.rate_limited",
+            match retry_after {
+                Some(secs) => format!("Spotify rate limit, retry after {secs}s"),
+                None => "Spotify rate limit".to_owned(),
+            },
+            true,
+        )
+        .with_status(429),
+        other => PluginError::new(
+            "upstream.http_error",
+            format!("Spotify returned HTTP {other}"),
+            other >= 500,
+        )
+        .with_status(502),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_mapping() {
+        assert_eq!(status_error(401, None).status, 401);
+        assert_eq!(status_error(403, None).code, "auth.forbidden");
+        assert_eq!(status_error(404, None).code, "not_found");
+        let rl = status_error(429, Some(86_400));
+        assert_eq!((rl.status, rl.retryable), (429, true));
+        assert!(rl.message.contains("86400"));
+        assert!(status_error(503, None).retryable);
+    }
+
+    #[test]
+    fn decode_ok_and_empty_body() -> Result<(), PluginError> {
+        let v: serde_json::Value = decode(200, None, r#"{"a":1}"#)?;
+        assert_eq!(v.get("a").and_then(serde_json::Value::as_u64), Some(1));
+        let n: Option<u8> = decode(204, None, "")?;
+        assert_eq!(n, None);
+        Ok(())
+    }
+}

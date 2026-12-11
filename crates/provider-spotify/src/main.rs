@@ -1,0 +1,42 @@
+//! Out-of-process `timbre-provider-v1` plugin for Spotify: bring-your-own
+//! client id (OAuth PKCE), Web API metadata, librespot Ogg Vorbis playback.
+
+#![forbid(unsafe_code)]
+
+mod api;
+mod audio;
+mod catalog;
+mod client;
+mod library;
+mod model;
+mod pkce;
+mod provider;
+mod stream;
+mod token;
+mod wire;
+
+use provider::SpotifyProvider;
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let pipes = match timbre_provider_sdk::init() {
+        Ok(pipes) => pipes,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "provider-spotify init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let handler = match SpotifyProvider::from_env() {
+        Ok(provider) => provider,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "provider-spotify config failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(err) = timbre_provider_sdk::run(pipes, handler) {
+        let _ = writeln!(io::stderr(), "provider-spotify runtime failed: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}

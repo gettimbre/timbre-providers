@@ -1,0 +1,296 @@
+//! Credential blob, transparent access-token refresh, and `CredentialsUpdated`
+//! publication honouring the host's CAS answer.
+
+use crate::client::TokenResponse;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use timbre_provider_sdk::{AccountContext, PluginError, RequestCtx};
+
+const REFRESH_SKEW_MS: u64 = 60_000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Credential {
+    pub(crate) access_token: String,
+    pub(crate) refresh_token: String,
+    pub(crate) expires_at_ms: u64,
+    #[serde(default)]
+    pub(crate) scope: Option<String>,
+}
+
+impl Credential {
+    pub(crate) fn from_grant(
+        grant: TokenResponse,
+        prev_refresh: Option<&str>,
+    ) -> Result<Self, PluginError> {
+        let refresh_token = grant
+            .refresh_token
+            .or_else(|| prev_refresh.map(str::to_owned))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PluginError::new(
+                    "upstream.no_refresh_token",
+                    "grant had no refresh token",
+                    false,
+                )
+                .with_status(502)
+            })?;
+        Ok(Self {
+            access_token: grant.access_token,
+            refresh_token,
+            expires_at_ms: now_ms().saturating_add(grant.expires_in.unwrap_or(3_600) * 1_000),
+            scope: grant.scope,
+        })
+    }
+
+    pub(crate) fn parse(blob: &str) -> Result<Self, PluginError> {
+        serde_json::from_str(blob).map_err(|_| {
+            PluginError::new(
+                "auth.unauthorized",
+                "stored Spotify credential is unreadable",
+                false,
+            )
+            .with_status(401)
+        })
+    }
+
+    pub(crate) fn encode(&self) -> Result<String, PluginError> {
+        serde_json::to_string(self).map_err(|e| PluginError::internal(e.to_string()))
+    }
+
+    fn fresh(&self, now: u64) -> bool {
+        self.expires_at_ms > now.saturating_add(REFRESH_SKEW_MS)
+    }
+}
+
+/// Where rotated credentials go: the host via `CredentialsUpdated`.
+pub(crate) trait CredentialSink {
+    fn publish(
+        &self,
+        account: &str,
+        generation: u64,
+        credential: String,
+    ) -> Result<bool, PluginError>;
+}
+
+impl CredentialSink for RequestCtx {
+    fn publish(
+        &self,
+        account: &str,
+        generation: u64,
+        credential: String,
+    ) -> Result<bool, PluginError> {
+        self.emit_credentials_updated(account, generation, credential)
+    }
+}
+
+pub(crate) trait Refresher {
+    fn refresh(&self, refresh_token: &str) -> Result<TokenResponse, PluginError>;
+}
+
+#[derive(Default)]
+pub(crate) struct TokenManager {
+    cache: Mutex<HashMap<String, (u64, Credential)>>,
+    refresh_lock: Mutex<()>,
+}
+
+impl TokenManager {
+    /// Current access token for `acct`, refreshing when near expiry or when
+    /// `force` (after an upstream `401`).
+    pub(crate) fn access_token(
+        &self,
+        acct: &AccountContext,
+        refresher: &dyn Refresher,
+        sink: &dyn CredentialSink,
+        force: bool,
+    ) -> Result<String, PluginError> {
+        let (generation, cred) = self.current(acct)?;
+        if !force && cred.fresh(now_ms()) {
+            return Ok(cred.access_token);
+        }
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Another worker may have refreshed while we waited.
+        let (generation_now, cred_now) = self.current(acct)?;
+        if generation_now > generation && cred_now.fresh(now_ms()) {
+            return Ok(cred_now.access_token);
+        }
+        let grant = refresher.refresh(&cred_now.refresh_token)?;
+        let next = Credential::from_grant(grant, Some(&cred_now.refresh_token))?;
+        let next_gen = generation_now.saturating_add(1);
+        let accepted = sink.publish(&acct.id, next_gen, next.encode()?)?;
+        let mut cache = self.lock();
+        if accepted {
+            cache.insert(acct.id.clone(), (next_gen, next.clone()));
+        } else {
+            // The host holds a newer generation; the next request carries it.
+            cache.remove(&acct.id);
+        }
+        Ok(next.access_token)
+    }
+
+    fn current(&self, acct: &AccountContext) -> Result<(u64, Credential), PluginError> {
+        if let Some((generation, cred)) = self.lock().get(&acct.id)
+            && *generation >= acct.version
+        {
+            return Ok((*generation, cred.clone()));
+        }
+        Ok((acct.version, Credential::parse(&acct.credential)?))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u64, Credential)>> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    struct FakeRefresher(Cell<u32>);
+    impl Refresher for FakeRefresher {
+        fn refresh(&self, refresh_token: &str) -> Result<TokenResponse, PluginError> {
+            self.0.set(self.0.get() + 1);
+            if refresh_token == "revoked" {
+                return Err(PluginError::new("auth.unauthorized", "x", false).with_status(401));
+            }
+            Ok(TokenResponse {
+                access_token: format!("at-{}", self.0.get()),
+                refresh_token: None,
+                expires_in: Some(3_600),
+                scope: None,
+            })
+        }
+    }
+
+    struct FakeSink {
+        accept: bool,
+        seen: RefCell<Vec<(String, u64, String)>>,
+    }
+    impl CredentialSink for FakeSink {
+        fn publish(
+            &self,
+            account: &str,
+            generation: u64,
+            credential: String,
+        ) -> Result<bool, PluginError> {
+            self.seen
+                .borrow_mut()
+                .push((account.to_owned(), generation, credential));
+            Ok(self.accept)
+        }
+    }
+
+    fn acct(
+        expires_at_ms: u64,
+        refresh: &str,
+        version: u64,
+    ) -> Result<AccountContext, PluginError> {
+        let cred = Credential {
+            access_token: "at-0".into(),
+            refresh_token: refresh.into(),
+            expires_at_ms,
+            scope: None,
+        };
+        Ok(AccountContext {
+            id: "sp-1".into(),
+            version,
+            credential: cred.encode()?,
+        })
+    }
+
+    #[test]
+    fn fresh_token_is_used_without_refresh() -> Result<(), PluginError> {
+        let (r, s) = (
+            FakeRefresher(Cell::new(0)),
+            FakeSink {
+                accept: true,
+                seen: RefCell::default(),
+            },
+        );
+        let tm = TokenManager::default();
+        let tok = tm.access_token(&acct(now_ms() + 3_600_000, "rt", 3)?, &r, &s, false)?;
+        assert_eq!((tok.as_str(), r.0.get()), ("at-0", 0));
+        assert!(s.seen.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_token_rotates_and_publishes_next_generation() -> Result<(), PluginError> {
+        let (r, s) = (
+            FakeRefresher(Cell::new(0)),
+            FakeSink {
+                accept: true,
+                seen: RefCell::default(),
+            },
+        );
+        let tm = TokenManager::default();
+        let a = acct(1, "rt", 3)?;
+        assert_eq!(tm.access_token(&a, &r, &s, false)?, "at-1");
+        let seen = s.seen.borrow();
+        let (account, generation, blob) = seen
+            .first()
+            .ok_or_else(|| PluginError::internal("no publish"))?;
+        assert_eq!((account.as_str(), *generation), ("sp-1", 4));
+        let rotated = Credential::parse(blob)?;
+        assert_eq!(
+            (
+                rotated.access_token.as_str(),
+                rotated.refresh_token.as_str()
+            ),
+            ("at-1", "rt")
+        );
+        drop(seen);
+        // Accepted: the cached generation 4 is reused for the stale host context (v3).
+        assert_eq!(tm.access_token(&a, &r, &s, false)?, "at-1");
+        assert_eq!(r.0.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_cas_drops_cache_and_forced_refresh_on_401() -> Result<(), PluginError> {
+        let (r, s) = (
+            FakeRefresher(Cell::new(0)),
+            FakeSink {
+                accept: false,
+                seen: RefCell::default(),
+            },
+        );
+        let tm = TokenManager::default();
+        let a = acct(now_ms() + 3_600_000, "rt", 7)?;
+        assert_eq!(tm.access_token(&a, &r, &s, true)?, "at-1");
+        assert_eq!(s.seen.borrow().first().map(|x| x.1), Some(8));
+        // CAS lost -> nothing cached, the host's credential is used again.
+        assert_eq!(tm.access_token(&a, &r, &s, false)?, "at-0");
+        Ok(())
+    }
+
+    #[test]
+    fn revoked_refresh_token_maps_to_401() -> Result<(), PluginError> {
+        let (r, s) = (
+            FakeRefresher(Cell::new(0)),
+            FakeSink {
+                accept: true,
+                seen: RefCell::default(),
+            },
+        );
+        let err = TokenManager::default().access_token(&acct(1, "revoked", 1)?, &r, &s, false);
+        assert_eq!(err.err().map(|e| e.status), Some(401));
+        assert!(Credential::parse("not json").is_err());
+        Ok(())
+    }
+}

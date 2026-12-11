@@ -1,0 +1,289 @@
+//! librespot-backed audio: one AP session per linked account (BYOC client id,
+//! OAuth access token with the `streaming` scope), Ogg Vorbis file selection
+//! (320 > 160 > 96 kbps), and AES-CTR decrypted random access through
+//! `AudioDecrypt<AudioFile>`. Downloads are spooled by librespot into temp
+//! files, never whole-track buffers.
+
+use super::{AudioHandle, AudioSource};
+use librespot_audio::{AudioDecrypt, AudioFile};
+use librespot_core::authentication::Credentials;
+use librespot_core::error::ErrorKind;
+use librespot_core::{Session, SessionConfig, SpotifyId, SpotifyUri};
+use librespot_metadata::audio::{AudioFileFormat, AudioItem};
+use librespot_metadata::availability::UnavailabilityReason;
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
+use timbre_provider_sdk::PluginError;
+use tokio::runtime::Runtime;
+
+const VORBIS_PREFERENCE: [(AudioFileFormat, &str, u32); 3] = [
+    (AudioFileFormat::OGG_VORBIS_320, "ogg_vorbis_320", 320),
+    (AudioFileFormat::OGG_VORBIS_160, "ogg_vorbis_160", 160),
+    (AudioFileFormat::OGG_VORBIS_96, "ogg_vorbis_96", 96),
+];
+
+pub(crate) struct LibrespotSource {
+    rt: Runtime,
+    client_id: String,
+    proxy: Option<url::Url>,
+    sessions: Mutex<HashMap<String, Session>>,
+}
+
+struct LibrespotHandle {
+    file: Mutex<AudioDecrypt<AudioFile>>,
+    size: u64,
+    format: &'static str,
+    kbps: u32,
+}
+
+impl LibrespotSource {
+    pub(crate) fn new(client_id: String, proxy: Option<&str>) -> Result<Self, String> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("librespot")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+        let proxy = proxy
+            .map(url::Url::parse)
+            .transpose()
+            .map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?;
+        Ok(Self {
+            rt,
+            client_id,
+            proxy,
+            sessions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn session(&self, account_id: &str, token: &str) -> Result<Session, PluginError> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(s) = sessions.get(account_id)
+            && !s.is_invalid()
+        {
+            return Ok(s.clone());
+        }
+        let mut cfg = SessionConfig::default();
+        cfg.client_id.clone_from(&self.client_id);
+        cfg.proxy.clone_from(&self.proxy);
+        let creds = Credentials::with_access_token(token);
+        let session = self.rt.block_on(async move {
+            let session = Session::new(cfg, None);
+            session.connect(creds, false).await.map(|()| session)
+        });
+        let session = session.map_err(|e| classify_error(e.kind, &e.to_string()))?;
+        sessions.insert(account_id.to_owned(), session.clone());
+        Ok(session)
+    }
+}
+
+impl AudioSource for LibrespotSource {
+    fn open(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        track_id: &str,
+    ) -> Result<Arc<dyn AudioHandle>, PluginError> {
+        let session = self.session(account_id, access_token)?;
+        let id = SpotifyId::from_base62(track_id)
+            .map_err(|_| PluginError::invalid_request("bad track id"))?;
+        let handle = self.rt.block_on(async move {
+            let item = AudioItem::get_file(&session, SpotifyUri::Track { id })
+                .await
+                .map_err(|e| classify_error(e.kind, &e.to_string()))?;
+            item.availability.map_err(unavailability)?;
+            let Some((format, file_id, kbps)) = VORBIS_PREFERENCE
+                .iter()
+                .find_map(|(f, name, kbps)| item.files.get(f).map(|id| ((*name), *id, *kbps)))
+            else {
+                return Err(if item.files.is_empty() {
+                    unavailable("unavailable.removed", "track has no audio files", 409)
+                } else {
+                    unavailable(
+                        "unavailable.drm",
+                        "only non-Vorbis protected formats are offered",
+                        409,
+                    )
+                });
+            };
+            let bytes_per_second = usize::try_from(kbps * 125).unwrap_or(40_000);
+            let file = AudioFile::open(&session, file_id, bytes_per_second)
+                .await
+                .map_err(|e| classify_error(e.kind, &e.to_string()))?;
+            let controller = file
+                .get_stream_loader_controller()
+                .map_err(|e| classify_error(e.kind, &e.to_string()))?;
+            controller.set_random_access_mode();
+            let size = u64::try_from(controller.len()).unwrap_or(0);
+            let key = session
+                .audio_key()
+                .request(id, file_id)
+                .await
+                .map_err(|e| key_error(e.kind, &e.to_string()))?;
+            Ok(LibrespotHandle {
+                file: Mutex::new(AudioDecrypt::new(Some(key), file)),
+                size,
+                format,
+                kbps,
+            })
+        })?;
+        Ok(Arc::new(handle))
+    }
+}
+
+impl AudioHandle for LibrespotHandle {
+    fn file_size(&self) -> u64 {
+        self.size
+    }
+
+    fn format_id(&self) -> &'static str {
+        self.format
+    }
+
+    fn bitrate_kbps(&self) -> u32 {
+        self.kbps
+    }
+
+    fn read_at(&self, pos: u64, buf: &mut [u8]) -> Result<usize, PluginError> {
+        let io_err = |e: std::io::Error| {
+            PluginError::new("upstream.audio_io", format!("audio read: {e}"), true).with_status(502)
+        };
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        file.seek(SeekFrom::Start(pos)).map_err(io_err)?;
+        let mut filled = 0;
+        while filled < buf.len() {
+            let n = file
+                .read(buf.get_mut(filled..).unwrap_or_default())
+                .map_err(io_err)?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        Ok(filled)
+    }
+}
+
+fn unavailable(code: &str, msg: &str, status: u16) -> PluginError {
+    PluginError::new(code, msg.to_owned(), false).with_status(status)
+}
+
+fn unavailability(reason: UnavailabilityReason) -> PluginError {
+    match reason {
+        UnavailabilityReason::Blacklisted | UnavailabilityReason::NotWhitelisted => unavailable(
+            "unavailable.geo",
+            "track is not licensed in the account's country",
+            451,
+        ),
+        UnavailabilityReason::Embargo | UnavailabilityReason::NoData => unavailable(
+            "unavailable.removed",
+            "track is not released or has no data",
+            409,
+        ),
+    }
+}
+
+/// AP login failures only surface as text (`connection` is private upstream).
+/// Without the key the file is AES ciphertext, so a refusal must surface.
+pub(crate) fn key_error(kind: ErrorKind, msg: &str) -> PluginError {
+    if kind == ErrorKind::Unavailable {
+        return unavailable(
+            "unavailable.preview_only",
+            "access point refused the audio key for this account",
+            409,
+        );
+    }
+    classify_error(kind, msg)
+}
+
+pub(crate) fn classify_error(kind: ErrorKind, msg: &str) -> PluginError {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("premium account required") {
+        return unavailable(
+            "unavailable.preview_only",
+            "Spotify Premium is required for librespot playback",
+            409,
+        );
+    }
+    if m.contains("travel restriction") {
+        return unavailable(
+            "unavailable.geo",
+            "Spotify travel restriction on this account",
+            451,
+        );
+    }
+    if m.contains("bad credentials") || m.contains("could not validate credentials") {
+        return unavailable(
+            "auth.unauthorized",
+            "access point rejected the token (needs the `streaming` scope)",
+            401,
+        );
+    }
+    if m.contains("application banned") || m.contains("invalid app key") {
+        return unavailable(
+            "auth.forbidden",
+            "Spotify refused this client id for playback",
+            403,
+        );
+    }
+    match kind {
+        ErrorKind::NotFound => unavailable("unavailable.removed", "track not found", 409),
+        ErrorKind::PermissionDenied | ErrorKind::Unauthenticated => {
+            unavailable("auth.unauthorized", "Spotify session not authorized", 401)
+        }
+        ErrorKind::ResourceExhausted => {
+            PluginError::new("upstream.rate_limited", msg.to_owned(), true).with_status(429)
+        }
+        _ => PluginError::new("upstream.librespot", msg.to_owned(), true).with_status(502),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_and_availability_errors_map_to_closed_codes() {
+        let code = |k, m: &str| classify_error(k, m).code;
+        let perm = ErrorKind::PermissionDenied;
+        assert_eq!(
+            code(perm, "Login failed with reason: Premium account required"),
+            "unavailable.preview_only"
+        );
+        assert_eq!(
+            code(perm, "Login failed with reason: Bad credentials"),
+            "auth.unauthorized"
+        );
+        assert_eq!(
+            code(perm, "Login failed with reason: Travel restriction"),
+            "unavailable.geo"
+        );
+        assert_eq!(
+            code(perm, "Login failed with reason: Application banned"),
+            "auth.forbidden"
+        );
+        assert_eq!(code(ErrorKind::NotFound, "x"), "unavailable.removed");
+        assert_eq!(code(ErrorKind::Unavailable, "x"), "upstream.librespot");
+        assert_eq!(
+            key_error(ErrorKind::Unavailable, "audio key error").code,
+            "unavailable.preview_only"
+        );
+        assert_eq!(key_error(ErrorKind::Unauthenticated, "x").status, 401);
+        assert!(key_error(ErrorKind::Aborted, "audio key response timeout").retryable);
+        assert_eq!(
+            unavailability(UnavailabilityReason::NotWhitelisted).code,
+            "unavailable.geo"
+        );
+        assert_eq!(
+            unavailability(UnavailabilityReason::Embargo).code,
+            "unavailable.removed"
+        );
+    }
+}
