@@ -267,8 +267,9 @@ pub(crate) fn label_track_json(id: u64, base: &str) -> Value {
     set(
         &mut t,
         "publisher_metadata",
-        json!({ "artist": "Real Performer feat. Guest Star", "isrc": "QZSYN1900001", "release_date": "2018-11-30T00:00:00Z", "upc_or_ean": "0600000000017" }),
+        json!({ "artist": "Real Performer feat. Guest Star", "isrc": "QZSYN1900001", "release_date": "2018-11-30T00:00:00Z", "upc_or_ean": "0600000000017", "publisher": "Big Label Records" }),
     );
+    set(&mut t, "label_name", Value::Null);
     t
 }
 

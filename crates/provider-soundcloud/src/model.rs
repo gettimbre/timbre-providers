@@ -60,6 +60,8 @@ pub(crate) struct ScPublisherMeta {
     pub(crate) release_date: Option<String>,
     #[serde(default)]
     pub(crate) upc_or_ean: Option<String>,
+    #[serde(default)]
+    pub(crate) publisher: Option<String>,
 }
 
 /// Catalog fields shared by tracks and sets.

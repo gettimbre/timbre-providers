@@ -101,7 +101,8 @@ fn album_artist_and_related_pages() -> Result<(), String> {
     assert_eq!(natives(&artist, "similar"), ["u.8"]);
     let fallback = ok(p.rpc("artist", None, &json!({ "native": "u.8" }))?)?;
     assert_eq!(natives(&fallback, "top_tracks"), ["t.103"]);
-    assert_eq!(natives(&fallback, "albums"), Vec::<String>::new());
+    assert_eq!(natives(&fallback, "albums"), ["pl.701"]);
+    assert_eq!(natives(&fallback, "similar"), ["u.7", "a.real-performer"]);
 
     let label = ok(p.rpc("artist", None, &json!({ "native": "a.real-performer" }))?)?;
     assert_eq!(
@@ -109,6 +110,13 @@ fn album_artist_and_related_pages() -> Result<(), String> {
         Some(&json!("Real Performer"))
     );
     assert_eq!(natives(&label, "top_tracks"), ["t.109"]);
+    assert_eq!(
+        label.pointer("/artist/id"),
+        Some(&json!("soundcloud~a.real-performer"))
+    );
+    assert_eq!(label.pointer("/artist/like_count"), Some(&json!(1210)));
+    assert_eq!(natives(&label, "albums"), ["pl.601"]);
+    assert_eq!(natives(&label, "similar"), ["u.8"]);
 
     let r1 = ok(p.rpc(
         "related",

@@ -29,7 +29,7 @@ fn previews_report_full_length_and_publisher_credits() -> Result<(), String> {
         .map_err(|e| format!("search: {e}"))?;
     let list = items(&found);
     let snip = list.first().ok_or("no snip track")?;
-    assert_eq!(snip.get("duration_ms"), Some(&json!(245_000)));
+    assert_eq!(snip.get("duration_ms"), Some(&json!(30_000)));
     assert_eq!(
         snip.get("preview"),
         Some(&json!({ "is_preview": true, "full_duration_ms": 245_000 }))
@@ -59,6 +59,7 @@ fn previews_report_full_length_and_publisher_credits() -> Result<(), String> {
         Some(&json!({ "id": "soundcloud~a.guest-star", "name": "Guest Star", "role": "featured" }))
     );
     assert_eq!(label.get("upc"), Some(&json!("0600000000017")));
+    assert_eq!(label.get("label"), Some(&json!("Big Label Records")));
     assert_eq!(label.get("scope"), Some(&json!("public")));
 
     let loc = plugin.rpc("locate", None, &json!({ "native": "t.104" }))?;

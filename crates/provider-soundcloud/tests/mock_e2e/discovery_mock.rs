@@ -97,8 +97,25 @@ pub(crate) fn route(
     base: &str,
 ) -> Option<Reply> {
     let reply = match path {
+        "/search/users" if query.get("q").is_some_and(|q| q == "Real Performer") => ok(&page(
+            &[user(7, "Demo Artist"), user(10, "Real Performer")],
+            None,
+        )),
         "/search/users" => ok(&page(
             &[user(7, "Demo Artist"), user(8, "Second Artist")],
+            None,
+        )),
+        "/users/8/playlists" => ok(&page(
+            &[
+                json!({ "kind": "playlist", "id": 701, "title": "Second Mixtape", "user": user(8, "Second Artist") }),
+            ],
+            None,
+        )),
+        "/tracks/103/related" => ok(&page(
+            &[
+                track_json(101, "Related By Demo", base),
+                label_track_json(109, base),
+            ],
             None,
         )),
         "/users/7" => ok(&user(7, "Demo Artist")),
@@ -109,8 +126,12 @@ pub(crate) fn route(
             ],
             None,
         )),
-        "/users/7/albums" | "/search/albums" => ok(&page(&[album_set(base)], None)),
-        "/users/7/relatedartists" => ok(&page(&[user(8, "Second Artist")], None)),
+        "/users/7/albums" | "/users/10/albums" | "/search/albums" => {
+            ok(&page(&[album_set(base)], None))
+        }
+        "/users/7/relatedartists" | "/users/10/relatedartists" => {
+            ok(&page(&[user(8, "Second Artist")], None))
+        }
         "/users/8" => ok(&user(8, "Second Artist")),
         "/users/8/toptracks" => ok(&page(&[], None)),
         "/users/8/tracks" => ok(&page(&[track_json(103, "Fallback Upload", base)], None)),

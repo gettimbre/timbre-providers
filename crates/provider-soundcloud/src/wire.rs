@@ -79,7 +79,13 @@ pub(crate) fn track_to_wire(track: &ScTrack, art_base: &str, scope: &str) -> Val
         .map(|u| json!({ "id": format!("soundcloud~u.{}", u.id), "name": u.username }));
     let (art_key, art_url) = art_of(track.artwork_url.as_deref(), track.user.as_ref(), art_base);
     let is_preview = track.is_preview();
-    let duration_ms = track.full_duration.or(track.duration);
+    let full_duration_ms = track.full_duration.or(track.duration);
+    // A preview plays only the snippet, so its own length is `duration`.
+    let duration_ms = if is_preview {
+        track.duration.or(full_duration_ms)
+    } else {
+        full_duration_ms
+    };
     let playable = |p: &str| {
         track
             .media
@@ -102,6 +108,11 @@ pub(crate) fn track_to_wire(track: &ScTrack, art_base: &str, scope: &str) -> Val
     let date = release_date(track);
     let mut extra = Map::new();
     extra_fields(&track.extra, &mut extra);
+    if !extra.contains_key("label")
+        && let Some(publisher) = text(|m| m.publisher.as_ref())
+    {
+        extra.insert("label".into(), json!(publisher));
+    }
     if let Some(upc) = text(|m| m.upc_or_ean.as_ref()) {
         extra.insert("upc".into(), json!(upc));
     }
@@ -122,7 +133,7 @@ pub(crate) fn track_to_wire(track: &ScTrack, art_base: &str, scope: &str) -> Val
         "uploader": uploader,
         "delivery": delivery,
         "scope": scope,
-        "preview": { "is_preview": is_preview, "full_duration_ms": duration_ms },
+        "preview": { "is_preview": is_preview, "full_duration_ms": full_duration_ms },
         "restriction": if is_preview { Some("preview_only") } else { None },
         "formats": if is_preview { Vec::new() } else { formats(&track.media.transcodings) },
         "playable_formats": if is_preview {
@@ -245,4 +256,34 @@ fn playable_format_labels(transcodings: &[ScTranscoding]) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_keep_snippet_length_and_label_falls_back_to_publisher() -> serde_json::Result<()> {
+        let snip: ScTrack = serde_json::from_value(json!({
+            "id": 1, "title": "Go+ Track", "duration": 30_000, "full_duration": 214_000,
+            "policy": "SNIP", "publisher_metadata": { "publisher": "Label Co" }
+        }))?;
+        let w = track_to_wire(&snip, "https://i1.sndcdn.com", PUBLIC);
+        assert_eq!(w.get("duration_ms"), Some(&json!(30_000)));
+        assert_eq!(
+            w.get("preview"),
+            Some(&json!({ "is_preview": true, "full_duration_ms": 214_000 }))
+        );
+        assert_eq!(w.get("label"), Some(&json!("Label Co")));
+
+        let full: ScTrack = serde_json::from_value(json!({
+            "id": 2, "title": "Free Track", "duration": 214_000, "full_duration": 214_000,
+            "label_name": "Own Label", "publisher_metadata": { "publisher": "Label Co" }
+        }))?;
+        let w = track_to_wire(&full, "https://i1.sndcdn.com", PUBLIC);
+        assert_eq!(w.get("duration_ms"), Some(&json!(214_000)));
+        assert_eq!(w.pointer("/preview/is_preview"), Some(&json!(false)));
+        assert_eq!(w.get("label"), Some(&json!("Own Label")));
+        Ok(())
+    }
 }

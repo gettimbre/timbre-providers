@@ -1,8 +1,9 @@
 //! `ProviderHandler` implementation for `SoundCloud` (`search`, `fetch`,
 //! `collections`, `collection_items`, `locate`, BYOC `TokenPrompt`, `art.url`).
 
+use crate::artist::artist;
 use crate::client::ScHttpClient;
-use crate::discovery::{album, artist, related, set_tracks};
+use crate::discovery::{album, related, set_tracks};
 use crate::fetch::handle_fetch;
 use crate::likes::{AccountList, LikesCursors, likes_page};
 use crate::locate::handle_locate;
