@@ -13,6 +13,7 @@ pub(crate) const V_BOT: &str = "TrackBot001";
 pub(crate) const V_CIPHER: &str = "TrackCph001";
 pub(crate) const ALBUM: &str = "MPREb_SynthAlbum1";
 pub(crate) const ARTIST: &str = "UCSynthArtist0000001";
+pub(crate) const SIMILAR: &str = "UCSynthSimilar000001";
 pub(crate) const PL_PRIVATE: &str = "PLSynthPrivate01";
 pub(crate) const PL_PUBLIC: &str = "PLSynthPublic001";
 pub(crate) const AUDIO_SIZE: usize = 600_000;
@@ -23,24 +24,24 @@ pub(crate) fn audio() -> Vec<u8> {
         .collect()
 }
 
-fn browse_run(text: &str, id: &str, page: &str) -> Value {
+pub(crate) fn browse_run(text: &str, id: &str, page: &str) -> Value {
     json!({ "text": text, "navigationEndpoint": { "browseEndpoint": { "browseId": id,
         "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": page } } } } })
 }
 
-fn artist_run() -> Value {
+pub(crate) fn artist_run() -> Value {
     browse_run("Synth Artist", ARTIST, "MUSIC_PAGE_TYPE_ARTIST")
 }
 
-fn album_run() -> Value {
+pub(crate) fn album_run() -> Value {
     browse_run("Synth Album", ALBUM, "MUSIC_PAGE_TYPE_ALBUM")
 }
 
-fn sep() -> Value {
+pub(crate) fn sep() -> Value {
     json!({ "text": " • " })
 }
 
-fn thumb(tag: &str) -> Value {
+pub(crate) fn thumb(tag: &str) -> Value {
     json!({ "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
         { "url": format!("https://lh3.googleusercontent.com/synth_{tag}=w60-h60-l90-rj"), "width": 60 },
         { "url": format!("https://lh3.googleusercontent.com/synth_{tag}=w544-h544-l90-rj"), "width": 544 }
@@ -64,6 +65,9 @@ pub(crate) fn song_row(video: &str, with_album: bool, index: Option<u32>) -> Val
         meta.extend([sep(), album_run()]);
     }
     meta.extend([sep(), json!({ "text": "3:21" })]);
+    if video == V_OK {
+        meta.extend([sep(), json!({ "text": "1.2M plays" })]);
+    }
     let mut r = json!({
         "flexColumns": [flex(&[title]), flex(&meta)],
         "thumbnail": thumb(video),
@@ -154,10 +158,17 @@ pub(crate) fn album_page() -> Value {
 
 pub(crate) fn artist_page() -> Value {
     json!({
-        "header": { "musicImmersiveHeaderRenderer": { "title": { "runs": [{ "text": "Synth Artist" }] }, "thumbnail": thumb("artist") } },
+        "header": { "musicImmersiveHeaderRenderer": {
+            "title": { "runs": [{ "text": "Synth Artist" }] },
+            "description": { "runs": [{ "text": "Synthetic artist biography" }] },
+            "subscriptionButton": { "subscribeButtonRenderer": { "subscriberCountText": { "runs": [{ "text": "1.2M" }] } } },
+            "thumbnail": thumb("artist") } },
         "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [{ "tabRenderer": { "content": { "sectionListRenderer": { "contents": [
             { "musicShelfRenderer": { "contents": [song_row(V_OK, true, None)] } },
-            { "musicCarouselShelfRenderer": { "contents": [album_card()] } }
+            { "musicCarouselShelfRenderer": { "contents": [album_card()] } },
+            { "musicCarouselShelfRenderer": {
+                "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [{ "text": "Fans might also like" }] } } },
+                "contents": [crate::fixtures_discovery::artist_card(SIMILAR, "Similar Artist")] } }
         ] } } } }] } }
     })
 }
@@ -207,18 +218,6 @@ pub(crate) fn playlist_page(id: &str, page: usize, editable: bool) -> Value {
 pub(crate) fn grid(items: &[Value], token: Option<&str>) -> Value {
     json!({ "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [{ "tabRenderer": { "content": {
         "sectionListRenderer": { "contents": [{ "gridRenderer": { "items": items, "continuations": continuation(token) } }] } } } }] } } })
-}
-
-pub(crate) fn next_page(video: &str) -> Value {
-    json!({ "contents": { "singleColumnMusicWatchNextResultsRenderer": { "tabbedRenderer": { "watchNextTabbedResultsRenderer": { "tabs": [{
-        "tabRenderer": { "content": { "musicQueueRenderer": { "content": { "playlistPanelRenderer": { "contents": [{
-            "playlistPanelVideoRenderer": {
-                "videoId": video,
-                "title": { "runs": [{ "text": format!("Song {video}") }] },
-                "longBylineText": { "runs": [artist_run(), sep(), album_run(), sep(), { "text": "2024" }] },
-                "lengthText": { "simpleText": "3:21" },
-                "thumbnail": thumb(video)
-            } }] } } } } } }] } } } } })
 }
 
 pub(crate) fn account_menu() -> Value {

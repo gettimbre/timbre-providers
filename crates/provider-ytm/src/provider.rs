@@ -4,6 +4,7 @@
 use crate::auth::Session;
 use crate::catalog::{Api, fetch, search};
 use crate::client::{Config, WebClient, logged_in};
+use crate::discovery;
 use crate::library::{LibraryCache, collection_items, collections};
 use crate::model::{PROVIDER_ID, art_url};
 use crate::pager::Pager;
@@ -133,6 +134,11 @@ impl ProviderHandler for YtmProvider {
                 Capability::Collections,
                 Capability::Locate,
                 Capability::Read,
+                Capability::Lyrics,
+                Capability::Album,
+                Capability::Artist,
+                Capability::Related,
+                Capability::TypedCollections,
             ],
             fetch_hosts: vec![
                 "*.googlevideo.com".to_owned(),
@@ -165,7 +171,11 @@ impl ProviderHandler for YtmProvider {
             }
             "search" => search(&self.api(&req)?, &self.pager, p)?,
             "fetch" => fetch(&self.api(&req)?, p)?,
-            "collections" => collections(&self.api(&req)?, &self.library, p)?,
+            "collections" => collections(&self.api(&req)?, &self.library, &self.pager, p)?,
+            "lyrics" => discovery::lyrics(&self.api(&req)?, p)?,
+            "album" => discovery::album(&self.api(&req)?, p)?,
+            "artist" => discovery::artist(&self.api(&req)?, p)?,
+            "related" => discovery::related(&self.api(&req)?, p)?,
             "collection_items" => collection_items(&self.api(&req)?, &self.pager, p)?,
             "locate" => self.streamer.locate(&self.web, p)?,
             "read" => return self.streamer.read(&self.web, p),

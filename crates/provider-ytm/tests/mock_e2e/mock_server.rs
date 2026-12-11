@@ -3,9 +3,10 @@
 
 use crate::fixtures::{
     ALBUM, ARTIST, PL_PRIVATE, PL_PUBLIC, V_OK, V_TWO, account_menu, album_card, album_page,
-    artist_page, artist_row, audio, grid, logged_out, next_page, player, playlist_card,
-    playlist_page, search_page, song_row,
+    artist_page, artist_row, audio, grid, logged_out, player, playlist_card, playlist_page,
+    search_page, song_row,
 };
+use crate::fixtures_discovery::{lyrics_page, next_page, related_page};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -178,7 +179,7 @@ fn route(req: &Req, stats: &Stats, media: &[u8], base: &str) -> Reply {
             _ => ok(&logged_out()),
         },
         "search" => route_search(s("query"), s("params"), token, stats),
-        "next" => ok(&next_page(s("videoId"))),
+        "next" => ok(&next_page(s("videoId"), s("playlistId"))),
         "player" => {
             stats.player_calls.fetch_add(1, Ordering::Relaxed);
             ok(&player(s("videoId"), base, 4_102_444_800))
@@ -236,6 +237,12 @@ fn route_browse(id: &str, token: Option<&str>, signed_in: bool) -> Reply {
     let personal = id.starts_with("FE") || id == "VLLM" || id == format!("VL{PL_PRIVATE}");
     if personal && !signed_in {
         return ok(&logged_out());
+    }
+    if id.starts_with("MPLYt_") {
+        return ok(&lyrics_page());
+    }
+    if let Some(seed) = id.strip_prefix("MPTRt_") {
+        return ok(&related_page(seed));
     }
     match id {
         ALBUM => ok(&album_page()),

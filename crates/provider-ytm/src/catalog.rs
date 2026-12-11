@@ -2,11 +2,12 @@
 
 use crate::auth::Session;
 use crate::client::{Client, WebClient, logged_in};
+use crate::discovery::watch;
 use crate::header::{Header, header};
 use crate::model::{LIKED_ID, Native, is_catalog_playlist};
 use crate::pager::Pager;
 use crate::parse::{Item, Kind, items};
-use crate::wire::{PRIVATE, PUBLIC, header_to_wire, item_to_wire, liked_wire};
+use crate::wire::{PRIVATE, PUBLIC, header_to_wire, item_to_wire, liked_wire, set};
 use serde_json::{Value, json};
 use timbre_provider_sdk::PluginError;
 
@@ -131,9 +132,29 @@ pub(crate) fn search(api: &Api<'_>, pager: &Pager, params: &Value) -> Result<Val
         return Ok(json!({ "items": [], "total": 0, "has_more": false, "degraded": null }));
     }
     let (offset, limit) = page_args(params, 20, SEARCH_MAX);
-    let kind = params.get("type").and_then(Value::as_str).unwrap_or("all");
+    let mut kinds: Vec<&str> = params
+        .get("kinds")
+        .and_then(Value::as_array)
+        .map_or_default(|a| a.iter().filter_map(Value::as_str).collect());
+    kinds.retain(|k| search_params(k).is_some());
+    kinds.sort_unstable();
+    kinds.dedup();
+    let kind = match kinds.as_slice() {
+        [one] => *one,
+        [] => params.get("type").and_then(Value::as_str).unwrap_or("all"),
+        _ => "all",
+    };
     let filter = search_params(kind);
-    let key = format!("s|{kind}|{query}");
+    let wanted = |i: &Item| {
+        kinds.len() < 2
+            || kinds.contains(&match i.kind {
+                Kind::Track => "track",
+                Kind::Album => "album",
+                Kind::Artist => "artist",
+                Kind::Playlist => "playlist",
+            })
+    };
+    let key = format!("s|{kind}|{}|{query}", kinds.join(","));
     let load = |token: Option<&str>| {
         let mut body = json!({ "query": query });
         if let (Some(f), Some(m)) = (filter, body.as_object_mut()) {
@@ -144,7 +165,7 @@ pub(crate) fn search(api: &Api<'_>, pager: &Pager, params: &Value) -> Result<Val
         }
         api.post("search", token, body)
     };
-    let page = pager.page(&key, offset, limit, &|_| true, &load)?;
+    let page = pager.page(&key, offset, limit, &wanted, &load)?;
     let out: Vec<Value> = page
         .items
         .iter()
@@ -158,18 +179,6 @@ pub(crate) fn search(api: &Api<'_>, pager: &Pager, params: &Value) -> Result<Val
     }))
 }
 
-/// Single-track metadata from the `next` (watch queue) endpoint.
-pub(crate) fn track_item(api: &Api<'_>, video_id: &str) -> Result<Option<Item>, PluginError> {
-    let resp = api.post(
-        "next",
-        None,
-        json!({ "videoId": video_id, "isAudioOnly": true }),
-    )?;
-    Ok(items(&resp)
-        .into_iter()
-        .find(|i| i.kind == Kind::Track && i.id == video_id))
-}
-
 fn skip_missing<T>(r: Result<T, PluginError>) -> Result<Option<T>, PluginError> {
     match r {
         Ok(v) => Ok(Some(v)),
@@ -180,9 +189,11 @@ fn skip_missing<T>(r: Result<T, PluginError>) -> Result<Option<T>, PluginError> 
 
 fn entity(api: &Api<'_>, native: &Native) -> Result<Option<Value>, PluginError> {
     Ok(match native {
-        Native::Track(id) => skip_missing(track_item(api, id))?
-            .flatten()
-            .map(|t| item_to_wire(&t, PUBLIC, None, api.origin())),
+        Native::Track(id) => skip_missing(watch(api, id))?.and_then(|w| {
+            let mut v = item_to_wire(w.item.as_ref()?, PUBLIC, None, api.origin());
+            set(&mut v, "has_lyrics", json!(w.lyrics.is_some()));
+            Some(v)
+        }),
         Native::Playlist(id) if id == LIKED_ID => Some(liked_wire()),
         Native::Album(id) | Native::Artist(id) | Native::Playlist(id) => {
             let browse_id = match native {
@@ -206,7 +217,7 @@ fn entity(api: &Api<'_>, native: &Native) -> Result<Option<Value>, PluginError> 
                 }
                 _ => (PUBLIC, None),
             };
-            Some(header_to_wire(native, &h, scope, tracks))
+            Some(header_to_wire(native, &h, scope, tracks, api.origin()))
         }
     })
 }

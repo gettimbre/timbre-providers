@@ -1,12 +1,12 @@
-//! Library collections (Liked Music, saved playlists, albums, artists) and
-//! paged `collection_items` for playlists, albums and artists.
+//! Typed library collections (playlists with Liked Music, liked tracks,
+//! saved albums, followed artists) and paged `collection_items`.
 
 use crate::catalog::{Api, page_args};
-use crate::header::header;
+use crate::discovery::album_tracks;
 use crate::model::{LIKED_ID, Native};
 use crate::pager::Pager;
 use crate::parse::{Item, Kind, items};
-use crate::wire::{AlbumCtx, PRIVATE, PUBLIC, item_to_wire, liked_wire};
+use crate::wire::{PRIVATE, PUBLIC, item_to_wire, liked_wire, set};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -15,11 +15,17 @@ use timbre_provider_sdk::PluginError;
 
 const SECTION_PAGES: usize = 40;
 const LIBRARY_TTL: Duration = Duration::from_secs(60);
-const SECTIONS: [(&str, Kind); 3] = [
-    ("FEmusic_liked_playlists", Kind::Playlist),
-    ("FEmusic_liked_albums", Kind::Album),
-    ("FEmusic_library_corpus_artists", Kind::Artist),
-];
+
+fn section(kind: &str) -> Result<(&'static str, Kind), PluginError> {
+    match kind {
+        "playlists" => Ok(("FEmusic_liked_playlists", Kind::Playlist)),
+        "saved_albums" => Ok(("FEmusic_liked_albums", Kind::Album)),
+        "followed_artists" => Ok(("FEmusic_library_corpus_artists", Kind::Artist)),
+        other => Err(PluginError::invalid_request(format!(
+            "unknown collection kind `{other}`"
+        ))),
+    }
+}
 
 /// Whole library listing per account, kept briefly so offset pages agree.
 #[derive(Default)]
@@ -45,19 +51,54 @@ fn walk_section(api: &Api<'_>, browse_id: &str, kind: Kind) -> Result<Vec<Item>,
     Ok(out)
 }
 
-pub(crate) fn collections(
-    api: &Api<'_>,
-    cache: &LibraryCache,
-    params: &Value,
-) -> Result<Value, PluginError> {
-    api.require_session("browse your library")?;
+fn account_key(api: &Api<'_>) -> String {
     let fingerprint = api.session.as_ref().map(crate::auth::Session::fingerprint);
-    let account = format!(
+    format!(
         "{}|{}",
         api.account.clone().unwrap_or_default(),
         fingerprint.unwrap_or_default()
-    );
+    )
+}
+
+fn liked_tracks(
+    api: &Api<'_>,
+    pager: &Pager,
+    offset: usize,
+    limit: usize,
+) -> Result<Value, PluginError> {
+    let key = format!("pl|{}|{LIKED_ID}", account_key(api));
+    let browse_id = format!("VL{LIKED_ID}");
+    let tracks = |i: &Item| i.kind == Kind::Track;
+    let page = pager.page(&key, offset, limit, &tracks, &|t| api.browse(&browse_id, t))?;
+    let out: Vec<Value> = page
+        .items
+        .iter()
+        .map(|i| {
+            let mut v = item_to_wire(i, PRIVATE, None, api.origin());
+            set(&mut v, "provider_liked", json!(true));
+            v
+        })
+        .collect();
+    Ok(json!({ "items": out, "total": null, "has_more": page.has_more }))
+}
+
+pub(crate) fn collections(
+    api: &Api<'_>,
+    cache: &LibraryCache,
+    pager: &Pager,
+    params: &Value,
+) -> Result<Value, PluginError> {
+    api.require_session("browse your library")?;
     let (offset, limit) = page_args(params, 50, 200);
+    let kind = params
+        .get("collection_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("playlists");
+    if kind == "liked_tracks" {
+        return liked_tracks(api, pager, offset, limit);
+    }
+    let (browse_id, item_kind) = section(kind)?;
+    let account = format!("{}|{kind}", account_key(api));
     let cached = cache
         .lists
         .lock()
@@ -68,11 +109,13 @@ pub(crate) fn collections(
     let all = if let Some(all) = cached {
         all
     } else {
-        let mut all = vec![liked_wire()];
-        for (browse_id, kind) in SECTIONS {
-            for item in walk_section(api, browse_id, kind)? {
-                all.push(item_to_wire(&item, PRIVATE, None, api.origin()));
-            }
+        let mut all = if item_kind == Kind::Playlist {
+            vec![liked_wire()]
+        } else {
+            Vec::new()
+        };
+        for item in walk_section(api, browse_id, item_kind)? {
+            all.push(item_to_wire(&item, PRIVATE, None, api.origin()));
         }
         if let Ok(mut m) = cache.lists.lock() {
             m.insert(account, (Instant::now(), all.clone()));
@@ -86,17 +129,6 @@ pub(crate) fn collections(
         "total": total,
         "has_more": offset.saturating_add(limit) < total
     }))
-}
-
-fn album_ctx(id: &str, resp: &Value) -> AlbumCtx {
-    let h = header(resp).unwrap_or_default();
-    AlbumCtx {
-        id: id.to_owned(),
-        title: h.title,
-        year: h.year,
-        artists: h.artists,
-        art_key: h.art_key,
-    }
 }
 
 pub(crate) fn collection_items(
@@ -127,26 +159,21 @@ pub(crate) fn collection_items(
             let out: Vec<Value> = page
                 .items
                 .iter()
-                .map(|i| item_to_wire(i, scope, None, api.origin()))
+                .map(|i| {
+                    let mut v = item_to_wire(i, scope, None, api.origin());
+                    if id == LIKED_ID {
+                        set(&mut v, "provider_liked", json!(true));
+                    }
+                    v
+                })
                 .collect();
             Ok(json!({ "items": out, "total": null, "has_more": page.has_more }))
         }
         Native::Album(id) => {
             let resp = api.browse(&id, None)?;
-            let ctx = album_ctx(&id, &resp);
-            let all: Vec<Item> = items(&resp).into_iter().filter(tracks).collect();
+            let all = album_tracks(api, &id, &resp);
             let total = all.len();
-            let out: Vec<Value> = all
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(limit)
-                .map(|(n, i)| {
-                    let mut i = i.clone();
-                    i.index = i.index.or_else(|| u32::try_from(n + 1).ok());
-                    item_to_wire(&i, PUBLIC, Some(&ctx), api.origin())
-                })
-                .collect();
+            let out: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
             Ok(json!({
                 "items": out,
                 "total": total,

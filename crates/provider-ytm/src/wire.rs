@@ -1,6 +1,6 @@
 //! `Item` / `Header` -> `timbre-provider-v1` wire JSON.
 
-use crate::header::{Header, leading_count};
+use crate::header::{Header, approx_count, leading_count};
 use crate::model::{LIKED_ID, Native, PROVIDER_ID, art_url};
 use crate::parse::{Item, Kind};
 use serde_json::{Map, Value, json};
@@ -15,12 +15,47 @@ fn put(m: &mut Map<String, Value>, k: &str, v: Value) {
     }
 }
 
+/// Insert `k` into a wire item object.
+pub(crate) fn set(v: &mut Value, k: &str, val: Value) {
+    if let Some(m) = v.as_object_mut() {
+        put(m, k, val);
+    }
+}
+
+/// Nominal `WEB_REMIX` audio ladder behind `FORMATS`: itag 251 and 140.
+fn formats() -> Value {
+    json!([
+        { "codec": "opus", "bitrate_kbps": 160, "sample_rate_hz": 48_000, "lossless": false },
+        { "codec": "aac", "bitrate_kbps": 128, "sample_rate_hz": 44_100, "lossless": false }
+    ])
+}
+
+fn album_type(label: Option<&str>) -> Option<String> {
+    match label? {
+        "Album" => Some("album".into()),
+        "Single" => Some("single".into()),
+        "EP" => Some("ep".into()),
+        "Audiobook" => Some("audiobook".into()),
+        _ => None,
+    }
+}
+
+pub(crate) fn permalink(origin: &str, native: &Native) -> String {
+    match native {
+        Native::Track(id) => format!("{origin}/watch?v={id}"),
+        Native::Album(id) => format!("{origin}/browse/{id}"),
+        Native::Artist(id) => format!("{origin}/channel/{id}"),
+        Native::Playlist(id) => format!("{origin}/playlist?list={id}"),
+    }
+}
+
 /// Host credits need an id; plain-text names get a stable synthetic one.
 fn credits(artists: &[(Option<String>, String)]) -> Vec<Value> {
     artists
         .iter()
         .filter(|(_, n)| !n.trim().is_empty())
-        .map(|(id, name)| {
+        .enumerate()
+        .map(|(n, (id, name))| {
             let id = if let Some(id) = id {
                 Native::Artist(id.clone()).wire_id()
             } else {
@@ -31,7 +66,8 @@ fn credits(artists: &[(Option<String>, String)]) -> Vec<Value> {
                     .collect();
                 format!("{PROVIDER_ID}~a.{}", slug.trim_matches('-'))
             };
-            json!({ "id": id, "name": name })
+            let role = if n == 0 { "main" } else { "featured" };
+            json!({ "id": id, "name": name, "role": role })
         })
         .collect()
 }
@@ -86,6 +122,15 @@ pub(crate) fn item_to_wire(
     put(&mut m, "art_key", json!(art));
     put(&mut m, "explicit", json!(item.explicit));
     put(&mut m, "scope", json!(scope));
+    if !origin.is_empty() {
+        put(&mut m, "permalink_url", json!(permalink(origin, &native)));
+    }
+    let year = item.year.or_else(|| album.and_then(|a| a.year));
+    put(
+        &mut m,
+        "release_date",
+        json!(year.map(|y| format!("{y:04}"))),
+    );
     match item.kind {
         Kind::Track => {
             let album_ref = item
@@ -100,28 +145,33 @@ pub(crate) fn item_to_wire(
             }
             put(&mut m, "duration_ms", json!(item.duration_ms));
             put(&mut m, "track_number", json!(item.index));
-            put(
-                &mut m,
-                "year",
-                json!(item.year.or_else(|| album.and_then(|a| a.year))),
-            );
+            put(&mut m, "year", json!(year));
             put(&mut m, "playable_formats", json!(FORMATS));
+            put(&mut m, "formats", formats());
             put(&mut m, "delivery", json!("bytes"));
-            put(
-                &mut m,
-                "external_url",
-                json!(format!("{origin}/watch?v={}", item.id)),
-            );
             put(&mut m, "content_type", json!(item.type_label));
+            let plays = item
+                .extra
+                .iter()
+                .find_map(|t| approx_count(t, &["play", "view"]));
+            put(&mut m, "play_count", json!(plays));
         }
         Kind::Album => {
             put(&mut m, "artists", json!(credits));
             put(&mut m, "year", json!(item.year));
-            put(&mut m, "album_type", json!(item.type_label));
+            put(
+                &mut m,
+                "album_type",
+                json!(album_type(item.type_label.as_deref())),
+            );
         }
         Kind::Artist => {
             put(&mut m, "artists", json!([]));
-            put(&mut m, "audience", json!(item.extra.first()));
+            let subs = item
+                .extra
+                .iter()
+                .find_map(|t| approx_count(t, &["subscriber", "monthly"]));
+            put(&mut m, "like_count", json!(subs));
         }
         Kind::Playlist => {
             put(&mut m, "artists", json!(credits));
@@ -137,6 +187,7 @@ pub(crate) fn header_to_wire(
     h: &Header,
     scope: &str,
     tracks: Option<u64>,
+    origin: &str,
 ) -> Value {
     let kind = match native {
         Native::Album(_) => Kind::Album,
@@ -160,7 +211,7 @@ pub(crate) fn header_to_wire(
         type_label: h.type_label.clone(),
         extra: h.counts.clone(),
     };
-    let mut v = item_to_wire(&item, scope, None, "");
+    let mut v = item_to_wire(&item, scope, None, origin);
     if let Some(m) = v.as_object_mut() {
         put(m, "description", json!(h.description));
         put(
@@ -168,7 +219,9 @@ pub(crate) fn header_to_wire(
             "track_count",
             json!(tracks.or_else(|| leading_count(&h.counts))),
         );
-        put(m, "counts", json!(h.counts));
+        if matches!(native, Native::Artist(_)) {
+            put(m, "like_count", json!(h.subscribers));
+        }
         if matches!(native, Native::Playlist(_)) {
             put(m, "privacy", json!(h.privacy));
         }
@@ -185,6 +238,7 @@ pub(crate) fn liked_wire() -> Value {
         "title": "Liked Music",
         "artists": [],
         "delivery": "bytes",
-        "scope": PRIVATE
+        "scope": PRIVATE,
+        "description": "Songs you liked on YouTube Music"
     })
 }

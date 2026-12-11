@@ -76,6 +76,12 @@ fn passes_timbre_plugin_conformance_cli() -> Result<(), String> {
         "ops.collections",
         "ops.locate",
         "stream.read_window_backpressure",
+        "items.metadata_types",
+        "ops.lyrics",
+        "ops.album",
+        "ops.artist",
+        "ops.related",
+        "ops.typed_collections",
     ] {
         assert_eq!(status_of(id).as_deref(), Some("pass"), "{id}: {stdout}");
     }

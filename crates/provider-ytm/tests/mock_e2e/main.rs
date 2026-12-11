@@ -2,7 +2,9 @@
 //! ranged media host and a `yt-dlp` test double. No `YouTube` hosts are used.
 
 mod conformance;
+mod discovery;
 mod fixtures;
+mod fixtures_discovery;
 mod ipc;
 mod library;
 mod mock_server;

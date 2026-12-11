@@ -6,7 +6,7 @@ use crate::{GOOD_COOKIE, account, code, item, natives, ok, spawn};
 use serde_json::{Value, json};
 
 #[test]
-fn collections_list_the_whole_library_as_private() -> Result<(), String> {
+fn typed_collections_split_the_library_as_private() -> Result<(), String> {
     let server = MockYtm::start()?;
     let mut p = spawn(&server, "http", false, &[])?;
     assert_eq!(
@@ -14,32 +14,60 @@ fn collections_list_the_whole_library_as_private() -> Result<(), String> {
         Some("auth.required".into())
     );
     let acct = account(GOOD_COOKIE);
-    let all = ok(p.rpc("collections", Some(&acct), &json!({ "limit": 50 }))?)?;
+    let kind = |k: &str| json!({ "collection_kind": k, "limit": 50 });
+    let lists = ok(p.rpc("collections", Some(&acct), &kind("playlists"))?)?;
     let expected = [
         "pl.LM".to_owned(),
         format!("pl.{PL_PRIVATE}"),
         format!("pl.{PL_PUBLIC}"),
-        format!("al.{ALBUM}"),
-        format!("ar.{ARTIST}"),
     ];
-    assert_eq!(natives(&all), expected);
-    assert_eq!(all.get("total"), Some(&json!(5)));
-    let scopes: Vec<&Value> = all
-        .get("items")
-        .and_then(Value::as_array)
-        .map_or_default(|a| a.iter().filter_map(|i| i.get("scope")).collect());
-    assert!(scopes.iter().all(|s| *s == "account"));
+    assert_eq!(natives(&lists), expected);
+    assert_eq!(lists.get("total"), Some(&json!(3)));
+    let untyped = ok(p.rpc("collections", Some(&acct), &json!({}))?)?;
+    assert_eq!(natives(&untyped), expected);
+    let albums = ok(p.rpc("collections", Some(&acct), &kind("saved_albums"))?)?;
+    assert_eq!(natives(&albums), [format!("al.{ALBUM}")]);
+    let artists = ok(p.rpc("collections", Some(&acct), &kind("followed_artists"))?)?;
+    assert_eq!(natives(&artists), [format!("ar.{ARTIST}")]);
+    for page in [&lists, &albums, &artists] {
+        assert!(
+            page.get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().all(|i| i.get("scope") == Some(&json!("account"))))
+        );
+    }
+    let liked = ok(p.rpc(
+        "collections",
+        Some(&acct),
+        &json!({ "collection_kind": "liked_tracks", "limit": 3 }),
+    )?)?;
+    assert_eq!(
+        natives(&liked),
+        [
+            format!("t.{V_OK}"),
+            format!("t.{V_TWO}"),
+            format!("t.{V_GEO}")
+        ]
+    );
+    assert_eq!(liked.get("has_more"), Some(&json!(true)));
+    let first = liked.pointer("/items/0").ok_or("no liked track")?;
+    assert_eq!(first.get("provider_liked"), Some(&json!(true)));
+    assert_eq!(first.get("scope"), Some(&json!("account")));
     let mid = ok(p.rpc(
         "collections",
         Some(&acct),
-        &json!({ "offset": 3, "limit": 1 }),
+        &json!({ "collection_kind": "playlists", "offset": 1, "limit": 1 }),
     )?)?;
-    assert_eq!(natives(&mid), [format!("al.{ALBUM}")]);
+    assert_eq!(natives(&mid), [format!("pl.{PL_PRIVATE}")]);
     assert_eq!(mid.get("has_more"), Some(&json!(true)));
+    assert_eq!(
+        code(p.rpc("collections", Some(&acct), &kind("podcasts"))?),
+        Some("invalid_request".into())
+    );
 
     let stale = account("SAPISID=stale");
     let err = p
-        .rpc("collections", Some(&stale), &json!({}))?
+        .rpc("collections", Some(&stale), &kind("liked_tracks"))?
         .err()
         .ok_or("expected 401")?;
     assert_eq!(err.get("status").and_then(Value::as_u64), Some(401));

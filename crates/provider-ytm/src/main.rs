@@ -7,6 +7,7 @@
 mod auth;
 mod catalog;
 mod client;
+mod discovery;
 mod header;
 mod library;
 mod model;
