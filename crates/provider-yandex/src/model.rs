@@ -25,6 +25,20 @@ pub(crate) struct YmArtist {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) cover: Option<YmCover>,
+    #[serde(default)]
+    pub(crate) genres: Vec<String>,
+    #[serde(default, rename = "likesCount")]
+    pub(crate) likes_count: Option<u64>,
+    #[serde(default)]
+    pub(crate) description: Option<YmText>,
+    #[serde(default, rename = "ogImage")]
+    pub(crate) og_image: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct YmText {
+    #[serde(default)]
+    pub(crate) text: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -50,12 +64,58 @@ pub(crate) struct YmAlbum {
     pub(crate) track_count: Option<u64>,
     #[serde(default)]
     pub(crate) content_warning: Option<String>,
+    #[serde(default)]
+    pub(crate) genre: Option<String>,
+    #[serde(default)]
+    pub(crate) labels: Vec<YmLabel>,
+    #[serde(default)]
+    pub(crate) release_date: Option<String>,
+    #[serde(default, rename = "type")]
+    pub(crate) album_type: Option<String>,
+    #[serde(default)]
+    pub(crate) likes_count: Option<u64>,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
     /// Set on `track.albums[]`: where this track sits on that album.
     #[serde(default)]
     pub(crate) track_position: Option<YmTrackPosition>,
     /// Present on `/albums/{id}/with-tracks`: discs of tracks.
     #[serde(default)]
     pub(crate) volumes: Vec<Vec<YmTrack>>,
+}
+
+/// Labels come as `{"id", "name"}` objects or bare strings.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum YmLabel {
+    Named { name: String },
+    Plain(String),
+}
+
+impl YmLabel {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Named { name } | Self::Plain(name) => name,
+        }
+    }
+}
+
+/// EBU R128 integrated loudness (`i`, LUFS) and true peak (`tp`).
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub(crate) struct YmR128 {
+    #[serde(default)]
+    pub(crate) i: Option<f64>,
+    #[serde(default)]
+    pub(crate) tp: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct YmLyricsInfo {
+    #[serde(default)]
+    pub(crate) has_available_sync_lyrics: bool,
+    #[serde(default)]
+    pub(crate) has_available_text_lyrics: bool,
 }
 
 /// 1-based disc (`volume`) and track (`index`) numbers.
@@ -94,6 +154,14 @@ pub(crate) struct YmTrack {
     pub(crate) og_image: Option<String>,
     #[serde(default)]
     pub(crate) content_warning: Option<String>,
+    #[serde(default)]
+    pub(crate) r128: Option<YmR128>,
+    #[serde(default)]
+    pub(crate) lyrics_info: Option<YmLyricsInfo>,
+    #[serde(default)]
+    pub(crate) preview_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) available_full_without_permission: Option<bool>,
 }
 
 /// Playlist / likes entry: either a full `track` or an id-only stub.
@@ -104,6 +172,8 @@ pub(crate) struct YmTrackShort {
     pub(crate) id: String,
     #[serde(default)]
     pub(crate) track: Option<YmTrack>,
+    #[serde(default, deserialize_with = "flex_id_opt")]
+    pub(crate) album_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -139,6 +209,12 @@ pub(crate) struct YmPlaylist {
     pub(crate) tracks: Vec<YmTrackShort>,
     #[serde(default)]
     pub(crate) visibility: Option<String>,
+    #[serde(default)]
+    pub(crate) revision: Option<u64>,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
+    #[serde(default)]
+    pub(crate) likes_count: Option<u64>,
 }
 
 impl YmPlaylist {

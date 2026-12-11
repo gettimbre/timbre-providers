@@ -56,6 +56,33 @@ fn page_len(shape: &Shape, page: u64) -> u64 {
         .sum()
 }
 
+/// Host `kinds` (one kind narrows, several or none mean `all`), legacy `type`
+/// as a fallback. `None` when only playlists are asked for: not searched here.
+fn search_kind(params: &Value) -> Option<&'static str> {
+    let one = |k: &str| match k {
+        "track" => Some("track"),
+        "album" => Some("album"),
+        "artist" => Some("artist"),
+        _ => None,
+    };
+    let kinds: Vec<&str> = params
+        .get("kinds")
+        .and_then(Value::as_array)
+        .map_or_default(|a| a.iter().filter_map(Value::as_str).collect());
+    match kinds.as_slice() {
+        [] => Some(
+            params
+                .get("type")
+                .and_then(Value::as_str)
+                .and_then(one)
+                .unwrap_or("all"),
+        ),
+        ["playlist"] => None,
+        [k] => Some(one(k).unwrap_or("all")),
+        _ => Some("all"),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SearchPager {
     shapes: Mutex<HashMap<(String, String), Shape>>,
@@ -98,11 +125,9 @@ impl SearchPager {
         )
         .unwrap_or(20);
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
-        let kind = params
-            .get("type")
-            .and_then(Value::as_str)
-            .filter(|k| matches!(*k, "track" | "album" | "artist"))
-            .unwrap_or("all");
+        let Some(kind) = search_kind(params) else {
+            return Ok(json!({ "items": [], "total": 0, "has_more": false }));
+        };
         let key = (query.to_owned(), kind.to_owned());
         let mut first: Option<Vec<Value>> = None;
         let shape = if let Some(s) = self.cached(&key) {

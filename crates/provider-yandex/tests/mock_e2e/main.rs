@@ -3,9 +3,12 @@
 
 mod audit;
 mod conformance;
+mod discovery;
+mod discovery_mock;
 mod fixtures;
 mod ipc;
 mod mock_server;
+mod personal;
 
 use fixtures::{MEDIA_SIZE, plain_media};
 use ipc::PluginHarness;

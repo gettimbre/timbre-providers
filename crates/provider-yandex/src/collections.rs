@@ -3,9 +3,12 @@
 
 use crate::client::YmHttpClient;
 use crate::model::YmTrackPosition;
-use crate::model::{Native, YmAlbum, YmLikes, YmPlaylist, YmStatus, YmTrack, YmTrackShort};
+use crate::model::{
+    Native, YmAlbum, YmArtist, YmLikes, YmPlaylist, YmStatus, YmTrack, YmTrackShort,
+};
 use crate::wire::{
-    PRIVATE, PUBLIC, likes_collection_wire, playlist_scope, playlist_to_wire, track_to_wire,
+    PRIVATE, PUBLIC, album_to_wire, artist_to_wire, likes_collection_wire, playlist_scope,
+    playlist_to_wire, track_to_wire,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -61,7 +64,7 @@ pub(crate) fn hydrate_tracks(
     Ok(map)
 }
 
-fn page_params(params: &Value, default_limit: u64) -> (usize, usize) {
+pub(crate) fn page_params(params: &Value, default_limit: u64) -> (usize, usize) {
     let limit = usize::try_from(
         params
             .get("limit")
@@ -97,7 +100,7 @@ fn hydrate_shorts(
         .collect())
 }
 
-fn page_json(items: &[Value], total: usize, offset: usize, limit: usize) -> Value {
+pub(crate) fn page_json(items: &[Value], total: usize, offset: usize, limit: usize) -> Value {
     json!({
         "items": items,
         "total": total,
@@ -113,6 +116,17 @@ pub(crate) fn list_collections(
     let token = token.ok_or_else(|| auth_required("browse your playlists and likes"))?;
     let uid = account_uid(client, token)?;
     let (offset, limit) = page_params(params, 25);
+    match params.get("collection_kind").and_then(Value::as_str) {
+        None | Some("playlists") => {}
+        Some("liked_tracks") => return liked_tracks(client, &uid, token, offset, limit),
+        Some("saved_albums") => return saved_albums(client, &uid, token, offset, limit),
+        Some("followed_artists") => return followed_artists(client, &uid, token, offset, limit),
+        Some(other) => {
+            return Err(PluginError::invalid_request(format!(
+                "unknown collection kind `{other}`"
+            )));
+        }
+    }
     let playlists: Vec<YmPlaylist> =
         client.get_json(&format!("/users/{uid}/playlists/list"), &[], Some(token))?;
     let mut all = Vec::with_capacity(playlists.len() + 1);
@@ -125,6 +139,107 @@ pub(crate) fn list_collections(
     let total = all.len();
     let items: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
     Ok(page_json(&items, total, offset, limit))
+}
+
+fn liked_tracks(
+    client: &YmHttpClient,
+    uid: &str,
+    token: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<Value, PluginError> {
+    let likes: YmLikes =
+        client.get_json(&format!("/users/{uid}/likes/tracks"), &[], Some(token))?;
+    let total = likes.library.tracks.len();
+    let page: Vec<YmTrackShort> = likes
+        .library
+        .tracks
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect();
+    let items = hydrate_shorts(client, page, Some(token), PRIVATE)?;
+    Ok(page_json(&items, total, offset, limit))
+}
+
+/// Liked albums / artists come bare or wrapped with a `timestamp`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Liked<T> {
+    Album { album: T },
+    Artist { artist: T },
+    Bare(T),
+}
+
+impl<T> Liked<T> {
+    fn into_inner(self) -> T {
+        match self {
+            Self::Album { album: v } | Self::Artist { artist: v } | Self::Bare(v) => v,
+        }
+    }
+}
+
+fn saved_albums(
+    client: &YmHttpClient,
+    uid: &str,
+    token: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<Value, PluginError> {
+    let all: Vec<Liked<YmAlbum>> = client.get_json(
+        &format!("/users/{uid}/likes/albums"),
+        &[("rich", "true".to_owned())],
+        Some(token),
+    )?;
+    let total = all.len();
+    let items: Vec<Value> = all
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|a| album_to_wire(&a.into_inner(), client.art_base(), PRIVATE))
+        .collect();
+    Ok(page_json(&items, total, offset, limit))
+}
+
+fn followed_artists(
+    client: &YmHttpClient,
+    uid: &str,
+    token: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<Value, PluginError> {
+    let all: Vec<Liked<YmArtist>> = client.get_json(
+        &format!("/users/{uid}/likes/artists"),
+        &[("with-timestamps", "false".to_owned())],
+        Some(token),
+    )?;
+    let total = all.len();
+    let items: Vec<Value> = all
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|a| {
+            let mut v = artist_to_wire(&a.into_inner(), client.art_base());
+            if let Some(m) = v.as_object_mut() {
+                m.insert("scope".into(), json!(PRIVATE));
+            }
+            v
+        })
+        .collect();
+    Ok(page_json(&items, total, offset, limit))
+}
+
+pub(crate) fn flatten_volumes(volumes: Vec<Vec<YmTrack>>) -> Vec<YmTrack> {
+    volumes
+        .into_iter()
+        .enumerate()
+        .flat_map(|(disc, tracks)| {
+            tracks
+                .into_iter()
+                .enumerate()
+                .map(move |(i, t)| with_position(t, disc, i))
+        })
+        .collect()
 }
 
 /// Album volumes carry order but tracks may lack `albums[].trackPosition`.
@@ -165,18 +280,7 @@ pub(crate) fn collection_items(
         Native::Likes => {
             let token = token.ok_or_else(|| auth_required("read «Мне нравится»"))?;
             let uid = account_uid(client, token)?;
-            let likes: YmLikes =
-                client.get_json(&format!("/users/{uid}/likes/tracks"), &[], Some(token))?;
-            let total = likes.library.tracks.len();
-            let page: Vec<YmTrackShort> = likes
-                .library
-                .tracks
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .collect();
-            let items = hydrate_shorts(client, page, Some(token), PRIVATE)?;
-            Ok(page_json(&items, total, offset, limit))
+            liked_tracks(client, &uid, token, offset, limit)
         }
         Native::Playlist { uid, kind } => {
             let pl: YmPlaylist =
@@ -190,17 +294,7 @@ pub(crate) fn collection_items(
         Native::Album(id) => {
             let album: YmAlbum =
                 client.get_json(&format!("/albums/{id}/with-tracks"), &[], token)?;
-            let all: Vec<YmTrack> = album
-                .volumes
-                .into_iter()
-                .enumerate()
-                .flat_map(|(disc, tracks)| {
-                    tracks
-                        .into_iter()
-                        .enumerate()
-                        .map(move |(i, t)| with_position(t, disc, i))
-                })
-                .collect();
+            let all = flatten_volumes(album.volumes);
             let total = all.len();
             let items: Vec<Value> = all
                 .iter()

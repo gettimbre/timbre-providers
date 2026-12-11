@@ -14,8 +14,8 @@ use sha2::Sha256;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -30,25 +30,47 @@ pub(crate) struct MockStats {
     pub(crate) media_hits: AtomicUsize,
     pub(crate) rate_limit_hits: AtomicUsize,
     pub(crate) search_pages: AtomicUsize,
+    pub(crate) hits: Mutex<Vec<Hit>>,
 }
 
-struct Req {
-    method: String,
-    path: String,
-    query: HashMap<String, String>,
-    headers: HashMap<String, String>,
-    form: HashMap<String, String>,
+/// A write-side request the plugin sent, kept for assertions.
+#[derive(Clone, Debug)]
+pub(crate) struct Hit {
+    pub(crate) path: String,
+    pub(crate) query: HashMap<String, String>,
+    pub(crate) form: HashMap<String, String>,
+    pub(crate) body: String,
 }
 
-struct Reply {
-    status: u16,
-    ctype: &'static str,
-    headers: Vec<String>,
-    body: Vec<u8>,
+impl MockStats {
+    pub(crate) fn hits_on(&self, prefix: &str) -> Vec<Hit> {
+        self.hits.lock().map_or_default(|h| {
+            h.iter()
+                .filter(|x| x.path.starts_with(prefix))
+                .cloned()
+                .collect()
+        })
+    }
+}
+
+pub(crate) struct Req {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) query: HashMap<String, String>,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) form: HashMap<String, String>,
+    pub(crate) body: String,
+}
+
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) ctype: &'static str,
+    pub(crate) headers: Vec<String>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Reply {
-    fn json(status: u16, body: String) -> Self {
+    pub(crate) fn json(status: u16, body: String) -> Self {
         Self {
             status,
             ctype: "application/json",
@@ -57,11 +79,11 @@ impl Reply {
         }
     }
 
-    fn ok(result: &Value) -> Self {
+    pub(crate) fn ok(result: &Value) -> Self {
         Self::json(200, envelope(result))
     }
 
-    fn err(status: u16, name: &str) -> Self {
+    pub(crate) fn err(status: u16, name: &str) -> Self {
         Self::json(status, json!({ "error": { "name": name } }).to_string())
     }
 }
@@ -153,12 +175,14 @@ fn read_req(stream: &TcpStream) -> Option<Req> {
     let mut body = vec![0_u8; len];
     reader.read_exact(&mut body).ok()?;
     let (path, raw_query) = target.split_once('?').unwrap_or((&target, ""));
+    let body = String::from_utf8_lossy(&body).into_owned();
     Some(Req {
         method,
         path: path.to_owned(),
         query: parse_kv(raw_query),
         headers,
-        form: parse_kv(&String::from_utf8_lossy(&body)),
+        form: parse_kv(&body),
+        body,
     })
 }
 
@@ -183,11 +207,14 @@ fn handle_conn(mut stream: TcpStream, addr: SocketAddr, stats: &MockStats, media
     let _ = stream.flush();
 }
 
-fn authed(req: &Req) -> bool {
+pub(crate) fn authed(req: &Req) -> bool {
     req.headers.get("authorization").map(String::as_str) == Some(&format!("OAuth {VALID_TOKEN}"))
 }
 
 fn route(req: &Req, base: &str, stats: &MockStats, media: &[u8]) -> Reply {
+    if let Some(reply) = crate::discovery_mock::route(req, base, stats) {
+        return reply;
+    }
     let p = req.path.as_str();
     match (req.method.as_str(), p) {
         ("GET", "/account/status") => {
@@ -249,9 +276,6 @@ fn route(req: &Req, base: &str, stats: &MockStats, media: &[u8]) -> Reply {
         }
         ("GET", "/albums/55") => Reply::ok(&album_json(55)),
         ("GET", "/albums/55/with-tracks") => Reply::ok(&album_with_tracks_json()),
-        ("GET", "/artists/7/brief-info") => {
-            Reply::ok(&json!({ "artist": { "id": 7, "name": "Synthetic Artist" } }))
-        }
         ("GET", "/media/101.flac") => {
             stats.media_hits.fetch_add(1, Ordering::Relaxed);
             serve_range(req, media)

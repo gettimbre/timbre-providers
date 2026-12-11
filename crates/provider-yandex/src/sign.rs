@@ -50,6 +50,14 @@ impl FileInfoQuery<'_> {
     }
 }
 
+/// `/tracks/{id}/lyrics` signature: HMAC-SHA256 over `{trackId}{timeStamp}`,
+/// standard padded base64.
+pub(crate) fn lyrics_sign(key: &[u8], track_id: &str, ts: u64) -> Option<String> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
+    mac.update(format!("{track_id}{ts}").as_bytes());
+    Some(STANDARD.encode(mac.finalize().into_bytes()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

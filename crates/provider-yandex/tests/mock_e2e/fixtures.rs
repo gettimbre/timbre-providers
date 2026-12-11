@@ -52,7 +52,12 @@ pub(crate) fn album_json(id: u64) -> Value {
         "year": 2021,
         "coverUri": cover(&format!("al{id}")),
         "trackCount": 3,
-        "artists": [{ "id": 7, "name": "Synthetic Artist" }]
+        "artists": [{ "id": 7, "name": "Synthetic Artist" }],
+        "genre": "ambient",
+        "labels": [{ "id": 1, "name": "Synthetic Records" }, "Second Label"],
+        "releaseDate": "2021-03-05T00:00:00+03:00",
+        "type": "single",
+        "likesCount": 321
     })
 }
 
@@ -75,7 +80,16 @@ pub(crate) fn track_json(id: u64) -> Value {
         );
     }
     match id {
-        101 => set(&mut t, "contentWarning", json!("explicit")),
+        101 => {
+            set(&mut t, "contentWarning", json!("explicit"));
+            set(&mut t, "r128", json!({ "i": -8.5, "tp": 0.97 }));
+            let lyrics = json!({ "hasAvailableSyncLyrics": true, "hasAvailableTextLyrics": true });
+            set(&mut t, "lyricsInfo", lyrics);
+        }
+        107 => {
+            set(&mut t, "previewDurationMs", json!(30_000));
+            set(&mut t, "availableFullWithoutPermission", json!(false));
+        }
         103 | 104 => set(&mut t, "available", json!(false)),
         105 => {
             set(&mut t, "available", json!(false));
@@ -116,6 +130,8 @@ pub(crate) fn playlist_json(with_tracks: bool) -> Value {
         "trackCount": 4,
         "durationMs": 720_000,
         "visibility": "private",
+        "revision": 7,
+        "description": "Synthetic mix description",
         "cover": { "uri": cover("pl1003") }
     });
     if with_tracks {

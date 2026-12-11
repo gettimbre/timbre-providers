@@ -5,12 +5,14 @@ use crate::client::YmHttpClient;
 use crate::collections::{collection_items, hydrate_tracks, list_collections};
 use crate::fileinfo::FileInfoResolver;
 use crate::locate::Streamer;
+use crate::meta::{download_ladder, merge};
 use crate::model::{Native, YmAlbum, YmArtist, YmPlaylist, YmStatus, resolve_art_url};
 use crate::search::SearchPager;
 use crate::wire::{
     PROVIDER_ID, PUBLIC, album_to_wire, artist_to_wire, likes_collection_wire, playlist_scope,
     playlist_to_wire, track_to_wire,
 };
+use crate::{discovery, library, station};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -23,6 +25,8 @@ use timbre_provider_sdk::{
 struct ArtistBrief {
     artist: YmArtist,
 }
+
+const LADDER_MAX_TRACKS: usize = 8;
 
 pub(crate) struct YandexProvider {
     client: Arc<YmHttpClient>,
@@ -80,7 +84,10 @@ impl YandexProvider {
         let mut items = Vec::with_capacity(keys.len());
         for key in keys {
             let item = match key {
-                Native::Track(id) => tracks.get(&id).map(|t| track_to_wire(t, art, PUBLIC)),
+                Native::Track(id) => match tracks.get(&id) {
+                    Some(t) => Some(self.track_with_formats(t, track_ids.len(), token)?),
+                    None => None,
+                },
                 Native::Album(id) => skip_missing(self.client.get_json::<YmAlbum>(
                     &format!("/albums/{id}"),
                     &[],
@@ -106,6 +113,29 @@ impl YandexProvider {
             items.extend(item);
         }
         Ok(json!({ "items": items }))
+    }
+
+    /// Small fetches also carry the codec ladder (one extra call per track).
+    fn track_with_formats(
+        &self,
+        t: &crate::model::YmTrack,
+        batch: usize,
+        token: Option<&str>,
+    ) -> Result<Value, PluginError> {
+        let mut item = track_to_wire(t, self.client.art_base(), PUBLIC);
+        if batch > LADDER_MAX_TRACKS {
+            return Ok(item);
+        }
+        if let Some(l) = download_ladder(&self.client, &t.id, token)? {
+            let mut extra = serde_json::Map::new();
+            extra.insert("formats".into(), json!(l.formats));
+            if l.preview_only {
+                let full = json!({ "is_preview": true, "full_duration_ms": t.duration_ms });
+                extra.insert("preview".into(), crate::meta::compact(full));
+            }
+            merge(&mut item, extra);
+        }
+        Ok(item)
     }
 
     fn complete_link(&self, params: &Value) -> Result<Value, PluginError> {
@@ -165,6 +195,13 @@ impl ProviderHandler for YandexProvider {
                 Capability::Collections,
                 Capability::Locate,
                 Capability::Read,
+                Capability::Lyrics,
+                Capability::Album,
+                Capability::Artist,
+                Capability::Related,
+                Capability::Station,
+                Capability::LibraryWrite,
+                Capability::TypedCollections,
             ],
             fetch_hosts: vec![
                 "avatars.yandex.net".to_owned(),
@@ -193,6 +230,12 @@ impl ProviderHandler for YandexProvider {
             "collection_items" => collection_items(&self.client, p, token),
             "locate" => self.streamer.locate(p, token),
             "read" => return self.streamer.read(p, token),
+            "lyrics" => discovery::lyrics(&self.client, p, token),
+            "album" => discovery::album(&self.client, p, token),
+            "artist" => discovery::artist(&self.client, p, token),
+            "related" => discovery::related(&self.client, p, token),
+            "station" => station::station(&self.client, p, token),
+            "library.write" => library::library_write(&self.client, p, token),
             "account.begin_link" => Ok(json!({
                 "kind": "token_prompt",
                 "instructions": "Paste your personal Yandex Music OAuth token. Lossless playback needs an active Yandex Plus subscription."

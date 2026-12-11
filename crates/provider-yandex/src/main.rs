@@ -5,12 +5,16 @@
 mod client;
 mod collections;
 mod crypto;
+mod discovery;
 mod fileinfo;
+mod library;
 mod locate;
+mod meta;
 mod model;
 mod provider;
 mod search;
 mod sign;
+mod station;
 mod wire;
 
 use provider::YandexProvider;

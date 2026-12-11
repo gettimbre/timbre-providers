@@ -1,9 +1,12 @@
 //! Mapping Yandex Music models into `timbre-provider-v1` wire JSON items.
 
+use crate::meta::{
+    WEB_BASE, album_label, album_type, compact, loudness, merge, preview, release_date,
+};
 use crate::model::{
     Native, YmAlbum, YmArtist, YmPlaylist, YmTrack, extract_art_key, resolve_art_url,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub(crate) const PROVIDER_ID: &str = "yandex";
 /// The host keeps only `"account"` out of the shared snapshot cache.
@@ -22,8 +25,30 @@ fn artists_wire(artists: &[YmArtist]) -> Vec<Value> {
     artists
         .iter()
         .filter(|a| !a.name.is_empty())
-        .map(|a| json!({ "id": wire_id(&Native::Artist(a.id.clone()).encode()), "name": a.name }))
+        .map(|a| {
+            json!({
+                "id": wire_id(&Native::Artist(a.id.clone()).encode()),
+                "name": a.name,
+                "role": "main"
+            })
+        })
         .collect()
+}
+
+fn text(s: Option<&str>) -> Value {
+    s.map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map_or(Value::Null, |t| Value::String(t.to_owned()))
+}
+
+/// Album-level metadata shared by album items and the tracks on them.
+fn album_meta(album: &YmAlbum) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("release_date".into(), json!(release_date(album)));
+    let genres: Vec<&str> = album.genre.as_deref().into_iter().collect();
+    m.insert("genres".into(), json!(genres));
+    m.insert("label".into(), json!(album_label(album)));
+    m
 }
 
 fn art_pair(art_base: &str, uris: &[Option<&str>]) -> (Option<String>, Option<String>) {
@@ -53,7 +78,8 @@ pub(crate) fn track_to_wire(track: &YmTrack, art_base: &str, scope: &str) -> Val
     );
     let album_ref = album.map(|a| wire_id(&Native::Album(a.id.clone()).encode()));
     let position = album.and_then(|a| a.track_position);
-    json!({
+    let lyrics = track.lyrics_info.unwrap_or_default();
+    let mut item = json!({
         "id": wire_id(&native),
         "native": native,
         "kind": "track",
@@ -70,14 +96,25 @@ pub(crate) fn track_to_wire(track: &YmTrack, art_base: &str, scope: &str) -> Val
         "year": album.and_then(|a| a.year),
         "delivery": "bytes",
         "scope": scope,
-        "playable": track.error.is_none() && track.available != Some(false)
-    })
+        "playable": track.error.is_none() && track.available != Some(false),
+        "has_lyrics": lyrics.has_available_text_lyrics || lyrics.has_available_sync_lyrics,
+        "has_synced_lyrics": lyrics.has_available_sync_lyrics,
+        "permalink_url": album.map_or_else(
+            || format!("{WEB_BASE}/track/{}", track.id),
+            |a| format!("{WEB_BASE}/album/{}/track/{}", a.id, track.id)
+        )
+    });
+    let mut extra = album.map_or_default(album_meta);
+    extra.insert("loudness".into(), json!(track.r128.and_then(loudness)));
+    extra.insert("preview".into(), json!(preview(track)));
+    merge(&mut item, extra);
+    compact(item)
 }
 
 pub(crate) fn album_to_wire(album: &YmAlbum, art_base: &str, scope: &str) -> Value {
     let native = Native::Album(album.id.clone()).encode();
     let (art_key, art_url) = art_pair(art_base, &[album.cover_uri.as_deref()]);
-    json!({
+    let mut item = json!({
         "id": wire_id(&native),
         "native": native,
         "kind": "album",
@@ -88,16 +125,22 @@ pub(crate) fn album_to_wire(album: &YmAlbum, art_base: &str, scope: &str) -> Val
         "art_url": art_url,
         "explicit": album.content_warning.as_deref().map(|w| w == "explicit"),
         "year": album.year,
+        "album_type": album_type(album),
+        "like_count": album.likes_count,
+        "description": text(album.description.as_deref()),
+        "permalink_url": format!("{WEB_BASE}/album/{}", album.id),
         "delivery": "bytes",
         "scope": scope
-    })
+    });
+    merge(&mut item, album_meta(album));
+    compact(item)
 }
 
 pub(crate) fn artist_to_wire(artist: &YmArtist, art_base: &str) -> Value {
     let native = Native::Artist(artist.id.clone()).encode();
     let cover = artist.cover.as_ref().and_then(|c| c.uri.as_deref());
-    let (art_key, art_url) = art_pair(art_base, &[cover]);
-    json!({
+    let (art_key, art_url) = art_pair(art_base, &[cover, artist.og_image.as_deref()]);
+    compact(json!({
         "id": wire_id(&native),
         "native": native,
         "kind": "artist",
@@ -105,8 +148,13 @@ pub(crate) fn artist_to_wire(artist: &YmArtist, art_base: &str) -> Value {
         "artists": [],
         "art_key": art_key,
         "art_url": art_url,
+        "genres": artist.genres,
+        "like_count": artist.likes_count,
+        "description": text(artist.description.as_ref().and_then(|d| d.text.as_deref())),
+        "permalink_url": format!("{WEB_BASE}/artist/{}", artist.id),
+        "delivery": "bytes",
         "scope": PUBLIC
-    })
+    }))
 }
 
 pub(crate) fn playlist_to_wire(pl: &YmPlaylist, art_base: &str, scope: &str) -> Option<Value> {
@@ -118,6 +166,7 @@ pub(crate) fn playlist_to_wire(pl: &YmPlaylist, art_base: &str, scope: &str) -> 
     .encode();
     let cover = pl.cover.as_ref().and_then(|c| c.uri.as_deref());
     let (art_key, art_url) = art_pair(art_base, &[cover, pl.og_image.as_deref()]);
+    let login = pl.owner.as_ref().and_then(|o| o.login.as_deref());
     let owner_name = pl
         .owner
         .as_ref()
@@ -125,7 +174,7 @@ pub(crate) fn playlist_to_wire(pl: &YmPlaylist, art_base: &str, scope: &str) -> 
     let artists: Vec<Value> = owner_name.map_or_else(Vec::new, |name| {
         vec![json!({ "id": wire_id(&format!("u.{uid}")), "name": name })]
     });
-    Some(json!({
+    Some(compact(json!({
         "id": wire_id(&native),
         "native": native,
         "kind": "playlist",
@@ -135,13 +184,16 @@ pub(crate) fn playlist_to_wire(pl: &YmPlaylist, art_base: &str, scope: &str) -> 
         "duration_ms": pl.duration_ms,
         "art_key": art_key,
         "art_url": art_url,
+        "like_count": pl.likes_count,
+        "description": text(pl.description.as_deref()),
+        "permalink_url": login.map(|l| format!("{WEB_BASE}/users/{l}/playlists/{}", pl.kind)),
         "delivery": "bytes",
         "scope": scope
-    }))
+    })))
 }
 
 pub(crate) fn likes_collection_wire(count: Option<usize>) -> Value {
-    json!({
+    compact(json!({
         "id": wire_id("pl.likes"),
         "native": "pl.likes",
         "kind": "playlist",
@@ -150,5 +202,5 @@ pub(crate) fn likes_collection_wire(count: Option<usize>) -> Value {
         "track_count": count,
         "delivery": "bytes",
         "scope": PRIVATE
-    })
+    }))
 }

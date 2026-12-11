@@ -144,6 +144,42 @@ impl YmHttpClient {
         decode_result(raw.status, &raw.body)
     }
 
+    pub(crate) fn post_json_body<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        body: &Value,
+        token: Option<&str>,
+    ) -> Result<T, PluginError> {
+        let url = self.api_url(path);
+        let raw = self.with_backoff(|| {
+            let mut req = self
+                .api
+                .post(&url)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/json")
+                .header("X-Yandex-Music-Client", &self.client_header);
+            for (k, v) in query {
+                req = req.query(*k, v);
+            }
+            if let Some(tok) = token {
+                req = req.header("Authorization", &format!("OAuth {tok}"));
+            }
+            req.send_json(body)
+        })?;
+        decode_result(raw.status, &raw.body)
+    }
+
+    /// Plain-text body of an absolute upstream URL (lyrics files).
+    pub(crate) fn get_text(&self, url: &str) -> Result<String, PluginError> {
+        let raw =
+            self.with_backoff(|| self.media.get(url).header("User-Agent", USER_AGENT).call())?;
+        match raw.status {
+            200..=299 => Ok(raw.body),
+            other => Err(media_status_err(other)),
+        }
+    }
+
     pub(crate) fn get_raw(
         &self,
         path: &str,

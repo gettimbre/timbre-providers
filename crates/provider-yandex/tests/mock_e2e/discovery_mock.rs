@@ -1,0 +1,188 @@
+//! Mock routes for the discovery surface: `download-info`, signed lyrics,
+//! `similar`, artist brief info, rotor stations, liked albums / artists,
+//! like / dislike writes and relative playlist edits.
+
+use crate::fixtures::{album_json, search_json, track_json};
+use crate::mock_server::{Hit, MockStats, Reply, Req, TEST_SIGN_KEY, authed};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use hmac::{Hmac, Mac};
+use serde_json::{Value, json};
+use sha2::Sha256;
+
+pub(crate) const LRC: &str = "[ar:Synthetic]\n[00:01.50]First line\n[00:04.25]Second line\n";
+pub(crate) const PLAIN: &str = "Plain line one\nPlain line two\n";
+
+fn record(req: &Req, stats: &MockStats) {
+    if let Ok(mut h) = stats.hits.lock() {
+        h.push(Hit {
+            path: req.path.clone(),
+            query: req.query.clone(),
+            form: req.form.clone(),
+            body: req.body.clone(),
+        });
+    }
+}
+
+fn text(body: &str) -> Reply {
+    Reply {
+        status: 200,
+        ctype: "text/plain; charset=utf-8",
+        headers: Vec::new(),
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+fn artist(id: u64, name: &str) -> Value {
+    json!({ "id": id, "name": name, "genres": ["ambient", "drone"], "likesCount": 1200,
+        "cover": { "uri": format!("avatars.yandex.net/get-music-content/1000/ar{id}/%%") },
+        "description": { "text": format!("{name} biography."), "uri": "" } })
+}
+
+fn lyrics_sign_ok(req: &Req, id: &str) -> bool {
+    let ts = req.query.get("timeStamp").map_or("", String::as_str);
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(TEST_SIGN_KEY.as_bytes()) else {
+        return false;
+    };
+    mac.update(format!("{id}{ts}").as_bytes());
+    !ts.is_empty()
+        && req.query.get("sign").map(String::as_str)
+            == Some(STANDARD.encode(mac.finalize().into_bytes()).as_str())
+}
+
+fn lyrics(req: &Req, id: &str, base: &str) -> Reply {
+    if !lyrics_sign_ok(req, id) {
+        return Reply::err(403, "bad-sign");
+    }
+    let format = req.query.get("format").map_or("", String::as_str);
+    let file = match (id, format) {
+        ("101", "LRC") => "101.lrc",
+        ("101" | "102", "TEXT") => "plain.txt",
+        _ => return Reply::err(404, "not-found"),
+    };
+    Reply::ok(&json!({
+        "downloadUrl": format!("{base}/lyrics/{file}"),
+        "lyricId": 1, "externalLyricId": "x", "writers": ["Writer One", "Writer Two"]
+    }))
+}
+
+fn download_info(id: &str) -> Reply {
+    match id {
+        "101" => Reply::ok(&json!([
+            { "codec": "flac", "bitrateInKbps": 0, "preview": false, "gain": false },
+            { "codec": "mp3", "bitrateInKbps": 320, "preview": false, "gain": false },
+            { "codec": "aac", "bitrateInKbps": 192, "preview": false, "gain": false },
+            { "codec": "he-aac", "bitrateInKbps": 64, "preview": false, "gain": false }
+        ])),
+        "107" => Reply::ok(&json!([
+            { "codec": "mp3", "bitrateInKbps": 128, "preview": true, "gain": false }
+        ])),
+        _ => Reply::err(404, "not-found"),
+    }
+}
+
+fn rotor_tracks(req: &Req, station: &str) -> Reply {
+    if !authed(req) {
+        return Reply::err(401, "session-expired");
+    }
+    let (ids, batch) = match (station, req.query.get("queue").map(String::as_str)) {
+        ("user:onyourwave", None) => ([101, 102], "wave-batch-1"),
+        ("user:onyourwave", Some(_)) => ([106, 101], "wave-batch-2"),
+        ("track:101", _) => ([102, 106], "seed-batch-1"),
+        _ => return Reply::err(404, "not-found"),
+    };
+    let sequence: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({ "type": "track", "track": track_json(*id), "liked": false }))
+        .collect();
+    Reply::ok(&json!({
+        "id": { "type": station.split(':').next(), "tag": station.split(':').nth(1) },
+        "sequence": sequence, "batchId": batch, "pumpkin": false
+    }))
+}
+
+fn searched(req: &Req) -> Option<Reply> {
+    let kind = req.query.get("type")?;
+    if req.query.get("text").map(String::as_str) != Some("ambient") {
+        return None;
+    }
+    let all = search_json();
+    let section = match kind.as_str() {
+        "track" => "tracks",
+        "album" => "albums",
+        "artist" => "artists",
+        _ => return None,
+    };
+    Some(Reply::ok(&json!({ section: all.get(section) })))
+}
+
+/// Routes owned by this module; `None` falls through to the base mock.
+pub(crate) fn route(req: &Req, base: &str, stats: &MockStats) -> Option<Reply> {
+    let p = req.path.as_str();
+    let post = req.method == "POST";
+    if post || p.starts_with("/rotor/") || p == "/search" {
+        record(req, stats);
+    }
+    if p == "/search" {
+        return searched(req);
+    }
+    if let Some(rest) = p.strip_prefix("/tracks/") {
+        let (id, tail) = rest.split_once('/')?;
+        return Some(match tail {
+            "download-info" => download_info(id),
+            "lyrics" => lyrics(req, id, base),
+            "similar" if id == "101" => Reply::ok(&json!({
+                "track": track_json(101),
+                "similarTracks": [track_json(102), track_json(103), track_json(106)]
+            })),
+            _ => Reply::err(404, "not-found"),
+        });
+    }
+    if let Some(file) = p.strip_prefix("/lyrics/") {
+        return Some(match file {
+            "101.lrc" => text(LRC),
+            "plain.txt" => text(PLAIN),
+            _ => Reply::err(404, "not-found"),
+        });
+    }
+    if p == "/artists/7/brief-info" {
+        return Some(Reply::ok(&json!({
+            "artist": artist(7, "Synthetic Artist"),
+            "popularTracks": [track_json(101), track_json(102)],
+            "albums": [album_json(55)],
+            "alsoAlbums": [album_json(56)],
+            "similarArtists": [artist(8, "Similar Artist")]
+        })));
+    }
+    if let Some(rest) = p.strip_prefix("/rotor/station/") {
+        let (station, tail) = rest.split_once('/')?;
+        return Some(match (req.method.as_str(), tail) {
+            ("GET", "tracks") => rotor_tracks(req, station),
+            ("POST", "feedback") if authed(req) => Reply::ok(&json!("ok")),
+            ("POST", "feedback") => Reply::err(401, "session-expired"),
+            _ => Reply::err(404, "not-found"),
+        });
+    }
+    if !p.starts_with("/users/42/") {
+        return None;
+    }
+    if !authed(req) && (post || p.contains("/likes/albums") || p.contains("/likes/artists")) {
+        return Some(Reply::err(401, "session-expired"));
+    }
+    match (req.method.as_str(), p) {
+        ("GET", "/users/42/likes/albums") => Some(Reply::ok(&json!([
+            { "timestamp": "2026-01-01T00:00:00+00:00", "album": album_json(55) },
+            { "timestamp": "2026-01-02T00:00:00+00:00", "album": album_json(56) }
+        ]))),
+        ("GET", "/users/42/likes/artists") => {
+            Some(Reply::ok(&json!([artist(7, "Synthetic Artist")])))
+        }
+        ("POST", "/users/42/playlists/1003/change-relative") => {
+            Some(Reply::ok(&json!({ "kind": 1003, "revision": 8 })))
+        }
+        ("POST", _) if p.contains("/likes/") || p.contains("/dislikes/") => {
+            Some(Reply::ok(&json!({ "revision": 10 })))
+        }
+        _ => None,
+    }
+}
