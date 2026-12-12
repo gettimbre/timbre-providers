@@ -6,7 +6,7 @@ use crate::model::id_of;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use timbre_provider_sdk::{AccountContext, PluginError, RequestCtx};
 
@@ -174,7 +174,7 @@ type Cache = HashMap<String, (u64, Credential)>;
 #[derive(Default)]
 pub(crate) struct TokenManager {
     cache: Mutex<Cache>,
-    refresh_lock: Mutex<()>,
+    refresh_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl TokenManager {
@@ -190,10 +190,8 @@ impl TokenManager {
         if !force && cred.fresh(now_ms()) {
             return Ok(cred);
         }
-        let _guard = self
-            .refresh_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = self.refresh_lock(&acct.id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let (generation_now, cred_now) = self.current(acct)?;
         if generation_now > generation && cred_now.fresh(now_ms()) {
             return Ok(cred_now);
@@ -220,6 +218,18 @@ impl TokenManager {
         Ok(next)
     }
 
+    /// One refresh at a time per account; other accounts never wait on it.
+    fn refresh_lock(&self, account: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .refresh_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if locks.len() >= crate::capped::CAP && !locks.contains_key(account) {
+            locks.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        Arc::clone(locks.entry(account.to_owned()).or_default())
+    }
+
     fn current(&self, acct: &AccountContext) -> Result<(u64, Credential), PluginError> {
         if let Some((generation, cred)) = self.lock().get(&acct.id)
             && *generation >= acct.version
@@ -230,9 +240,7 @@ impl TokenManager {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -382,6 +390,20 @@ mod tests {
             tm.credential(&a, &r, &s, false)?;
         }
         assert_eq!(tm.lock().len(), crate::capped::CAP);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_of_one_account_does_not_block_another() -> Result<(), PluginError> {
+        let (r, s) = (FakeRefresher(Cell::new(0)), sink(true));
+        let tm = TokenManager::default();
+        let held = tm.refresh_lock("tidal-other");
+        let _busy = held.lock().map_err(|_| PluginError::internal("poisoned"))?;
+        assert!(tm.refresh_lock("tidal-other").try_lock().is_err());
+        assert_eq!(
+            tm.credential(&acct(1, "rt", 1)?, &r, &s, false)?.access,
+            "at-1"
+        );
         Ok(())
     }
 
