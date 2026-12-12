@@ -92,23 +92,38 @@ pub(crate) fn media_status(status: u16) -> PluginError {
 
 pub(crate) struct BcClient {
     agent: Agent,
+    media: Agent,
     pub(crate) cfg: Config,
 }
 
 impl BcClient {
     pub(crate) fn new(cfg: Config) -> Result<Self, String> {
-        let mut builder = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(25)))
-            .http_status_as_error(false);
-        if let Some(p) = cfg.proxy.as_deref() {
-            let proxy =
-                ureq::Proxy::new(p).map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?;
-            builder = builder.proxy(Some(proxy));
-        }
-        Ok(Self {
-            agent: builder.build().into(),
-            cfg,
-        })
+        Self::with_api_timeout(cfg, Duration::from_secs(25))
+    }
+
+    fn with_api_timeout(cfg: Config, api_timeout: Duration) -> Result<Self, String> {
+        let proxy = cfg
+            .proxy
+            .as_deref()
+            .map(ureq::Proxy::new)
+            .transpose()
+            .map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?;
+        let agent = Agent::config_builder()
+            .timeout_global(Some(api_timeout))
+            .http_status_as_error(false)
+            .proxy(proxy.clone())
+            .build()
+            .into();
+        // Proxied reads can sit under host backpressure for minutes, so the
+        // body has no wall-clock bound.
+        let media = Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(20)))
+            .http_status_as_error(false)
+            .proxy(proxy)
+            .build()
+            .into();
+        Ok(Self { agent, media, cfg })
     }
 
     /// Absolute URL of `path` on the artist or label site `sub`.
@@ -181,7 +196,7 @@ impl BcClient {
         start: u64,
         end: u64,
     ) -> Result<Response<Body>, PluginError> {
-        self.agent
+        self.media
             .get(url)
             .header("User-Agent", UA)
             .header("Range", &format!("bytes={start}-{end}"))
@@ -201,5 +216,62 @@ impl BcClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.rsplit_once('/'))
             .and_then(|(_, t)| t.trim().parse().ok()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+
+    fn trickle(mut stream: TcpStream) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut line = String::new();
+        while reader.read_line(&mut line)? > 2 {
+            line.clear();
+        }
+        stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 40\r\nContent-Range: bytes 0-39/40\r\nConnection: close\r\n\r\n")?;
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(250));
+            stream.write_all(b"abcd")?;
+            stream.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Serves `conns` requests, each a 40-byte body trickled over ~2.5 s.
+    fn trickle_server(conns: usize) -> std::io::Result<String> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(conns).flatten() {
+                let _ = trickle(stream);
+            }
+        });
+        Ok(format!("http://{addr}"))
+    }
+
+    #[test]
+    fn media_body_outlives_api_timeout() -> Result<(), String> {
+        let base = trickle_server(2).map_err(|e| e.to_string())?;
+        let cfg = Config {
+            base: base.clone(),
+            site_template: base.clone(),
+            proxy: None,
+            proxied: true,
+        };
+        let c = BcClient::with_api_timeout(cfg, Duration::from_secs(1))?;
+        let resp = c
+            .get_range(&format!("{base}/media"), 0, 39)
+            .map_err(|e| e.message)?;
+        let mut body = Vec::new();
+        resp.into_body()
+            .into_reader()
+            .read_to_end(&mut body)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(body.len(), 40);
+        assert!(c.page(&format!("{base}/page")).is_err());
+        Ok(())
     }
 }
