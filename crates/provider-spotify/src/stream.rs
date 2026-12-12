@@ -5,18 +5,30 @@ use crate::api::Authed;
 use crate::audio::{AudioSource, SlicedReader};
 use crate::model::{Native, Track};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use timbre_provider_sdk::{PluginError, ResponseOutcome};
 
 const OPEN_FILES: usize = 4;
 const OPEN_TTL: Duration = Duration::from_mins(15);
+/// The audio source refuses a whole account (no Premium, or the access
+/// point withholds every audio key), so one refusal answers the next tracks
+/// too until the token changes or this passes.
+const REFUSAL_TTL: Duration = Duration::from_mins(10);
+const REFUSED: &str = "unavailable.preview_only";
+
+struct Refusal {
+    token: String,
+    until: Instant,
+    error: PluginError,
+}
 
 pub(crate) struct Streamer {
     pub(crate) source: Box<dyn AudioSource>,
     open: Mutex<VecDeque<(String, Instant, Arc<SlicedReader>)>>,
+    refused: Mutex<HashMap<String, Refusal>>,
 }
 
 fn track_id(params: &Value) -> Result<String, PluginError> {
@@ -75,25 +87,68 @@ impl Streamer {
         Self {
             source,
             open: Mutex::new(VecDeque::new()),
+            refused: Mutex::new(HashMap::new()),
         }
     }
 
-    fn reader(&self, api: &Authed<'_>, id: &str) -> Result<Arc<SlicedReader>, PluginError> {
-        {
-            let mut open = self.lock();
-            open.retain(|(_, at, _)| at.elapsed() < OPEN_TTL);
-            if let Some((_, _, r)) = open.iter().find(|(t, _, _)| t == id) {
-                return Ok(Arc::clone(r));
-            }
-        }
+    fn refusals(&self) -> MutexGuard<'_, HashMap<String, Refusal>> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The refusal still standing for this account and its current token.
+    fn known_refusal(&self, api: &Authed<'_>) -> Result<(), PluginError> {
         let token = api.token(false)?;
-        let handle = match self.source.open(&api.acct.id, &token, id) {
-            Err(e) if e.status == 401 => self
-                .source
-                .open(&api.acct.id, &api.token(true)?, id)
-                .map_err(log_upstream)?,
-            other => other.map_err(log_upstream)?,
-        };
+        let mut refused = self.refusals();
+        match refused.get(&api.acct.id) {
+            Some(r) if r.token == token && Instant::now() < r.until => Err(r.error.clone()),
+            Some(_) => {
+                refused.remove(&api.acct.id);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn open_handle(
+        &self,
+        api: &Authed<'_>,
+        id: &str,
+    ) -> Result<Arc<dyn crate::audio::AudioHandle>, PluginError> {
+        let mut token = api.token(false)?;
+        let mut opened = self.source.open(&api.acct.id, &token, id);
+        if matches!(&opened, Err(e) if e.status == 401) {
+            token = api.token(true)?;
+            opened = self.source.open(&api.acct.id, &token, id);
+        }
+        if let Err(e) = &opened
+            && e.code == REFUSED
+        {
+            self.refusals().insert(
+                api.acct.id.clone(),
+                Refusal {
+                    token,
+                    until: Instant::now() + REFUSAL_TTL,
+                    error: e.clone(),
+                },
+            );
+        }
+        opened.map_err(log_upstream)
+    }
+
+    fn cached_reader(&self, id: &str) -> Option<Arc<SlicedReader>> {
+        let mut open = self.lock();
+        open.retain(|(_, at, _)| at.elapsed() < OPEN_TTL);
+        open.iter()
+            .find(|(t, _, _)| t == id)
+            .map(|(_, _, r)| Arc::clone(r))
+    }
+
+    fn reader(&self, api: &Authed<'_>, id: &str) -> Result<Arc<SlicedReader>, PluginError> {
+        if let Some(r) = self.cached_reader(id) {
+            return Ok(r);
+        }
+        self.known_refusal(api)?;
+        let handle = self.open_handle(api, id)?;
         let reader = Arc::new(SlicedReader::new(handle).map_err(log_upstream)?);
         let mut open = self.lock();
         if open.len() >= OPEN_FILES {
@@ -105,6 +160,9 @@ impl Streamer {
 
     pub(crate) fn locate(&self, api: &Authed<'_>, params: &Value) -> Result<Value, PluginError> {
         let id = track_id(params)?;
+        if self.cached_reader(&id).is_none() {
+            self.known_refusal(api)?;
+        }
         let track = match api.get::<Track>(
             &format!("/tracks/{id}"),
             &[("market", "from_token".to_owned())],

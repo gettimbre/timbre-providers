@@ -4,10 +4,12 @@
 use crate::fixtures::{
     AUDIO_SIZE, T_DRM, T_FREE_AUDIO, T_GEO, T_GONE, T_OK, T_PREMIUM, audio_file,
 };
+use crate::ipc::PluginHarness;
 use crate::mock_server::MockSpotify;
-use crate::{code, live, ok, s, spawn};
+use crate::{account, code, live, ok, s, spawn};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
+use timbre_provider_sdk::AccountContext;
 
 #[test]
 fn locate_proxied_ogg_and_byte_exact_reads_across_chunks() -> Result<(), String> {
@@ -84,8 +86,8 @@ fn locate_proxied_ogg_and_byte_exact_reads_across_chunks() -> Result<(), String>
         (T_GEO, "unavailable.geo"),
         (T_PREMIUM, "unavailable.preview_only"),
         (T_GONE, "unavailable.removed"),
-        (T_FREE_AUDIO, "unavailable.preview_only"),
         (T_DRM, "unavailable.drm"),
+        (T_FREE_AUDIO, "unavailable.preview_only"),
     ] {
         let r = p.rpc(
             "locate",
@@ -117,5 +119,49 @@ fn locate_survives_a_rate_limited_web_api() -> Result<(), String> {
         px.get("size").and_then(Value::as_u64),
         Some(u64::try_from(AUDIO_SIZE - 167).unwrap_or(0))
     );
+    Ok(())
+}
+
+fn locate(
+    p: &mut PluginHarness,
+    acct: &AccountContext,
+    track: &str,
+) -> Result<Result<Value, Value>, String> {
+    p.rpc(
+        "locate",
+        Some(acct),
+        &json!({ "native": format!("t.{track}") }),
+    )
+}
+
+#[test]
+fn a_refused_account_fails_the_next_track_without_asking_upstream() -> Result<(), String> {
+    let server = MockSpotify::start()?;
+    let mut p = spawn(&server)?;
+    let acct = live();
+    let first = locate(&mut p, &acct, T_FREE_AUDIO)?;
+    assert_eq!(code(first), Some("unavailable.preview_only".into()));
+    let (audio, lookups) = (
+        server.stats.audio_requests.load(Ordering::Relaxed),
+        server.stats.single_fetches.load(Ordering::Relaxed),
+    );
+
+    let next = locate(&mut p, &acct, T_OK)?;
+    assert_eq!(code(next), Some("unavailable.preview_only".into()));
+    let read = p.read(Some(&acct), &json!({ "native": format!("t.{T_OK}") }))?;
+    assert!(read.is_err());
+    assert_eq!(
+        server.stats.audio_requests.load(Ordering::Relaxed),
+        audio,
+        "no audio request for a known refused account"
+    );
+    assert_eq!(
+        server.stats.single_fetches.load(Ordering::Relaxed),
+        lookups,
+        "no Web API track lookup for a known refused account"
+    );
+
+    let relinked = account("at-linked", "rt-1", 4_102_444_800_000, 2);
+    ok(locate(&mut p, &relinked, T_OK)?)?;
     Ok(())
 }

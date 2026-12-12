@@ -26,6 +26,7 @@ pub(crate) struct Stats {
     pub(crate) batch_attempts: AtomicUsize,
     pub(crate) single_fetches: AtomicUsize,
     pub(crate) audio_ranges: AtomicUsize,
+    pub(crate) audio_requests: AtomicUsize,
     pub(crate) rate_limited: AtomicUsize,
     pub(crate) expected_challenge: Mutex<Option<String>>,
     pub(crate) following_calls: AtomicUsize,
@@ -356,6 +357,7 @@ fn route_token(req: &Req, stats: &Stats) -> Reply {
 }
 
 fn route_audio(req: &Req, id: &str, stats: &Stats, audio: &[u8]) -> Reply {
+    stats.audio_requests.fetch_add(1, Ordering::Relaxed);
     let code = match id {
         T_GEO => 451,
         T_FREE_AUDIO | T_PREMIUM => 402,

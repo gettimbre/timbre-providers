@@ -131,22 +131,24 @@ impl AudioSource for LibrespotSource {
                 });
             };
             let bytes_per_second = usize::try_from(kbps * 125).unwrap_or(40_000);
-            let file = AudioFile::open(&session, file_id, bytes_per_second)
-                .await
-                .map_err(|e| fail("AudioFile::open", &e))?;
+            // A refused key drops the CDN open still in flight.
+            let key = async {
+                session.audio_key().request(id, file_id).await.map_err(|e| {
+                    log(&format!("librespot audio key failed: {:?}: {e}", e.kind));
+                    key_error(e.kind, &e.to_string())
+                })
+            };
+            let file = async {
+                AudioFile::open(&session, file_id, bytes_per_second)
+                    .await
+                    .map_err(|e| fail("AudioFile::open", &e))
+            };
+            let (key, file) = tokio::try_join!(key, file)?;
             let controller = file
                 .get_stream_loader_controller()
                 .map_err(|e| fail("stream loader", &e))?;
             controller.set_random_access_mode();
             let size = u64::try_from(controller.len()).unwrap_or(0);
-            let key = session
-                .audio_key()
-                .request(id, file_id)
-                .await
-                .map_err(|e| {
-                    log(&format!("librespot audio key failed: {:?}: {e}", e.kind));
-                    key_error(e.kind, &e.to_string())
-                })?;
             Ok(LibrespotHandle {
                 file: Mutex::new(AudioDecrypt::new(Some(key), file)),
                 size,
