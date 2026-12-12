@@ -9,6 +9,15 @@ rust-version = "1.100"
 license = "MIT"
 publish = false
 
+# The SDK and the conformance tool are pinned to one commit of the public
+# Timbre repo. For work against a sibling checkout see README.md, "Local SDK".
+[workspace.dependencies]
+timbre-provider-sdk = { git = "https://github.com/lunateque/timbre.git", rev = "c10f27c1ad87ff4d1fa77b4d6e90f60032511259" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "gzip", "socks-proxy", "json"] }
+url = "2.5"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unreachable_pub = "warn"

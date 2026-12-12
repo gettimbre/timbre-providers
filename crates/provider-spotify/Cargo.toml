@@ -22,12 +22,12 @@ librespot = ["dep:librespot-core", "dep:librespot-audio", "dep:librespot-metadat
 base64 = "0.22.1"
 getrandom = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde.workspace = true
+serde_json.workspace = true
 sha2 = "0.10.9"
-timbre-provider-sdk = { path = "../../../timbre/plugin-sdk" }
-ureq = { version = "3.6", default-features = false, features = ["rustls", "gzip", "socks-proxy", "json"] }
-url = "2.5"
+timbre-provider-sdk.workspace = true
+ureq.workspace = true
+url.workspace = true
 librespot-core = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 librespot-audio = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 librespot-metadata = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }

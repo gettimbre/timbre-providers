@@ -11,7 +11,7 @@ use std::process::Command;
 #[test]
 fn passes_timbre_plugin_conformance_cli() -> Result<(), String> {
     let conformance_bin = locate_conformance_binary().ok_or(
-        "timbre-plugin-conformance binary not found (build plugin-sdk or set TIMBRE_CONFORMANCE_BIN)",
+        "timbre-plugin-conformance not found (run `just conformance` or set TIMBRE_CONFORMANCE_BIN)",
     )?;
     let server = MockYmServer::start()?;
     let base = server.base_url();
@@ -105,8 +105,14 @@ fn locate_conformance_binary() -> Option<PathBuf> {
         }
     }
     let exe = format!("timbre-plugin-conformance{}", std::env::consts::EXE_SUFFIX);
-    let sibling = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../timbre/plugin-sdk/target/debug")
-        .join(exe);
-    sibling.is_file().then_some(sibling)
+    // `just conformance` installs into target/conformance; the sibling path
+    // serves a local `[patch]` checkout of the SDK.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    [
+        root.join("target/conformance/bin"),
+        root.join("../timbre/plugin-sdk/target/debug"),
+    ]
+    .into_iter()
+    .map(|dir| dir.join(&exe))
+    .find(|p| p.is_file())
 }
