@@ -12,7 +12,7 @@ use timbre_provider_sdk::{AccountContext, PluginError, RequestCtx};
 
 const REFRESH_SKEW_MS: u64 = 60_000;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Credential {
     pub(crate) access: String,
     pub(crate) refresh: String,
@@ -20,6 +20,18 @@ pub(crate) struct Credential {
     pub(crate) user_id: String,
     #[serde(default)]
     pub(crate) country: Option<String>,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("access", &"[REDACTED]")
+            .field("refresh", &"[REDACTED]")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("user_id", &self.user_id)
+            .field("country", &self.country)
+            .finish()
+    }
 }
 
 fn user_of(grant: &TokenResponse) -> (Option<String>, Option<String>) {
@@ -312,6 +324,9 @@ mod tests {
             ("99", Some("SE"))
         );
         assert!(Credential::parse("not json").is_err());
+        let shown = format!("{c:?} {grant:?}");
+        assert!(shown.contains("[REDACTED]") && shown.contains("99"));
+        assert!(!shown.contains("\"a\"") && !shown.contains("\"r\""));
         Ok(())
     }
 

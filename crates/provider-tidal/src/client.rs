@@ -57,7 +57,7 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct TokenResponse {
     pub(crate) access_token: String,
     #[serde(default)]
@@ -68,6 +68,21 @@ pub(crate) struct TokenResponse {
     pub(crate) user_id: Option<Value>,
     #[serde(default)]
     pub(crate) user: Option<Value>,
+}
+
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_in", &self.expires_in)
+            .field("user_id", &self.user_id)
+            .field("user", &self.user.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,8 +238,33 @@ impl TidalClient {
         headers: &[(&str, String)],
         token: &str,
     ) -> Result<Reply, PluginError> {
-        let mut url = url::Url::parse(&format!("{}{path}", self.cfg.api_base))
-            .map_err(|_| PluginError::internal("bad TIDAL API URL"))?;
+        let url = self.api_url(path)?;
+        self.call_url(method, url, query, form_body, headers, token)
+    }
+
+    /// `{api}{path}`, refused unless it stays on the configured API origin,
+    /// since the bearer token goes along with it.
+    fn api_url(&self, path: &str) -> Result<url::Url, PluginError> {
+        let bad = || PluginError::internal("bad TIDAL API URL");
+        let base = url::Url::parse(&self.cfg.api_base).map_err(|_| bad())?;
+        let url = url::Url::parse(&format!("{}{path}", self.cfg.api_base)).map_err(|_| bad())?;
+        if url.origin() != base.origin() || !url.username().is_empty() {
+            return Err(PluginError::internal(
+                "refusing to send the TIDAL token off the API host",
+            ));
+        }
+        Ok(url)
+    }
+
+    fn call_url(
+        &self,
+        method: Method,
+        mut url: url::Url,
+        query: &[(&str, String)],
+        form_body: &[(&str, String)],
+        headers: &[(&str, String)],
+        token: &str,
+    ) -> Result<Reply, PluginError> {
         url.query_pairs_mut()
             .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
         let body: String = url::form_urlencoded::Serializer::new(String::new())
@@ -336,5 +376,30 @@ mod tests {
         assert_eq!(status_error(412, None).status, 409);
         assert_eq!(media_status(403).code, "upstream.url_expired");
         assert_eq!(form(&[("a", "b c")]), "a=b+c");
+    }
+
+    pub(super) fn config(api_base: &str) -> Config {
+        Config {
+            auth_base: "https://auth.tidal.com/v1/oauth2".into(),
+            api_base: api_base.into(),
+            art_base: "https://resources.tidal.com/images".into(),
+            client_id: Some("id".into()),
+            client_secret: None,
+            country: "US".into(),
+            proxy: None,
+            proxied: true,
+        }
+    }
+
+    #[test]
+    fn bearer_never_leaves_the_api_origin() -> Result<(), String> {
+        let c = TidalClient::new(config("https://api.tidal.com"))?;
+        assert!(c.api_url("/tracks/1").is_ok());
+        for path in [".evil.example/x", "@evil.example/x", ":8443/x"] {
+            assert!(c.api_url(path).is_err(), "{path}");
+            let err = c.call(Method::Get, path, &[], &[], &[], "secret");
+            assert_eq!(err.err().map(|e| e.code), Some("internal".to_owned()));
+        }
+        Ok(())
     }
 }
