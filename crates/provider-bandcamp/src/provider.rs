@@ -97,6 +97,7 @@ impl ProviderHandler for BandcampProvider {
             .as_ref()
             .map(|a| a.credential.trim())
             .filter(|s| !s.is_empty());
+        let account = req.account.as_ref().map_or("", |a| a.id.as_str());
         let value = match req.op.as_str() {
             "account.begin_link" => json!({
                 "kind": "token_prompt",
@@ -113,8 +114,8 @@ impl ProviderHandler for BandcampProvider {
             "fetch" => catalog::fetch(c, p)?,
             "album" => catalog::album(c, p)?,
             "artist" => catalog::artist(c, p)?,
-            "collections" => self.library.collections(c, cookie, p)?,
-            "collection_items" => self.library.collection_items(c, cookie, p)?,
+            "collections" => self.library.collections(c, account, cookie, p)?,
+            "collection_items" => self.library.collection_items(c, account, cookie, p)?,
             "locate" => self.streamer.locate(c, p)?,
             "read" => return self.streamer.read(c, p),
             other => {

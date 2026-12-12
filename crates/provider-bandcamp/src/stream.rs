@@ -17,13 +17,24 @@ const MAX_TTL_MS: u64 = 6 * 3600 * 1000;
 const CACHE_CAP: usize = 512;
 pub(crate) const VARIANT: &str = "mp3-128";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Resolved {
     url: String,
     duration_ms: Option<u64>,
     size: Option<u64>,
     expires_at_ms: u64,
     stored_at_ms: u64,
+}
+
+impl std::fmt::Debug for Resolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resolved")
+            .field("url", &"[REDACTED]")
+            .field("duration_ms", &self.duration_ms)
+            .field("size", &self.size)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 fn now_ms() -> u64 {
@@ -291,5 +302,7 @@ mod tests {
         assert_eq!(cache.len(), CACHE_CAP);
         assert!(!cache.contains_key("stale") && !cache.contains_key("t0"));
         assert!(cache.contains_key(&format!("t{}", CACHE_CAP as u64 * 2 - 1)));
+        let shown = format!("{:?}", entry(1, now));
+        assert!(shown.contains("[REDACTED]") && !shown.contains("bcbits"));
     }
 }

@@ -8,12 +8,15 @@ use crate::model::{Native, art_key, art_url, native_of_url, permalink, subdomain
 use crate::wire::{ACCOUNT, finish};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use timbre_provider_sdk::PluginError;
 
 const MAX_WALK: u64 = 500;
 const CURSOR_CAP: usize = 512;
+const FAN_CAP: usize = 256;
+const FAN_TTL_SECS: u64 = 10 * 60;
 const DOWNLOAD_FORMATS: [&str; 8] = [
     "mp3-v0",
     "mp3-320",
@@ -71,10 +74,30 @@ pub(crate) struct Fan {
 
 type CursorKey = (u64, List, u64);
 
-/// `cookie -> fan`, plus token cursors keyed by `(fan, list, offset)`.
+/// `(account, cookie hash)`; the cookie itself is never kept.
+type FanKey = (String, u64);
+
+struct FanEntry {
+    id: u64,
+    stored_at: u64,
+}
+
+fn fan_key(account: &str, cookie: &str) -> FanKey {
+    let mut h = DefaultHasher::new();
+    cookie.hash(&mut h);
+    (account.to_owned(), h.finish())
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Fan ids per linked cookie, plus token cursors keyed by `(fan, list, offset)`.
 #[derive(Default)]
 pub(crate) struct Library {
-    fans: Mutex<HashMap<String, u64>>,
+    fans: Mutex<HashMap<FanKey, FanEntry>>,
     cursors: Mutex<HashMap<CursorKey, (String, u64)>>,
 }
 
@@ -97,16 +120,35 @@ impl Library {
         Ok(Fan { id, name })
     }
 
-    fn fan(&self, c: &BcClient, cookie: Option<&str>) -> Result<u64, PluginError> {
+    fn fan(&self, c: &BcClient, account: &str, cookie: Option<&str>) -> Result<u64, PluginError> {
         let cookie = cookie.ok_or_else(auth_required)?;
-        if let Some(id) = self.fans.lock().ok().and_then(|f| f.get(cookie).copied()) {
+        let key = fan_key(account, cookie);
+        let now = now_secs();
+        if let Some(id) = self.cached_fan(&key, now) {
             return Ok(id);
         }
         let fan = Self::summary(c, cookie)?;
-        if let Ok(mut f) = self.fans.lock() {
-            f.insert(cookie.to_owned(), fan.id);
-        }
+        self.remember_fan(key, fan.id, now);
         Ok(fan.id)
+    }
+
+    fn cached_fan(&self, key: &FanKey, now: u64) -> Option<u64> {
+        let fans = self.fans.lock().unwrap_or_else(PoisonError::into_inner);
+        fans.get(key)
+            .filter(|e| now < e.stored_at.saturating_add(FAN_TTL_SECS))
+            .map(|e| e.id)
+    }
+
+    fn remember_fan(&self, key: FanKey, id: u64, now: u64) {
+        let mut fans = self.fans.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::cap::make_room(
+            &mut fans,
+            &key,
+            FAN_CAP,
+            |e| now >= e.stored_at.saturating_add(FAN_TTL_SECS),
+            |e| e.stored_at,
+        );
+        fans.insert(key, FanEntry { id, stored_at: now });
     }
 
     /// Walks the token-paged list from the nearest cached cursor; entries are
@@ -114,15 +156,14 @@ impl Library {
     fn page(
         &self,
         c: &BcClient,
+        account: &str,
         cookie: Option<&str>,
         list: List,
         offset: u64,
         limit: u64,
     ) -> Result<Value, PluginError> {
-        let fan = self.fan(c, cookie)?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let fan = self.fan(c, account, cookie)?;
+        let now = now_secs();
         let start = format!("{now}::a::");
         let (mut pos, mut token) = match self
             .cursors
@@ -205,6 +246,7 @@ impl Library {
     pub(crate) fn collections(
         &self,
         c: &BcClient,
+        account: &str,
         cookie: Option<&str>,
         params: &Value,
     ) -> Result<Value, PluginError> {
@@ -214,11 +256,11 @@ impl Library {
             .and_then(Value::as_str)
             .unwrap_or("playlists")
         {
-            "liked_tracks" => self.page(c, cookie, List::PurchasedTracks, offset, limit),
-            "saved_albums" => self.page(c, cookie, List::PurchasedAlbums, offset, limit),
-            "followed_artists" => self.page(c, cookie, List::Following, offset, limit),
+            "liked_tracks" => self.page(c, account, cookie, List::PurchasedTracks, offset, limit),
+            "saved_albums" => self.page(c, account, cookie, List::PurchasedAlbums, offset, limit),
+            "followed_artists" => self.page(c, account, cookie, List::Following, offset, limit),
             "playlists" => {
-                self.fan(c, cookie)?;
+                self.fan(c, account, cookie)?;
                 let all = [
                     (Native::Collection, "Purchased collection"),
                     (Native::Wishlist, "Wishlist"),
@@ -242,6 +284,7 @@ impl Library {
     pub(crate) fn collection_items(
         &self,
         c: &BcClient,
+        account: &str,
         cookie: Option<&str>,
         params: &Value,
     ) -> Result<Value, PluginError> {
@@ -253,8 +296,8 @@ impl Library {
             .and_then(Native::parse)
             .map_or_else(|| native_param(params), Ok)?;
         match native {
-            Native::Collection => self.page(c, cookie, List::Purchased, offset, limit),
-            Native::Wishlist => self.page(c, cookie, List::Wishlist, offset, limit),
+            Native::Collection => self.page(c, account, cookie, List::Purchased, offset, limit),
+            Native::Wishlist => self.page(c, account, cookie, List::Wishlist, offset, limit),
             n @ Native::Album(..) => {
                 let tracks = release(c, &n)?.track_items();
                 let total = tracks.len() as u64;
@@ -382,5 +425,40 @@ mod tests {
         assert_eq!(m.len(), CURSOR_CAP);
         assert!(!m.contains_key(&(7, List::Wishlist, 0)));
         assert!(m.contains_key(&(7, List::Wishlist, CURSOR_CAP as u64 + 9)));
+    }
+
+    #[test]
+    fn fan_cache_is_per_account_hashed_and_expires() {
+        let lib = Library::default();
+        let now = 1_700_000_000;
+        lib.remember_fan(fan_key("bandcamp-1", "cookie-a"), 1, now);
+        assert_eq!(
+            lib.cached_fan(&fan_key("bandcamp-1", "cookie-a"), now),
+            Some(1)
+        );
+        assert_eq!(
+            lib.cached_fan(&fan_key("bandcamp-2", "cookie-a"), now),
+            None
+        );
+        assert_eq!(
+            lib.cached_fan(&fan_key("bandcamp-1", "cookie-b"), now),
+            None
+        );
+        assert_eq!(
+            lib.cached_fan(&fan_key("bandcamp-1", "cookie-a"), now + FAN_TTL_SECS),
+            None
+        );
+        assert!(!fan_key("bandcamp-1", "cookie-a").0.contains("cookie"));
+    }
+
+    #[test]
+    fn fan_cache_is_capped() {
+        let lib = Library::default();
+        for i in 0..FAN_CAP as u64 + 5 {
+            lib.remember_fan(fan_key(&format!("bandcamp-{i}"), "c"), i, 1_000 + i);
+        }
+        let fans = lib.fans.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(fans.len(), FAN_CAP);
+        assert!(!fans.contains_key(&fan_key("bandcamp-0", "c")));
     }
 }
