@@ -3,6 +3,7 @@
 
 use crate::artist::artist;
 use crate::client::ScHttpClient;
+use crate::codes;
 use crate::discovery::{album, related, set_tracks};
 use crate::fetch::handle_fetch;
 use crate::likes::{AccountList, LikesCursors, likes_page};
@@ -17,7 +18,7 @@ use crate::wire::{PRIVATE, likes_collection_wire, playlist_to_wire};
 fn require(token: Option<&str>, what: &str) -> Result<String, PluginError> {
     token.map(str::to_owned).ok_or_else(|| {
         PluginError::new(
-            "auth.required",
+            codes::AUTH_REQUIRED,
             format!("link a SoundCloud OAuth token to {what}"),
             false,
         )

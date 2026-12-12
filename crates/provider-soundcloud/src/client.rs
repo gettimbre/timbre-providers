@@ -2,6 +2,7 @@
 //! rate limiting, `429` exponential backoff, and `client_id` discovery and
 //! rotation.
 
+use crate::codes;
 use serde::de::DeserializeOwned;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -147,7 +148,7 @@ impl ScHttpClient {
     ) -> Result<T, PluginError> {
         if !self.is_api_url(raw_url) {
             return Err(PluginError::new(
-                "upstream.foreign_url",
+                codes::FOREIGN_URL,
                 "upstream pointed a request outside the API origin",
                 false,
             )
@@ -168,10 +169,7 @@ impl ScHttpClient {
             }
             return decode_api_response(status, &body);
         }
-        Err(
-            PluginError::new("upstream.auth_failed", "API authorization failed", true)
-                .with_status(502),
-        )
+        Err(PluginError::new(codes::AUTH_FAILED, "API authorization failed", true).with_status(502))
     }
 
     fn get_with_rate_limit(
@@ -189,9 +187,8 @@ impl ScHttpClient {
             if let Some(tok) = oauth_token {
                 req = req.header("Authorization", &format!("OAuth {tok}"));
             }
-            let mut resp = req.call().map_err(|err| {
-                PluginError::new("upstream.transport", format!("HTTP error: {err}"), true)
-                    .with_status(502)
+            let mut resp = req.call().map_err(|_| {
+                PluginError::new(codes::TRANSPORT, "upstream request failed", true).with_status(502)
             })?;
             let status = resp.status().as_u16();
             if status == 429 && attempt < MAX_RATE_LIMIT_RETRIES {
@@ -206,16 +203,13 @@ impl ScHttpClient {
                 std::thread::sleep(backoff);
                 continue;
             }
-            let body = resp.body_mut().read_to_string().map_err(|err| {
-                PluginError::new("upstream.body", format!("response read error: {err}"), true)
+            let body = resp.body_mut().read_to_string().map_err(|_| {
+                PluginError::new(codes::BODY, "upstream response could not be read", true)
                     .with_status(502)
             })?;
             return Ok((status, body));
         }
-        Err(
-            PluginError::new("upstream.rate_limited", "upstream returned 429", true)
-                .with_status(429),
-        )
+        Err(PluginError::new(codes::RATE_LIMITED, "upstream returned 429", true).with_status(429))
     }
 
     fn wait_token(&self) {
@@ -279,7 +273,7 @@ impl ScHttpClient {
             }
         }
         Err(PluginError::new(
-            "upstream.client_id_unavailable",
+            codes::CLIENT_ID_UNAVAILABLE,
             "could not discover public client_id from web assets",
             true,
         )
@@ -293,26 +287,21 @@ impl ScHttpClient {
             .get(url)
             .header("User-Agent", DEFAULT_USER_AGENT)
             .call()
-            .map_err(|err| {
-                PluginError::new(
-                    "upstream.transport",
-                    format!("asset fetch error: {err}"),
-                    true,
-                )
-                .with_status(502)
+            .map_err(|_| {
+                PluginError::new(codes::TRANSPORT, "web asset request failed", true)
+                    .with_status(502)
             })?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(PluginError::new(
-                "upstream.asset_status",
+                codes::ASSET_STATUS,
                 format!("asset fetch returned HTTP {status}"),
                 true,
             )
             .with_status(502));
         }
-        resp.body_mut().read_to_string().map_err(|err| {
-            PluginError::new("upstream.body", format!("asset read error: {err}"), true)
-                .with_status(502)
+        resp.body_mut().read_to_string().map_err(|_| {
+            PluginError::new(codes::BODY, "web asset could not be read", true).with_status(502)
         })
     }
 }
@@ -346,27 +335,25 @@ fn attach_client_id(raw_url: &str, client_id: &str) -> Result<String, PluginErro
 
 fn decode_api_response<T: DeserializeOwned>(status: u16, body: &str) -> Result<T, PluginError> {
     match status {
-        200..=299 => serde_json::from_str(body).map_err(|err| {
+        200..=299 => serde_json::from_str(body).map_err(|_| {
             PluginError::new(
-                "upstream.invalid_json",
-                format!("JSON decode error: {err}"),
+                codes::DECODE,
+                "upstream response was not the expected JSON",
                 false,
             )
             .with_status(502)
         }),
         401 => Err(
-            PluginError::new("auth.unauthorized", "upstream rejected token", false)
+            PluginError::new(codes::UNAUTHORIZED, "upstream rejected token", false)
                 .with_status(401),
         ),
         403 => Err(
-            PluginError::new("auth.forbidden", "upstream denied access", false).with_status(403),
+            PluginError::new(codes::FORBIDDEN, "upstream denied access", false).with_status(403),
         ),
         404 => Err(PluginError::not_found("upstream resource was not found")),
-        429 => {
-            Err(PluginError::new("upstream.rate_limited", "rate limited", true).with_status(429))
-        }
+        429 => Err(PluginError::new(codes::RATE_LIMITED, "rate limited", true).with_status(429)),
         other => Err(PluginError::new(
-            "upstream.http_error",
+            codes::HTTP,
             format!("upstream API returned HTTP {other}"),
             other >= 500,
         )
@@ -450,7 +437,7 @@ mod tests {
                 .err();
             assert_eq!(
                 err.map(|e| e.code),
-                Some("upstream.foreign_url".to_owned()),
+                Some(codes::FOREIGN_URL.to_owned()),
                 "{url}"
             );
         }

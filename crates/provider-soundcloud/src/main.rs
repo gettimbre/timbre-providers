@@ -4,6 +4,7 @@
 
 mod artist;
 mod client;
+mod codes;
 mod discovery;
 mod expiry;
 mod fetch;

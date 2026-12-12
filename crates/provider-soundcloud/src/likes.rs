@@ -3,6 +3,7 @@
 //! reaching each served offset is remembered and later pages resume from it.
 
 use crate::client::ScHttpClient;
+use crate::codes;
 use crate::model::{ScCollectionResp, ScLikeEntry, ScUser};
 use crate::wire::{PRIVATE, playlist_to_wire, track_to_wire, user_to_wire};
 use serde_json::{Value, json};
@@ -124,7 +125,7 @@ pub(crate) fn likes_page(
         };
         if !client.is_api_url(&next) {
             return Err(PluginError::new(
-                "upstream.bad_cursor",
+                codes::BAD_CURSOR,
                 "account list cursor points outside the API origin",
                 false,
             )
@@ -135,7 +136,7 @@ pub(crate) fn likes_page(
         skip = 0;
     }
     Err(PluginError::new(
-        "upstream.cursor_loop",
+        codes::CURSOR_LOOP,
         "account list cursor chain too long",
         true,
     )

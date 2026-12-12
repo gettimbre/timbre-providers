@@ -3,6 +3,7 @@
 //! with variant pinning, and `CloudFront` `Policy=`/`Expires=` expiry parsing.
 
 use crate::client::ScHttpClient;
+use crate::codes;
 use crate::expiry::parse_cdn_expiry_ms;
 use crate::model::{ScTrack, ScTranscoding, is_he_aac_mime, parse_track_key, preset_kbps};
 use serde::Deserialize;
@@ -120,12 +121,10 @@ pub(crate) fn handle_locate(
     )?;
     let resolved: MediaResolveResp = client.get_url_json(&resolve_url, oauth_token)?;
     if resolved.url.is_empty() {
-        return Err(PluginError::new(
-            "upstream.empty_media_url",
-            "empty resolved stream URL",
-            true,
-        )
-        .with_status(502));
+        return Err(
+            PluginError::new(codes::EMPTY_MEDIA_URL, "empty resolved stream URL", true)
+                .with_status(502),
+        );
     }
 
     let expires_at_ms = parse_cdn_expiry_ms(&resolved.url);
@@ -166,20 +165,22 @@ fn check_track_availability(track: &ScTrack) -> Result<(), PluginError> {
     let policy = track.policy.as_deref().unwrap_or("");
     let access = track.access.as_deref().unwrap_or("");
     if policy.eq_ignore_ascii_case("BLOCK") || access.eq_ignore_ascii_case("blocked") {
-        return Err(
-            PluginError::new("unavailable.geo", "track is blocked in this region", false)
-                .with_status(451),
-        );
+        return Err(PluginError::new(
+            codes::UNAVAILABLE_GEO,
+            "track is blocked in this region",
+            false,
+        )
+        .with_status(451));
     }
     if track.streamable == Some(false) {
         return Err(
-            PluginError::new("unavailable.removed", "track is not streamable", false)
+            PluginError::new(codes::UNAVAILABLE_REMOVED, "track is not streamable", false)
                 .with_status(409),
         );
     }
     if policy.eq_ignore_ascii_case("SNIP") || access.eq_ignore_ascii_case("preview") {
         return Err(PluginError::new(
-            "unavailable.preview_only",
+            codes::UNAVAILABLE_PREVIEW_ONLY,
             "only a 30-second preview is available without a subscriber token",
             false,
         )
@@ -222,7 +223,7 @@ fn select_transcoding<'a>(
             .find(|c| c.variant_id() == pin)
             .ok_or_else(|| {
                 PluginError::new(
-                    "format.mismatch",
+                    codes::FORMAT_MISMATCH,
                     format!("pinned variant `{pin}` is no longer available"),
                     false,
                 )
@@ -235,7 +236,7 @@ fn select_transcoding<'a>(
     }
     if saw_encrypted {
         return Err(PluginError::new(
-            "unavailable.drm",
+            codes::UNAVAILABLE_DRM,
             "only encrypted HLS transcodings are offered for this track",
             false,
         )
@@ -243,14 +244,14 @@ fn select_transcoding<'a>(
     }
     if saw_snipped {
         return Err(PluginError::new(
-            "unavailable.preview_only",
+            codes::UNAVAILABLE_PREVIEW_ONLY,
             "only snipped preview transcodings are available",
             false,
         )
         .with_status(409));
     }
     Err(PluginError::new(
-        "unavailable.removed",
+        codes::UNAVAILABLE_REMOVED,
         "no playable stream formats found",
         false,
     )
