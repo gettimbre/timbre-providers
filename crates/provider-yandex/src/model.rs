@@ -311,14 +311,26 @@ impl Native {
     }
 }
 
-/// `avatars.yandex.net/get-music-content/123/abc/%%` -> `get-music-content/123/abc`.
+/// Hosts the API puts in `coverUri`; each serves the same path. Requests sent
+/// with the desktop client header get `music-avatars.music.yandex.net`.
+const ART_HOSTS: &[&str] = &[
+    "avatars.yandex.net",
+    "music-avatars.music.yandex.net",
+    "avatars.mds.yandex.net",
+];
+
+/// `<art host>/get-music-content/123/abc/%%` -> `get-music-content/123/abc`.
+/// The key drops the host so it always resolves against `art_base`.
 pub(crate) fn extract_art_key(cover_uri: &str) -> Option<String> {
     let s = cover_uri.trim();
     let s = s
         .strip_prefix("https://")
         .or_else(|| s.strip_prefix("http://"))
         .unwrap_or(s);
-    let path = s.strip_prefix("avatars.yandex.net/")?;
+    let (host, path) = s.split_once('/')?;
+    if !ART_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h)) {
+        return None;
+    }
     let key = path
         .strip_suffix("/%%")
         .or_else(|| path.strip_suffix("%%"))?;
@@ -378,7 +390,19 @@ mod tests {
             .as_deref(),
             Some("https://avatars.yandex.net/get-music-content/49876/abc.a.1-1/1000x1000")
         );
+        for uri in [
+            "music-avatars.music.yandex.net/get-music-content/49876/abc.a.1-1/%%",
+            "https://music-avatars.music.yandex.net/get-music-content/49876/abc.a.1-1/%%",
+            "avatars.mds.yandex.net/get-music-content/49876/abc.a.1-1/%%",
+        ] {
+            assert_eq!(extract_art_key(uri), key, "{uri}");
+        }
         assert_eq!(extract_art_key("evil.example/get-x/%%"), None);
+        assert_eq!(
+            extract_art_key("avatars.yandex.net.evil.example/get-x/%%"),
+            None
+        );
+        assert_eq!(extract_art_key("evil.music.yandex.net/get-x/%%"), None);
         assert_eq!(extract_art_key("avatars.yandex.net/get-a/../b/%%"), None);
         assert_eq!(resolve_art_url("https://a", "../evil"), None);
         assert_eq!(resolve_art_url("https://a", "get-x/a?b"), None);

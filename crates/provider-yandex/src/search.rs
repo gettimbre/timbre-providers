@@ -229,4 +229,67 @@ mod tests {
         assert_eq!(page_len(&shape, 2), 1);
         assert_eq!(page_len(&shape, 3), 0);
     }
+
+    #[test]
+    fn desktop_client_cover_host_still_yields_art() -> Result<(), serde_json::Error> {
+        let cover =
+            "music-avatars.music.yandex.net/get-music-content/16485602/e7e6f357.a.36678425-1/%%";
+        let res: SearchResult = serde_json::from_value(json!({
+            "tracks": { "total": 1, "perPage": 10, "results": [{
+                "id": 101, "title": "Proof", "coverUri": cover, "ogImage": cover,
+                "artists": [{ "id": 7, "name": "A", "cover": { "type": "from-artist-photos",
+                    "uri": "music-avatars.music.yandex.net/get-music-content/1/ar.7/%%" } }],
+                "albums": [{ "id": 36_678_425, "title": "Proof", "coverUri": cover }]
+            }]},
+            "albums": { "total": 1, "perPage": 10, "results": [
+                { "id": 36_678_425, "title": "Proof", "coverUri": cover, "ogImage": cover }
+            ]},
+            "artists": { "total": 1, "perPage": 10, "results": [{ "id": 7, "name": "A",
+                "cover": { "type": "from-artist-photos",
+                    "uri": "music-avatars.music.yandex.net/get-music-content/1/ar.7/%%" } }]}
+        }))?;
+        let base = "https://avatars.yandex.net";
+        let mut items = Vec::new();
+        items.extend(
+            res.tracks
+                .iter()
+                .flat_map(|s| &s.results)
+                .map(|t| track_to_wire(t, base, PUBLIC)),
+        );
+        items.extend(
+            res.albums
+                .iter()
+                .flat_map(|s| &s.results)
+                .map(|a| album_to_wire(a, base, PUBLIC)),
+        );
+        items.extend(
+            res.artists
+                .iter()
+                .flat_map(|s| &s.results)
+                .map(|a| artist_to_wire(a, base)),
+        );
+        let key = "get-music-content/16485602/e7e6f357.a.36678425-1";
+        let url = format!("{base}/{key}/1000x1000");
+        let art: Vec<(Option<&str>, Option<&str>)> = items
+            .iter()
+            .map(|i| {
+                (
+                    i.get("art_key").and_then(Value::as_str),
+                    i.get("art_url").and_then(Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            art,
+            [
+                (Some(key), Some(url.as_str())),
+                (Some(key), Some(url.as_str())),
+                (
+                    Some("get-music-content/1/ar.7"),
+                    Some("https://avatars.yandex.net/get-music-content/1/ar.7/1000x1000")
+                ),
+            ]
+        );
+        Ok(())
+    }
 }

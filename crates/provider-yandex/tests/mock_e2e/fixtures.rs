@@ -42,7 +42,7 @@ fn set(v: &mut Value, key: &str, val: Value) {
 }
 
 fn cover(tag: &str) -> String {
-    format!("avatars.yandex.net/get-music-content/1000/{tag}/%%")
+    format!("music-avatars.music.yandex.net/get-music-content/1000/{tag}/%%")
 }
 
 pub(crate) fn album_json(id: u64) -> Value {
