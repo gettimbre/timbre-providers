@@ -1,6 +1,6 @@
 //! HTTP client for `SoundCloud` API v2 with shared proxy egress, token-bucket
-//! rate limiting, `429` exponential backoff, and single-flight `client_id`
-//! discovery and rotation.
+//! rate limiting, `429` exponential backoff, and `client_id` discovery and
+//! rotation.
 
 use serde::de::DeserializeOwned;
 use std::sync::Mutex;
@@ -17,6 +17,7 @@ const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Appl
 const BUCKET_CAPACITY: f64 = 12.0;
 const BUCKET_REFILL_PER_SEC: f64 = 6.0;
 const MAX_RATE_LIMIT_RETRIES: u8 = 2;
+const TOKEN_ROTATION_COOLDOWN: Duration = Duration::from_secs(600);
 
 struct TokenBucket {
     tokens: f64,
@@ -60,6 +61,7 @@ pub(crate) struct ScHttpClient {
     configured_client_id: Option<String>,
     client_id: Mutex<Option<String>>,
     bucket: Mutex<TokenBucket>,
+    last_token_rotation: Mutex<Option<Instant>>,
 }
 
 impl ScHttpClient {
@@ -92,6 +94,7 @@ impl ScHttpClient {
             client_id: Mutex::new(configured_client_id.clone()),
             configured_client_id,
             bucket: Mutex::new(TokenBucket::new(is_loopback)),
+            last_token_rotation: Mutex::new(None),
         })
     }
 
@@ -112,7 +115,7 @@ impl ScHttpClient {
     }
 
     /// Execute a `GET` request against `{api_base}{path}` with automatic
-    /// `client_id` injection, single-flight rotation on `401`/`403`, optional
+    /// `client_id` injection, rotation on `401`/`403`, optional
     /// OAuth bearer header, and `429` backoff.
     pub(crate) fn get_api_json<T: DeserializeOwned>(
         &self,
@@ -157,6 +160,7 @@ impl ScHttpClient {
             if matches!(status, 401 | 403)
                 && cid_attempt == 0
                 && self.configured_client_id.is_none()
+                && self.token_rotation_allowed(oauth_token)
                 && let Ok(refreshed) = self.ensure_client_id(Some(&active_cid))
             {
                 active_cid = refreshed;
@@ -227,18 +231,40 @@ impl ScHttpClient {
         }
     }
 
-    fn ensure_client_id(&self, stale: Option<&str>) -> Result<String, PluginError> {
-        let mut guard = self
-            .client_id
+    /// A 401/403 on a request carrying a user token usually means the token
+    /// expired, so those rotations happen at most once per cooldown window.
+    fn token_rotation_allowed(&self, oauth_token: Option<&str>) -> bool {
+        if oauth_token.is_none() {
+            return true;
+        }
+        let mut last = self
+            .last_token_rotation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.as_deref()
-            && stale != Some(existing)
+        if last.is_some_and(|at| at.elapsed() < TOKEN_ROTATION_COOLDOWN) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
+    }
+
+    fn ensure_client_id(&self, stale: Option<&str>) -> Result<String, PluginError> {
         {
-            return Ok(existing.to_owned());
+            let guard = self
+                .client_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.as_deref()
+                && stale != Some(existing)
+            {
+                return Ok(existing.to_owned());
+            }
         }
         let scraped = self.scrape_client_id()?;
-        *guard = Some(scraped.clone());
+        *self
+            .client_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scraped.clone());
         Ok(scraped)
     }
 
@@ -407,6 +433,7 @@ mod tests {
             configured_client_id: Some("cid".to_owned()),
             client_id: Mutex::new(Some("cid".to_owned())),
             bucket: Mutex::new(TokenBucket::new(true)),
+            last_token_rotation: Mutex::new(None),
         }
     }
 

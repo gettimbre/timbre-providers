@@ -184,7 +184,12 @@ fn route(
             crate::discovery_mock::route(p, query, auth, base)
                 .unwrap_or_else(|| (404, "application/json", None, "{}".to_owned()))
         }
-        p if p.starts_with("/tracks/") => route_single_track(p, query, base, stats),
+        p if p.starts_with("/tracks/") => {
+            if auth.is_some_and(|a| a != format!("OAuth {VALID_OAUTH_TOKEN}")) {
+                return (401, "application/json", None, "{}".to_owned());
+            }
+            route_single_track(p, query, base, stats)
+        }
         p if p.starts_with("/media/") => route_media(p, query),
         p => crate::discovery_mock::route(p, query, auth, base)
             .unwrap_or_else(|| (404, "application/json", None, "{}".to_owned())),

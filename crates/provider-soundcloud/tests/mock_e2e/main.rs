@@ -244,6 +244,51 @@ fn rate_limit_recovery_and_client_id_rotation() -> Result<(), String> {
 }
 
 #[test]
+fn expired_user_token_rotates_client_id_once_per_window() -> Result<(), String> {
+    let server = MockScServer::start()?;
+    let mut plugin = spawn_for(&server)?;
+    let expired = AccountContext {
+        credential: "expired-oauth-token".to_owned(),
+        ..demo_account()
+    };
+
+    for _ in 0..3 {
+        let err = plugin
+            .rpc("locate", Some(&expired), &json!({ "native": "t.101" }))?
+            .err()
+            .ok_or_else(|| "expected the expired token to be rejected".to_owned())?;
+        assert_eq!(
+            err.get("code").and_then(Value::as_str),
+            Some("auth.unauthorized")
+        );
+    }
+    // Initial scrape plus one cooldown-gated rotation.
+    assert_eq!(server.stats.asset_fetches.load(Ordering::Relaxed), 2);
+
+    plugin
+        .rpc("locate", None, &json!({ "native": "t.101" }))?
+        .map_err(|e| format!("anonymous locate failed: {e}"))?;
+    assert_eq!(server.stats.asset_fetches.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
+fn stale_client_id_recovers_for_a_linked_user() -> Result<(), String> {
+    let server = MockScServer::start()?;
+    let mut plugin = spawn_for(&server)?;
+    let loc = plugin
+        .rpc(
+            "locate",
+            Some(&demo_account()),
+            &json!({ "native": "t.108" }),
+        )?
+        .map_err(|e| format!("linked locate with stale client_id failed: {e}"))?;
+    assert!(loc.get("hls").is_some());
+    assert_eq!(server.stats.asset_fetches.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
 fn byoc_link_collections_and_mixed_likes() -> Result<(), String> {
     let server = MockScServer::start()?;
     let mut plugin = spawn_for(&server)?;
