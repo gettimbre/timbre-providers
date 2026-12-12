@@ -103,8 +103,10 @@ own AGENTS.md.
     (bio, top tracks, discography, similar), related, lyrics (synced LRC and
     plain), typed collections and `library.write` for favorites and playlists;
     loudness, BPM, musical key, ISRC and explicit flags.
-  - `playbackinfo` BTS and single-file DASH as `http` locators, segmented DASH
-    through `proxied` reads, `unavailable.drm` for any encrypted stream.
+  - `playbackinfo` BTS and single-file DASH as `http` locators (`proxied`
+    under `TIMBRE_PROXY_URL` / `TIMBRE_TIDAL_DELIVERY=proxied`), segmented
+    DASH always through `proxied` reads, `unavailable.drm` for any encrypted
+    stream.
 - `provider-bandcamp` (`crates/provider-bandcamp`):
   - Public search, album, track and artist pages without an account
     (`account_optional`), public MP3-128 streams as `http` or `proxied`.
@@ -136,6 +138,20 @@ just ci      # fmt, clippy -D warnings, cargo deny, tests
 into `target/conformance`; every crate's mock e2e suite runs it against the
 plugin. To use another build of the tool, set `TIMBRE_CONFORMANCE_BIN`.
 `.github/workflows/ci.yml` runs the same gate.
+
+## Bumping the SDK
+
+The SDK and `timbre-plugin-conformance` both come from the `rev` in the root
+`Cargo.toml`. To move it, in a commit of its own:
+
+```sh
+# edit rev = "..." in Cargo.toml to the new gettimbre/timbre commit
+cargo update -p timbre-provider-sdk
+just ci
+```
+
+`just ci` reinstalls the conformance tool from the new rev, so a protocol
+change fails there first.
 
 ## Local SDK
 

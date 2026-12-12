@@ -50,7 +50,8 @@ One plugin process serves every Timbre user linked to that provider.
   backpressure a proxied `read` can take minutes to drain, and a global
   timeout cuts it mid-track. bandcamp, qobuz, spotify, tidal and ytm have a
   test that a slow body outlives the API timeout; keep them, and add one
-  when a crate gains proxied reads.
+  when a crate gains proxied reads. yandex has proxied reads and no such
+  test yet.
 - Blocking futures (librespot) run under `tokio::time::timeout`.
 - `TIMBRE_PROXY_URL` applies to both agents and to any child process.
 
