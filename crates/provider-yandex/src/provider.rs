@@ -143,6 +143,7 @@ impl YandexProvider {
             .get("secret")
             .and_then(Value::as_str)
             .map(str::trim)
+            .map(token_from_paste)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| PluginError::invalid_request("missing OAuth token"))?;
         let status: YmStatus = self.client.get_json("/account/status", &[], Some(token))?;
@@ -249,5 +250,33 @@ impl ProviderHandler for YandexProvider {
             ))),
         };
         json.map(ResponseOutcome::json)
+    }
+}
+
+/// A bare token, or the address the OAuth page lands on
+/// (`...#access_token=<token>&token_type=bearer&...`).
+fn token_from_paste(secret: &str) -> &str {
+    secret
+        .split_once("access_token=")
+        .map_or(secret, |(_, rest)| {
+            rest.split(['&', '#']).next().unwrap_or_default()
+        })
+        .trim()
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::token_from_paste;
+
+    #[test]
+    fn token_or_landing_address() {
+        assert_eq!(token_from_paste("y0_abc"), "y0_abc");
+        assert_eq!(
+            token_from_paste(
+                "https://music.yandex.ru/#access_token=y0_abc&token_type=bearer&expires_in=31536000"
+            ),
+            "y0_abc"
+        );
+        assert_eq!(token_from_paste("#access_token=y0_abc"), "y0_abc");
     }
 }

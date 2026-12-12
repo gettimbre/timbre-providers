@@ -29,7 +29,9 @@ plugin announces.
 
 ## yandex
 
-- Link: paste your Yandex Music OAuth token. Opens My Wave, likes, own,
+- Link: open
+  https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d
+  and paste the address you land on (or just its `access_token`). Opens My Wave, likes, own,
   liked and generated playlists (Плейлист дня, Дежавю, Премьера, Тайник).
 - `TIMBRE_YM_SIGN_KEY`: the `get-file-info` signing key. Without it the
   catalog works and playback / lyrics answer `config_missing`.

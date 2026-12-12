@@ -7,13 +7,13 @@ pub(crate) fn config_fields() -> Vec<ConfigFieldSpec> {
         ConfigFieldSpec {
             placeholder: Some("yt-dlp".into()),
             ..ConfigFieldSpec::new("TIMBRE_YTDLP_BIN", "yt-dlp path")
-                .help("Optional path to yt-dlp if it is not on PATH.")
+                .help("Optional path to yt-dlp if it is not on PATH. Download: https://github.com/yt-dlp/yt-dlp")
         },
         ConfigFieldSpec::new("TIMBRE_YTM_PO_TOKEN", "PO Token")
             .secret()
-            .help("Optional proof-of-origin token if YouTube asks for it."),
+            .help("Optional proof-of-origin token if YouTube asks for it. How to get one: https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide"),
         ConfigFieldSpec::new("TIMBRE_YTM_VISITOR_DATA", "Visitor data")
-            .help("Optional visitor data paired with PO Token."),
+            .help("Optional visitor data paired with the PO Token, see https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide"),
     ]
 }
 
@@ -27,10 +27,34 @@ pub(crate) fn auth_hints() -> Vec<AuthHint> {
             header_name: None,
             url_prefix: None,
             allow_embedded_webview: false,
-            instructions: "Sign in at music.youtube.com in your regular browser, then copy the Cookie request header (must contain SAPISID).".into(),
+            instructions: "Sign in at https://music.youtube.com in your regular browser, then copy the Cookie request header of any music.youtube.com request from DevTools Network (it must contain SAPISID).".into(),
         },
         AuthHint::PasteSecret {
-            instructions: Some("Paste the Cookie request header of a signed-in music.youtube.com tab.".into()),
+            instructions: Some("Open https://music.youtube.com and sign in, then copy the Cookie header of any music.youtube.com request from DevTools Network.".into()),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use timbre_provider_sdk::AuthHint;
+
+    #[test]
+    fn setup_texts_link_to_where_credentials_come_from() {
+        for hint in super::auth_hints() {
+            let text = match hint {
+                AuthHint::BrowserSession { instructions, .. } => Some(instructions),
+                AuthHint::PasteSecret { instructions } => instructions,
+                _ => None,
+            };
+            if let Some(text) = text {
+                assert!(text.contains("https://"), "{text}");
+            }
+        }
+        for field in super::config_fields() {
+            if let Some(help) = field.help_text {
+                assert!(help.contains("https://"), "{}: {help}", field.key);
+            }
+        }
+    }
 }
