@@ -28,12 +28,8 @@ impl CatalogAuth {
     }
 
     pub(crate) fn token(&self, web: &WebClient, force: bool) -> Result<String, PluginError> {
-        let mut cached = self
-            .cached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !force
-            && let Some((token, until)) = cached.as_ref()
+            && let Some((token, until)) = self.lock().as_ref()
             && Instant::now() < *until
         {
             return Ok(token.clone());
@@ -54,8 +50,14 @@ impl CatalogAuth {
             .map_err(|e| failed(&format!("HTTP {status}: unreadable grant: {e}")))?;
         let ttl = Duration::from_secs(grant.expires_in.unwrap_or(3600));
         let until = Instant::now() + ttl.saturating_sub(EARLY_REFRESH);
-        *cached = Some((grant.access_token.clone(), until));
+        *self.lock() = Some((grant.access_token.clone(), until));
         Ok(grant.access_token)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(String, Instant)>> {
+        self.cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

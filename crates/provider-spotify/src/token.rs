@@ -5,8 +5,8 @@ use crate::bounded::{MAX_ACCOUNTS, make_room};
 use crate::client::TokenResponse;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use timbre_provider_sdk::{AccountContext, PluginError, RequestCtx};
 
 const REFRESH_SKEW_MS: u64 = 60_000;
@@ -104,8 +104,11 @@ pub(crate) trait Refresher {
 #[derive(Default)]
 pub(crate) struct TokenManager {
     cache: Mutex<HashMap<String, (u64, Credential)>>,
-    refresh_lock: Mutex<()>,
+    refresh_locks: Mutex<HashMap<String, RefreshLock>>,
 }
+
+/// The lock and when it was last handed out.
+type RefreshLock = (Arc<Mutex<()>>, Instant);
 
 impl TokenManager {
     /// Current access token for `acct`, refreshing when near expiry or when
@@ -121,10 +124,8 @@ impl TokenManager {
         if !force && cred.fresh(now_ms()) {
             return Ok(cred.access_token);
         }
-        let _guard = self
-            .refresh_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let refresh_lock = self.refresh_lock(&acct.id);
+        let _guard = refresh_lock.lock().unwrap_or_else(PoisonError::into_inner);
         // Another worker may have refreshed while we waited.
         let (generation_now, cred_now) = self.current(acct)?;
         if generation_now > generation && cred_now.fresh(now_ms()) {
@@ -150,6 +151,27 @@ impl TokenManager {
             cache.remove(&acct.id);
         }
         Ok(next.access_token)
+    }
+
+    /// One refresh at a time per account; other accounts refresh alongside.
+    fn refresh_lock(&self, account: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .refresh_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = account.to_owned();
+        make_room(
+            &mut locks,
+            &key,
+            MAX_ACCOUNTS,
+            |(l, _)| Arc::strong_count(l) == 1,
+            |(_, at)| *at,
+        );
+        let (lock, at) = locks
+            .entry(key)
+            .or_insert_with(|| (Arc::default(), Instant::now()));
+        *at = Instant::now();
+        Arc::clone(lock)
     }
 
     fn current(&self, acct: &AccountContext) -> Result<(u64, Credential), PluginError> {
@@ -308,6 +330,22 @@ mod tests {
         assert_eq!(s.seen.borrow().first().map(|x| x.1), Some(8));
         // CAS lost -> nothing cached, the host's credential is used again.
         assert_eq!(tm.access_token(&a, &r, &s, false)?, "at-0");
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_of_one_account_does_not_wait_for_another() -> Result<(), PluginError> {
+        let (r, s) = (
+            FakeRefresher(Cell::new(0)),
+            FakeSink {
+                accept: true,
+                seen: RefCell::default(),
+            },
+        );
+        let tm = TokenManager::default();
+        let busy = tm.refresh_lock("sp-other");
+        let _held = busy.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(tm.access_token(&acct(1, "rt", 1)?, &r, &s, false)?, "at-1");
         Ok(())
     }
 

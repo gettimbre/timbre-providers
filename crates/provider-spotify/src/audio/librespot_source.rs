@@ -15,8 +15,8 @@ use librespot_metadata::audio::{AudioFileFormat, AudioItem};
 use librespot_metadata::availability::UnavailabilityReason;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use timbre_provider_sdk::PluginError;
 use tokio::runtime::Runtime;
 
@@ -25,6 +25,8 @@ const VORBIS_PREFERENCE: [(AudioFileFormat, &str, u32); 3] = [
     (AudioFileFormat::OGG_VORBIS_160, "ogg_vorbis_160", 160),
     (AudioFileFormat::OGG_VORBIS_96, "ogg_vorbis_96", 96),
 ];
+
+const AP_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) struct LibrespotSource {
     rt: Runtime,
@@ -61,18 +63,20 @@ impl LibrespotSource {
         })
     }
 
+    fn sessions(&self) -> MutexGuard<'_, HashMap<String, (Session, Instant)>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Two first requests for one account may both connect; the later
+    /// session replaces the earlier.
     fn session(&self, account_id: &str, token: &str) -> Result<Session, PluginError> {
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((s, _)) = sessions.get(account_id)
+        if let Some((s, _)) = self.sessions().get(account_id)
             && !s.is_invalid()
         {
             return Ok(s.clone());
         }
         let session = self.connect(token)?;
-        keep(&mut sessions, account_id.to_owned(), session.clone());
+        keep(&mut self.sessions(), account_id.to_owned(), session.clone());
         Ok(session)
     }
 
@@ -81,12 +85,26 @@ impl LibrespotSource {
         cfg.client_id.clone_from(&self.client_id);
         cfg.proxy.clone_from(&self.proxy);
         let creds = Credentials::with_access_token(token);
-        let session = self.rt.block_on(async move {
+        let session = self.block_on("AP login", async move {
             let session = Session::new(cfg, None);
             session.connect(creds, false).await.map(|()| session)
-        });
+        })?;
         let session = session.map_err(|e| fail("AP login", &e))?;
         Ok(session)
+    }
+
+    fn block_on<F: Future>(&self, step: &str, fut: F) -> Result<F::Output, PluginError> {
+        self.rt
+            .block_on(async { tokio::time::timeout(AP_TIMEOUT, fut).await })
+            .map_err(|_| {
+                log(&format!("librespot {step} timed out"));
+                PluginError::new(
+                    "upstream.timeout",
+                    "Spotify access point did not answer in time",
+                    true,
+                )
+                .with_status(504)
+            })
     }
 }
 
@@ -100,7 +118,7 @@ impl AudioSource for LibrespotSource {
         let session = self.session(account_id, access_token)?;
         let id = SpotifyId::from_base62(track_id)
             .map_err(|_| PluginError::invalid_request("bad track id"))?;
-        let handle = self.rt.block_on(async move {
+        let handle = self.block_on("audio open", async move {
             let item = AudioItem::get_file(&session, SpotifyUri::Track { id })
                 .await
                 .map_err(|e| fail("track metadata", &e))?;
@@ -158,7 +176,7 @@ impl AudioSource for LibrespotSource {
                 kbps,
                 duration_ms,
             })
-        })?;
+        })??;
         Ok(Arc::new(handle))
     }
 
@@ -172,11 +190,10 @@ impl AudioSource for LibrespotSource {
         let id = SpotifyId::from_base62(track_id)
             .map_err(|_| PluginError::invalid_request("bad track id"))?;
         let track = self
-            .rt
-            .block_on(librespot_metadata::Track::get(
-                &session,
-                &SpotifyUri::Track { id },
-            ))
+            .block_on(
+                "track metadata",
+                librespot_metadata::Track::get(&session, &SpotifyUri::Track { id }),
+            )?
             .map_err(|e| fail("track metadata", &e))?;
         Ok(super::librespot_meta::to_model(track_id, &track))
     }
@@ -194,14 +211,7 @@ impl AudioSource for LibrespotSource {
             )
             .with_status(502));
         }
-        keep(
-            &mut self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            format!("sp-{user}"),
-            session,
-        );
+        keep(&mut self.sessions(), format!("sp-{user}"), session);
         Ok(user)
     }
 }
