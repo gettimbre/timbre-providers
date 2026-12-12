@@ -76,7 +76,7 @@ fn builtin_client_id() -> Option<String> {
     None
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct TokenResponse {
     pub(crate) access_token: String,
     #[serde(default)]
@@ -85,6 +85,20 @@ pub(crate) struct TokenResponse {
     pub(crate) expires_in: Option<u64>,
     #[serde(default)]
     pub(crate) scope: Option<String>,
+}
+
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,19 +144,14 @@ impl WebClient {
         &self.agent
     }
 
-    /// `GET {api_base}{path}` with a bearer token. `path` may be an absolute
-    /// `next` URL returned by a previous page.
+    /// `GET {api_base}{path}` with a bearer token.
     pub(crate) fn get_json<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, String)],
         token: &str,
     ) -> Result<T, PluginError> {
-        let url = if path.starts_with("http://") || path.starts_with("https://") {
-            path.to_owned()
-        } else {
-            format!("{}{path}", self.cfg.api_base)
-        };
+        let url = api_url(&self.cfg.api_base, path)?;
         let (status, retry_after, body) = self.send_with_backoff(|| {
             let mut req = self
                 .agent
@@ -167,7 +176,7 @@ impl WebClient {
         body: Option<&serde_json::Value>,
         token: &str,
     ) -> Result<(), PluginError> {
-        let url = format!("{}{path}", self.cfg.api_base);
+        let url = api_url(&self.cfg.api_base, path)?;
         let (status, retry_after, _) = self.send_with_backoff(|| {
             let mut req = match method {
                 Method::Put => self.agent.put(&url),
@@ -271,6 +280,16 @@ impl WebClient {
     }
 }
 
+/// The bearer token only goes to `api_base`, so `path` must be relative.
+fn api_url(base: &str, path: &str) -> Result<String, PluginError> {
+    if !path.starts_with('/') || path.starts_with("//") {
+        return Err(PluginError::internal(
+            "refusing to send the Spotify token outside the API base",
+        ));
+    }
+    Ok(format!("{base}{path}"))
+}
+
 pub(crate) fn decode<T: DeserializeOwned>(
     status: u16,
     retry_after: Option<u64>,
@@ -334,6 +353,31 @@ mod tests {
         assert_eq!((rl.status, rl.retryable), (429, true));
         assert!(rl.message.contains("86400"));
         assert!(status_error(503, None).retryable);
+    }
+
+    #[test]
+    fn token_stays_on_the_api_base() {
+        let base = "https://api.spotify.com/v1";
+        assert_eq!(
+            api_url(base, "/me").ok().as_deref(),
+            Some("https://api.spotify.com/v1/me")
+        );
+        for bad in ["https://evil.example/v1/me", "//evil.example/me", "me"] {
+            assert!(api_url(base, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn token_response_debug_is_redacted() {
+        let grant = TokenResponse {
+            access_token: "secret-at".into(),
+            refresh_token: Some("secret-rt".into()),
+            expires_in: Some(3_600),
+            scope: None,
+        };
+        let shown = format!("{grant:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("[REDACTED]"));
     }
 
     #[test]

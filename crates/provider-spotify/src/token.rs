@@ -11,13 +11,24 @@ use timbre_provider_sdk::{AccountContext, PluginError, RequestCtx};
 
 const REFRESH_SKEW_MS: u64 = 60_000;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Credential {
     pub(crate) access_token: String,
     pub(crate) refresh_token: String,
     pub(crate) expires_at_ms: u64,
     #[serde(default)]
     pub(crate) scope: Option<String>,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 impl Credential {
@@ -220,6 +231,18 @@ mod tests {
             version,
             credential: cred.encode()?,
         })
+    }
+
+    #[test]
+    fn credential_debug_is_redacted() {
+        let cred = Credential {
+            access_token: "secret-at".into(),
+            refresh_token: "secret-rt".into(),
+            expires_at_ms: 1,
+            scope: None,
+        };
+        let shown = format!("{cred:?}");
+        assert!(!shown.contains("secret"), "{shown}");
     }
 
     #[test]
