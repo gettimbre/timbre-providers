@@ -66,7 +66,12 @@ pub(crate) fn check_availability(track: &YmTrack) -> Result<(), PluginError> {
 }
 
 impl Streamer {
-    pub(crate) fn locate(&self, params: &Value, token: Option<&str>) -> Result<Value, PluginError> {
+    pub(crate) fn locate(
+        &self,
+        params: &Value,
+        account: &str,
+        token: Option<&str>,
+    ) -> Result<Value, PluginError> {
         let track_id = track_id_param(params)?;
         let pin = params.get("variant").and_then(Value::as_str);
         let tracks: Vec<YmTrack> = self
@@ -87,7 +92,7 @@ impl Streamer {
 
         let resolved = self
             .resolver
-            .resolve(&self.client, &track_id, pin, token, true)?;
+            .resolve(&self.client, account, &track_id, pin, token, true)?;
         let mut meta = Map::new();
         meta.insert("format".into(), json!(resolved.format_id()));
         meta.insert("mime".into(), json!(resolved.spec.mime));
@@ -122,13 +127,14 @@ impl Streamer {
     pub(crate) fn read(
         &self,
         params: &Value,
+        account: &str,
         token: Option<&str>,
     ) -> Result<ResponseOutcome, PluginError> {
         let track_id = track_id_param(params)?;
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
         let want_format = params.get("format").and_then(Value::as_str);
 
-        let mut resolved = self.resolve_for_read(&track_id, want_format, token)?;
+        let mut resolved = self.resolve_for_read(account, &track_id, want_format, token)?;
         let size = resolved
             .size
             .ok_or_else(|| PluginError::new("upstream.size_unknown", "media size unknown", true))?;
@@ -147,8 +153,8 @@ impl Streamer {
 
         let mut resp = self.client.open_range(&resolved.url, offset, end)?;
         if matches!(resp.status().as_u16(), 401 | 403 | 410) {
-            self.resolver.invalidate(&track_id);
-            resolved = self.resolve_for_read(&track_id, want_format, token)?;
+            self.resolver.invalidate(account, &track_id);
+            resolved = self.resolve_for_read(account, &track_id, want_format, token)?;
             resp = self.client.open_range(&resolved.url, offset, end)?;
         }
         let skip = match resp.status().as_u16() {
@@ -167,6 +173,7 @@ impl Streamer {
 
     fn resolve_for_read(
         &self,
+        account: &str,
         track_id: &str,
         want_format: Option<&str>,
         token: Option<&str>,
@@ -174,7 +181,7 @@ impl Streamer {
         let pin = want_format.and_then(codec_for_format);
         let resolved = self
             .resolver
-            .resolve(&self.client, track_id, pin, token, true)?;
+            .resolve(&self.client, account, track_id, pin, token, true)?;
         match want_format {
             Some(f) if f != resolved.format_id() => Err(PluginError::new(
                 "format.mismatch",

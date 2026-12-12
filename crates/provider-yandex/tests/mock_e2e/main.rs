@@ -283,6 +283,53 @@ fn locate_proxied_encraw_and_byte_exact_range_reads() -> Result<(), String> {
 }
 
 #[test]
+fn second_account_does_not_reuse_first_accounts_resolution() -> Result<(), String> {
+    let server = MockYmServer::start()?;
+    let mut plugin = spawn_with(&server, Some(TEST_SIGN_KEY))?;
+    let a = account();
+    let b = AccountContext {
+        id: "ym-77".to_owned(),
+        version: 1,
+        credential: "ym-oauth-other-unentitled".to_owned(),
+    };
+
+    let loc = plugin
+        .rpc("locate", Some(&a), &json!({ "native": "t.101" }))
+        .and_then(ok)?;
+    assert!(loc.get("proxied").is_some(), "{loc}");
+    let head = plugin
+        .read_bytes(
+            Some(&a),
+            &json!({ "native": "t.101", "offset": 0, "len": 4 }),
+        )
+        .and_then(ok)?;
+    assert_eq!(head, b"fLaC");
+    let after_a = server.stats.file_info_hits.load(Ordering::Relaxed);
+
+    let res = plugin.rpc("locate", Some(&b), &json!({ "native": "t.101" }))?;
+    assert_eq!(err_code(res), Some("unavailable.preview_only".into()));
+    let read = plugin.read_bytes(
+        Some(&b),
+        &json!({ "native": "t.101", "offset": 0, "len": 4, "format": "flac_lossless" }),
+    )?;
+    assert_eq!(
+        err_code(read.map(|_| Value::Null)),
+        Some("unavailable.preview_only".into())
+    );
+    assert_eq!(
+        server.stats.file_info_hits.load(Ordering::Relaxed),
+        after_a + 2
+    );
+    let anon = plugin.rpc("locate", None, &json!({ "native": "t.101" }))?;
+    assert!(anon.is_ok());
+    assert_eq!(
+        server.stats.file_info_hits.load(Ordering::Relaxed),
+        after_a + 3
+    );
+    Ok(())
+}
+
+#[test]
 fn locate_http_fallback_pins_and_unavailability() -> Result<(), String> {
     let server = MockYmServer::start()?;
     let mut plugin = spawn_with(&server, Some(TEST_SIGN_KEY))?;

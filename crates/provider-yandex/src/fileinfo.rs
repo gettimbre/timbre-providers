@@ -6,7 +6,8 @@ use crate::crypto::{KEY_LEN, parse_hex_key};
 use crate::sign::FileInfoQuery;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::hash::Hash;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use timbre_provider_sdk::PluginError;
 
@@ -20,6 +21,7 @@ pub(crate) const ALL_CODECS: [&str; 7] = [
     "mp3",
 ];
 const CACHE_TTL: Duration = Duration::from_secs(240);
+const CACHE_CAP: usize = 256;
 pub(crate) const URL_TTL_MS: u64 = 300_000;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -102,10 +104,14 @@ impl Resolved {
     }
 }
 
+/// `(account id, track id, variant pin)`; the account id is `""` when unlinked.
+type CacheKey = (String, String, String);
+type Cache = HashMap<CacheKey, (Instant, Resolved)>;
+
 pub(crate) struct FileInfoResolver {
     quality: String,
     transport: String,
-    cache: Mutex<HashMap<(String, String), (Instant, Resolved)>>,
+    cache: Mutex<Cache>,
 }
 
 impl FileInfoResolver {
@@ -128,22 +134,26 @@ impl FileInfoResolver {
         }
     }
 
-    pub(crate) fn invalidate(&self, track_id: &str) {
-        self.lock().retain(|(id, _), _| id != track_id);
+    pub(crate) fn invalidate(&self, account: &str, track_id: &str) {
+        self.lock()
+            .retain(|(acct, id, _), _| acct != account || id != track_id);
     }
 
-    /// Cached resolution keyed by `(track, variant pin)`; `need_size` probes the
-    /// media object once so `proxied` locators can advertise an exact length.
+    /// Cached resolution keyed by `(account, track, variant pin)`: the signed URL
+    /// and the encraw key are entitlement-bound. `need_size` probes the media
+    /// object once so `proxied` locators can advertise an exact length.
     pub(crate) fn resolve(
         &self,
         client: &YmHttpClient,
+        account: &str,
         track_id: &str,
         pin: Option<&str>,
         token: Option<&str>,
         need_size: bool,
     ) -> Result<Resolved, PluginError> {
-        let cache_key = (track_id.to_owned(), pin.unwrap_or("").to_owned());
-        let unpinned = (track_id.to_owned(), String::new());
+        let key = |pin: &str| (account.to_owned(), track_id.to_owned(), pin.to_owned());
+        let cache_key = key(pin.unwrap_or(""));
+        let unpinned = key("");
         let fresh = |hit: &Resolved| pin.is_none_or(|p| hit.spec.codec_id == p);
         for key in [&cache_key, &unpinned] {
             if let Some((at, hit)) = self.lock().get(key)
@@ -158,8 +168,13 @@ impl FileInfoResolver {
         if need_size {
             resolved.size = client.probe_size(&resolved.url)?;
         }
-        self.lock()
-            .insert(cache_key, (Instant::now(), resolved.clone()));
+        insert_capped(
+            &mut self.lock(),
+            cache_key,
+            resolved.clone(),
+            CACHE_CAP,
+            CACHE_TTL,
+        );
         Ok(resolved)
     }
 
@@ -200,11 +215,33 @@ impl FileInfoResolver {
         into_resolved(info.download_info, pin)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), (Instant, Resolved)>> {
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Cache> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// At `cap`, expired entries go first, then the oldest.
+fn insert_capped<K: Eq + Hash + Clone, V>(
+    map: &mut HashMap<K, (Instant, V)>,
+    key: K,
+    value: V,
+    cap: usize,
+    ttl: Duration,
+) {
+    if map.len() >= cap && !map.contains_key(&key) {
+        map.retain(|_, (at, _)| at.elapsed() < ttl);
+        while map.len() >= cap {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, (Instant::now(), value));
 }
 
 fn into_resolved(info: WireDownloadInfo, pin: Option<&str>) -> Result<Resolved, PluginError> {
@@ -370,6 +407,33 @@ mod tests {
         let b = into_resolved(info(bad).map_err(|e| e.to_string())?, None);
         assert_eq!(b.err().map(|e| e.code), Some("upstream.bad_key".into()));
         Ok(())
+    }
+
+    #[test]
+    fn capped_cache_drops_expired_then_oldest() {
+        let mut map: HashMap<u32, (Instant, u32)> = HashMap::new();
+        let ttl = Duration::from_secs(60);
+        for i in 0..4 {
+            insert_capped(&mut map, i, i, 4, ttl);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        insert_capped(&mut map, 4, 4, 4, ttl);
+        assert_eq!(map.len(), 4);
+        assert!(!map.contains_key(&0));
+        insert_capped(&mut map, 2, 22, 4, ttl);
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.get(&2).map(|(_, v)| *v), Some(22));
+
+        let mut stale: HashMap<u32, (Instant, u32)> = HashMap::new();
+        for i in 0..4 {
+            insert_capped(&mut stale, i, i, 4, Duration::ZERO);
+        }
+        insert_capped(&mut stale, 9, 9, 4, Duration::ZERO);
+        assert_eq!(stale.len(), 1);
+        for i in 0..300 {
+            insert_capped(&mut map, 100 + i, i, CACHE_CAP, ttl);
+        }
+        assert!(map.len() <= CACHE_CAP);
     }
 
     #[test]

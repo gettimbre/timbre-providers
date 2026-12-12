@@ -315,6 +315,9 @@ fn route_file_info(req: &Req, base: &str, stats: &MockStats) -> Reply {
     }
     match q("trackId") {
         "106" => Reply::err(451, "unavailable-in-region"),
+        "101" if req.headers.contains_key("authorization") && !authed(req) => {
+            Reply::err(403, "no-subscription")
+        }
         id => {
             download_info(id, base).map_or_else(|| Reply::err(404, "not-found"), |v| Reply::ok(&v))
         }

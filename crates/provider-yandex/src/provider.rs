@@ -225,14 +225,15 @@ impl ProviderHandler for YandexProvider {
             .as_ref()
             .map(|a| a.credential.as_str())
             .filter(|s| !s.is_empty());
+        let account = req.account.as_ref().map_or("", |a| a.id.as_str());
         let p = &req.params;
         let json = match req.op.as_str() {
             "search" => self.pager.search(&self.client, p, token),
             "fetch" => self.fetch(p, token),
             "collections" => list_collections(&self.client, p, token),
             "collection_items" => collection_items(&self.client, p, token),
-            "locate" => self.streamer.locate(p, token),
-            "read" => return self.streamer.read(p, token),
+            "locate" => self.streamer.locate(p, account, token),
+            "read" => return self.streamer.read(p, account, token),
             "lyrics" => discovery::lyrics(&self.client, p, token),
             "album" => discovery::album(&self.client, p, token),
             "artist" => discovery::artist(&self.client, p, token),
