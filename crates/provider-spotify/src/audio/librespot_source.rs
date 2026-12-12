@@ -9,6 +9,7 @@ use librespot_audio::{AudioDecrypt, AudioFile};
 use librespot_core::authentication::Credentials;
 use librespot_core::error::ErrorKind;
 use librespot_core::{Session, SessionConfig, SpotifyId, SpotifyUri};
+use librespot_metadata::Metadata;
 use librespot_metadata::audio::{AudioFileFormat, AudioItem};
 use librespot_metadata::availability::UnavailabilityReason;
 use std::collections::HashMap;
@@ -83,14 +84,6 @@ impl LibrespotSource {
             session.connect(creds, false).await.map(|()| session)
         });
         let session = session.map_err(|e| fail("AP login", &e))?;
-        let attr = |k: &str| session.get_user_attribute(k).unwrap_or_else(|| "-".into());
-        log(&format!(
-            "librespot session: type={} catalogue={} country={}",
-            attr("type"),
-            attr("catalogue"),
-            session.country()
-        ));
-        super::probe::run_once(self.rt.handle(), &session);
         Ok(session)
     }
 }
@@ -109,19 +102,24 @@ impl AudioSource for LibrespotSource {
             let item = AudioItem::get_file(&session, SpotifyUri::Track { id })
                 .await
                 .map_err(|e| fail("track metadata", &e))?;
-            let mut formats: Vec<String> = item.files.keys().map(|f| format!("{f:?}")).collect();
-            formats.sort();
-            log(&format!(
-                "librespot track {track_id}: availability={:?} files=[{}]",
-                item.availability,
-                formats.join(",")
-            ));
-            item.availability.map_err(unavailability)?;
+            item.availability.map_err(|reason| {
+                log(&format!(
+                    "librespot track {track_id} unavailable: {reason:?}"
+                ));
+                unavailability(reason)
+            })?;
             let duration_ms = u64::from(item.duration_ms);
             let Some((format, file_id, kbps)) = VORBIS_PREFERENCE
                 .iter()
                 .find_map(|(f, name, kbps)| item.files.get(f).map(|id| ((*name), *id, *kbps)))
             else {
+                let mut formats: Vec<String> =
+                    item.files.keys().map(|f| format!("{f:?}")).collect();
+                formats.sort();
+                log(&format!(
+                    "librespot track {track_id}: no Vorbis file in [{}]",
+                    formats.join(",")
+                ));
                 return Err(if item.files.is_empty() {
                     unavailable("unavailable.removed", "track has no audio files", 409)
                 } else {
@@ -158,6 +156,25 @@ impl AudioSource for LibrespotSource {
             })
         })?;
         Ok(Arc::new(handle))
+    }
+
+    fn track_meta(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        track_id: &str,
+    ) -> Result<crate::model::Track, PluginError> {
+        let session = self.session(account_id, access_token)?;
+        let id = SpotifyId::from_base62(track_id)
+            .map_err(|_| PluginError::invalid_request("bad track id"))?;
+        let track = self
+            .rt
+            .block_on(librespot_metadata::Track::get(
+                &session,
+                &SpotifyUri::Track { id },
+            ))
+            .map_err(|e| fail("track metadata", &e))?;
+        Ok(super::librespot_meta::to_model(track_id, &track))
     }
 
     /// AP login answers with the canonical username, which is the Web API

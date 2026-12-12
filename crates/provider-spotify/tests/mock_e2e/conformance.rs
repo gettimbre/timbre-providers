@@ -79,6 +79,7 @@ fn passes_timbre_plugin_conformance_cli() -> Result<(), String> {
     };
     for id in [
         "ops.search",
+        "setup.config_fields",
         "setup.auth_hints",
         "ops.fetch",
         "ops.collections",

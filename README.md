@@ -34,11 +34,16 @@ from the Timbre server core.
   - Audio through `librespot` (Ogg Vorbis up to 320 kbps, Premium required),
     exposed as `proxied` with the 167-byte Spotify header sliced off and
     256 KiB chunked random access. No YouTube or other cross-provider fallback.
-  - Configuration: none required. Optional `TIMBRE_PROXY_URL`;
-    `TIMBRE_SPOTIFY_OAUTH_CLIENT_ID`, `TIMBRE_SPOTIFY_API_BASE`,
-    `TIMBRE_SPOTIFY_ACCOUNTS_BASE` and `TIMBRE_SPOTIFY_AUDIO_BASE` exist for
-    mocks. `TIMBRE_SPOTIFY_CLIENT_ID` and `TIMBRE_SPOTIFY_REDIRECT_URI` are
-    ignored.
+  - Configuration: none required. Optional `TIMBRE_SPOTIFY_CLIENT_ID` plus
+    `TIMBRE_SPOTIFY_CLIENT_SECRET` (a Dashboard app) switch search, fetch and
+    album/artist pages to a `client_credentials` app token with its own rate
+    limit; the shared librespot client id is usually rate limited on the Web
+    API. Without them, track `fetch` falls back to librespot metadata on 429
+    or 5xx, and `locate` skips the Web API playability check. Optional
+    `TIMBRE_PROXY_URL`; `TIMBRE_SPOTIFY_OAUTH_CLIENT_ID`,
+    `TIMBRE_SPOTIFY_API_BASE`, `TIMBRE_SPOTIFY_ACCOUNTS_BASE` and
+    `TIMBRE_SPOTIFY_AUDIO_BASE` exist for mocks. `TIMBRE_SPOTIFY_REDIRECT_URI`
+    is ignored.
 - `provider-yandex` (`crates/provider-yandex`):
   - Search (tracks, albums, artists), batch `fetch` via `POST /tracks`, and
     `avatars.yandex.net` covers at `1000x1000`.

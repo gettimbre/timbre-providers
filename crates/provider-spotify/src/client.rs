@@ -20,6 +20,8 @@ const BUCKET_REFILL_PER_SEC: f64 = 4.0;
 
 pub(crate) struct Config {
     pub(crate) client_id: Option<String>,
+    pub(crate) catalog_id: Option<String>,
+    pub(crate) catalog_secret: Option<String>,
     pub(crate) api_base: String,
     pub(crate) accounts_base: String,
     pub(crate) audio_base: Option<String>,
@@ -36,6 +38,8 @@ impl Config {
         };
         Self {
             client_id: opt("TIMBRE_SPOTIFY_OAUTH_CLIENT_ID").or_else(builtin_client_id),
+            catalog_id: opt("TIMBRE_SPOTIFY_CLIENT_ID"),
+            catalog_secret: opt("TIMBRE_SPOTIFY_CLIENT_SECRET"),
             api_base: opt("TIMBRE_SPOTIFY_API_BASE").unwrap_or_else(|| DEFAULT_API_BASE.into()),
             accounts_base: opt("TIMBRE_SPOTIFY_ACCOUNTS_BASE")
                 .unwrap_or_else(|| DEFAULT_ACCOUNTS_BASE.into()),
@@ -52,8 +56,8 @@ impl Config {
 }
 
 /// login5 and spclient only accept AP credentials minted under librespot's
-/// own desktop client id, so OAuth has to use the same one. The old
-/// `TIMBRE_SPOTIFY_CLIENT_ID` (a Developer Dashboard app) is ignored.
+/// own desktop client id, so OAuth has to use the same one.
+/// `TIMBRE_SPOTIFY_CLIENT_ID` is the optional catalog app instead.
 #[cfg(feature = "librespot")]
 fn builtin_client_id() -> Option<String> {
     Some(librespot_core::SessionConfig::default().client_id).filter(|id| !id.is_empty())
@@ -85,6 +89,7 @@ pub(crate) enum Method {
 pub(crate) struct WebClient {
     agent: Agent,
     pub(crate) cfg: Config,
+    pub(crate) catalog: Option<crate::catalog_auth::CatalogAuth>,
     bucket: Mutex<(f64, Instant)>,
     bypass_bucket: bool,
 }
@@ -106,6 +111,7 @@ impl WebClient {
         let bypass_bucket = cfg.api_base.starts_with("http://127.0.0.1");
         Ok(Self {
             agent,
+            catalog: crate::catalog_auth::CatalogAuth::from_config(&cfg),
             cfg,
             bucket: Mutex::new((BUCKET_CAPACITY, Instant::now())),
             bypass_bucket,

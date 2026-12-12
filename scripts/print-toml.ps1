@@ -23,7 +23,7 @@ if (-not $TargetDir) { $TargetDir = Join-Path $root 'target/release' }
 $envs = [ordered]@{
     soundcloud = [ordered]@{ TIMBRE_SC_CLIENT_ID = '?<web client id>' }
     yandex     = [ordered]@{ TIMBRE_YM_SIGN_KEY = '<get-file-info signing key>'; TIMBRE_YM_QUALITY = '?lossless' }
-    spotify    = [ordered]@{}
+    spotify    = [ordered]@{ TIMBRE_SPOTIFY_CLIENT_ID = '?<dashboard client id>'; TIMBRE_SPOTIFY_CLIENT_SECRET = '?<dashboard client secret>' }
     ytm        = [ordered]@{ TIMBRE_YTDLP_BIN = '?<path to yt-dlp>' }
     qobuz      = [ordered]@{ TIMBRE_QOBUZ_APP_ID = '<app id>'; TIMBRE_QOBUZ_APP_SECRET = '<app secret>' }
     tidal      = [ordered]@{ TIMBRE_TIDAL_CLIENT_ID = '<client id>'; TIMBRE_TIDAL_CLIENT_SECRET = '?<client secret>' }

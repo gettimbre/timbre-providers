@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-pub(crate) const GOOD_TOKENS: [&str; 3] = ["at-live", "at-linked", "at-refreshed"];
+pub(crate) const GOOD_TOKENS: [&str; 4] = ["at-live", "at-linked", "at-refreshed", "at-catalog"];
 
 #[derive(Default)]
 pub(crate) struct Stats {
@@ -33,14 +33,16 @@ pub(crate) struct Stats {
     pub(crate) redirects: Mutex<Vec<String>>,
     pub(crate) me_rate_limited: std::sync::atomic::AtomicBool,
     pub(crate) tracks_rate_limited: std::sync::atomic::AtomicBool,
+    pub(crate) catalog_grants: AtomicUsize,
+    pub(crate) search_auth: Mutex<Vec<String>>,
 }
 
 pub(crate) struct Req {
     pub(crate) method: String,
     pub(crate) path: String,
     pub(crate) query: HashMap<String, String>,
-    headers: HashMap<String, String>,
-    form: HashMap<String, String>,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) form: HashMap<String, String>,
     pub(crate) body: String,
 }
 
@@ -173,7 +175,8 @@ pub(crate) fn token(req: &Req) -> Option<&str> {
 
 fn route(req: &Req, stats: &Stats, audio: &[u8]) -> Reply {
     if req.method == "POST" && req.path == "/api/token" {
-        return route_token(req, stats);
+        let app = crate::mock_routes::client_credentials(req, stats);
+        return app.unwrap_or_else(|| route_token(req, stats));
     }
     if let Some(r) = crate::mock_routes::extra(req, stats) {
         return r;

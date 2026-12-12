@@ -49,7 +49,7 @@ pub(crate) fn album(api: &Authed<'_>, params: &Value) -> Result<Value, PluginErr
     let Native::Album(id) = target(params, None)? else {
         return Err(PluginError::invalid_request("album op needs an album id"));
     };
-    let mut album: Album = api.get(&format!("/albums/{id}"), &[market()])?;
+    let mut album: Album = api.catalog_get(&format!("/albums/{id}"), &[market()])?;
     let mut page = album.tracks.take().unwrap_or_default();
     let mut tracks = std::mem::take(&mut page.items);
     let mut pages = 1;
@@ -57,7 +57,7 @@ pub(crate) fn album(api: &Authed<'_>, params: &Value) -> Result<Value, PluginErr
         && pages < ALBUM_TRACK_PAGES
         && page.total.is_none_or(|t| (tracks.len() as u64) < t)
     {
-        page = api.get(
+        page = api.catalog_get(
             &format!("/albums/{id}/tracks"),
             &[
                 ("limit", "50".to_owned()),
@@ -86,11 +86,11 @@ pub(crate) fn artist(api: &Authed<'_>, params: &Value) -> Result<Value, PluginEr
     let Native::Artist(id) = target(params, None)? else {
         return Err(PluginError::invalid_request("artist op needs an artist id"));
     };
-    let profile: Artist = api.get(&format!("/artists/{id}"), &[])?;
+    let profile: Artist = api.catalog_get(&format!("/artists/{id}"), &[])?;
     let top: TopTracks = optional(api.get(&format!("/artists/{id}/top-tracks"), &[market()]))?;
     let mut albums = Vec::new();
     for n in 0..DISCOGRAPHY_PAGES {
-        let p: Paging<Album> = optional(api.get(
+        let p: Paging<Album> = optional(api.catalog_get(
             &format!("/artists/{id}/albums"),
             &[
                 ("include_groups", "album,single,compilation".to_owned()),
@@ -104,7 +104,8 @@ pub(crate) fn artist(api: &Authed<'_>, params: &Value) -> Result<Value, PluginEr
             break;
         }
     }
-    let related: Related = optional(api.get(&format!("/artists/{id}/related-artists"), &[]))?;
+    let related: Related =
+        optional(api.catalog_get(&format!("/artists/{id}/related-artists"), &[]))?;
     let head = artist_to_wire(&profile, PUBLIC).ok_or_else(|| PluginError::not_found("artist"))?;
     Ok(json!({
         "artist": head,

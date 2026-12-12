@@ -67,7 +67,12 @@ fn librespot_client_id_is_used_without_settings() -> Result<(), String> {
         ("TIMBRE_SPOTIFY_CLIENT_ID", "stale-dashboard-app"),
         ("TIMBRE_SPOTIFY_ACCOUNTS_BASE", &server.base()),
     ])?;
-    assert_eq!(p.hello.config_fields.len(), 0);
+    assert!(
+        p.hello
+            .config_fields
+            .iter()
+            .all(|f| f.requirement == timbre_provider_sdk::ConfigRequirement::Optional)
+    );
     let begin = ok(p.rpc("account.begin_link", None, &json!({}))?)?;
     let url =
         url::Url::parse(s(Some(&begin), "url").ok_or("no url")?).map_err(|e| e.to_string())?;

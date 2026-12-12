@@ -159,7 +159,7 @@ fn link_log(step: &str, e: PluginError) -> PluginError {
 impl ProviderHandler for SpotifyProvider {
     fn hello(&self) -> PluginHello {
         PluginHello {
-            config_fields: Vec::new(),
+            config_fields: crate::setup::config_fields(),
             auth_hints: crate::setup::auth_hints(),
             protocol: PROTOCOL_VERSION,
             provider_id: PROVIDER_ID.to_owned(),
@@ -226,7 +226,7 @@ impl ProviderHandler for SpotifyProvider {
         };
         let json = match req.op.as_str() {
             "search" => search(&api, p),
-            "fetch" => fetch(&api, &self.batch, p),
+            "fetch" => fetch(&api, &self.batch, self.streamer.source.as_ref(), p),
             "collections" => match p.get("collection_kind").and_then(Value::as_str) {
                 Some(kind) => crate::typed::collections(&api, &self.follow, kind, p),
                 None => collections(&api, p),

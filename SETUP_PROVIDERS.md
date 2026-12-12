@@ -42,7 +42,11 @@ plugin announces.
   librespot's own client id with `http://127.0.0.1:<port>/login`; pasting the
   whole `/login?code=...` URL also works.
 - Account and Premium required. Accounts linked with a Developer Dashboard
-  client id need one relink.
+  client id need one relink. Spotify refuses audio keys to many newer
+  accounts (librespot #1649); those tracks answer `track_unavailable`.
+- Optional `TIMBRE_SPOTIFY_CLIENT_ID` + `TIMBRE_SPOTIFY_CLIENT_SECRET` from a
+  Developer Dashboard app: search and catalog pages then use an app token
+  and avoid the shared librespot rate limit. No second sign-in.
 
 ## ytm
 

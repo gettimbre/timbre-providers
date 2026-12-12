@@ -6,9 +6,9 @@
 
 pub(crate) mod http_source;
 #[cfg(feature = "librespot")]
-pub(crate) mod librespot_source;
+mod librespot_meta;
 #[cfg(feature = "librespot")]
-mod probe;
+pub(crate) mod librespot_source;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,14 @@ pub(crate) trait AudioSource: Send + Sync {
 
     /// Spotify user id behind `access_token`, resolved without the Web API.
     fn user_id(&self, access_token: &str) -> Result<String, PluginError>;
+
+    /// Track metadata without the Web API.
+    fn track_meta(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        track_id: &str,
+    ) -> Result<crate::model::Track, PluginError>;
 }
 
 pub(crate) struct SlicedReader {

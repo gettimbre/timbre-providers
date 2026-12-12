@@ -164,10 +164,10 @@ pub(crate) fn collection_items(api: &Authed<'_>, params: &Value) -> Result<Value
             Ok(page_json(&items, p.total, p.next.is_some()))
         }
         Native::Album(id) => {
-            let album: Album = api.get(&format!("/albums/{id}"), &[market()])?;
+            let album: Album = api.catalog_get(&format!("/albums/{id}"), &[market()])?;
             let page = match album.tracks.clone() {
                 Some(first) if offset == 0 => first,
-                _ => api.get::<Paging<Track>>(&format!("/albums/{id}/tracks"), &paging)?,
+                _ => api.catalog_get::<Paging<Track>>(&format!("/albums/{id}/tracks"), &paging)?,
             };
             let mut shell = album;
             shell.tracks = None;
@@ -191,7 +191,7 @@ pub(crate) fn collection_items(api: &Authed<'_>, params: &Value) -> Result<Value
                 "include_groups",
                 "album,single,compilation,appears_on".to_owned(),
             ));
-            let p: Paging<Album> = api.get(&format!("/artists/{id}/albums"), &q)?;
+            let p: Paging<Album> = api.catalog_get(&format!("/artists/{id}/albums"), &q)?;
             let items: Vec<Value> = p
                 .items
                 .iter()

@@ -111,6 +111,30 @@ impl AudioSource for HttpSource {
         Ok(Arc::new(handle))
     }
 
+    fn track_meta(
+        &self,
+        _account_id: &str,
+        access_token: &str,
+        track_id: &str,
+    ) -> Result<crate::model::Track, PluginError> {
+        let mut resp = self
+            .agent
+            .get(&format!("{}/meta/{track_id}", self.base))
+            .header("Authorization", &format!("Bearer {access_token}"))
+            .call()
+            .map_err(|e| {
+                PluginError::new("upstream.transport", format!("HTTP error: {e}"), true)
+                    .with_status(502)
+            })?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(status_to_error(status));
+        }
+        resp.body_mut().read_json().map_err(|e| {
+            PluginError::new("upstream.invalid_json", format!("meta: {e}"), false).with_status(502)
+        })
+    }
+
     fn user_id(&self, access_token: &str) -> Result<String, PluginError> {
         let mut resp = self
             .agent

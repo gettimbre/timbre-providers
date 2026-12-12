@@ -1,6 +1,7 @@
 //! End-to-end suite for `provider-spotify` against a local mock of Spotify
 //! Accounts, the Development Mode Web API, and an audio range source.
 
+mod catalog_app;
 mod conformance;
 mod discovery;
 mod fixtures;

@@ -7,6 +7,7 @@ mod api;
 mod audio;
 mod callback;
 mod catalog;
+mod catalog_auth;
 mod client;
 mod discovery;
 mod library;

@@ -4,6 +4,7 @@
 use crate::client::{Method, TokenResponse, WebClient};
 use crate::token::{CredentialSink, Refresher, TokenManager};
 use serde::de::DeserializeOwned;
+use std::io::Write;
 use timbre_provider_sdk::{AccountContext, PluginError};
 
 impl Refresher for WebClient {
@@ -44,6 +45,39 @@ impl Authed<'_> {
             Err(e) if e.status == 401 => {
                 let token = self.token(true)?;
                 self.web.get_json(path, query, &token)
+            }
+            other => other,
+        }
+    }
+
+    /// Public catalog read: the app-only token when one is configured, else
+    /// the user's. `market=from_token` means nothing to an app token.
+    pub(crate) fn catalog_get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<T, PluginError> {
+        let Some(catalog) = self.web.catalog.as_ref() else {
+            return self.get(path, query);
+        };
+        let app_query: Vec<(&str, String)> = query
+            .iter()
+            .filter(|(k, v)| !(*k == "market" && v == "from_token"))
+            .cloned()
+            .collect();
+        let call = |force: bool| -> Result<T, PluginError> {
+            let token = catalog.token(self.web, force)?;
+            self.web.get_json(path, &app_query, &token)
+        };
+        match call(false) {
+            Err(e) if e.status == 401 => call(true),
+            Err(e) if e.code == crate::catalog_auth::AUTH_FAILED => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "catalog: {}; using the user token",
+                    e.message
+                );
+                self.get(path, query)
             }
             other => other,
         }

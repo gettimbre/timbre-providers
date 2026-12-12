@@ -3,6 +3,7 @@
 //! (`GET /tracks|albums|artists?ids=` were removed for Dev Mode apps in Feb 2026).
 
 use crate::api::{Authed, page_args};
+use crate::audio::AudioSource;
 use crate::model::{Album, Artist, Native, Paging, Playlist, Track};
 use crate::wire::{
     PRIVATE, PUBLIC, album_to_wire, artist_to_wire, liked_wire, playlist_to_wire, track_to_wire,
@@ -11,6 +12,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use timbre_provider_sdk::PluginError;
 
@@ -69,7 +71,7 @@ pub(crate) fn search(api: &Authed<'_>, params: &Value) -> Result<Value, PluginEr
     }
     let (offset, limit) = page_args(params, SEARCH_MAX, SEARCH_MAX);
     let types = search_types(params);
-    let r: SearchResp = api.get(
+    let r: SearchResp = api.catalog_get(
         "/search",
         &[
             ("q", query.to_owned()),
@@ -143,7 +145,7 @@ fn hydrate<T: DeserializeOwned + Clone>(
         }
         if !flag.load(Ordering::Relaxed) {
             let batch: Result<HashMap<String, Vec<Option<T>>>, PluginError> =
-                api.get(path, &[("ids", group.join(",")), market()]);
+                api.catalog_get(path, &[("ids", group.join(",")), market()]);
             match batch {
                 Ok(mut map) => {
                     for item in map.remove(key).unwrap_or_default().into_iter().flatten() {
@@ -160,7 +162,7 @@ fn hydrate<T: DeserializeOwned + Clone>(
             }
         }
         for id in group {
-            match api.get::<T>(&format!("{path}/{id}"), &[market()]) {
+            match api.catalog_get::<T>(&format!("{path}/{id}"), &[market()]) {
                 Ok(item) => {
                     out.insert(id.clone(), item);
                 }
@@ -172,9 +174,38 @@ fn hydrate<T: DeserializeOwned + Clone>(
     Ok(out)
 }
 
+/// Track metadata from librespot (spclient) when the Web API refuses with
+/// 429 or 5xx, so cross-source matching still gets title, artists,
+/// duration and ISRC.
+fn tracks_from_librespot(
+    api: &Authed<'_>,
+    source: &dyn AudioSource,
+    ids: &[String],
+    cause: &PluginError,
+) -> Result<HashMap<String, Track>, PluginError> {
+    let _ = writeln!(
+        std::io::stderr(),
+        "fetch: Web API tracks failed ({}); using librespot metadata",
+        cause.code
+    );
+    let token = api.token(false)?;
+    let mut out = HashMap::new();
+    for id in ids {
+        match source.track_meta(&api.acct.id, &token, id) {
+            Ok(t) => {
+                out.insert(id.clone(), t);
+            }
+            Err(e) if matches!(e.status, 400 | 404 | 409) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn fetch(
     api: &Authed<'_>,
     batch: &BatchSupport,
+    source: &dyn AudioSource,
     params: &Value,
 ) -> Result<Value, PluginError> {
     let refs = params
@@ -194,21 +225,28 @@ pub(crate) fn fetch(
         .collect();
     let pick =
         |f: fn(&Native) -> Option<&String>| keys.iter().filter_map(f).cloned().collect::<Vec<_>>();
-    let tracks = hydrate::<Track>(
+    let track_ids = pick(|k| {
+        if let Native::Track(i) = k {
+            Some(i)
+        } else {
+            None
+        }
+    });
+    let tracks = match hydrate::<Track>(
         api,
         "/tracks",
         "tracks",
-        &pick(|k| {
-            if let Native::Track(i) = k {
-                Some(i)
-            } else {
-                None
-            }
-        }),
+        &track_ids,
         50,
         &batch.tracks,
         |t| t.id.clone(),
-    )?;
+    ) {
+        Ok(tracks) => tracks,
+        Err(e) if e.status == 429 || e.status >= 500 => {
+            tracks_from_librespot(api, source, &track_ids, &e)?
+        }
+        Err(e) => return Err(e),
+    };
     let albums = hydrate::<Album>(
         api,
         "/albums",
