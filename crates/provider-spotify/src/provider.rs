@@ -37,7 +37,7 @@ pub(crate) struct SpotifyProvider {
 
 fn audio_source(cfg: &Config, web: &WebClient) -> Result<Box<dyn AudioSource>, String> {
     if let Some(base) = cfg.audio_base.clone() {
-        return Ok(Box::new(HttpSource::new(web.agent().clone(), base)));
+        return Ok(Box::new(HttpSource::new(web.media_agent().clone(), base)));
     }
     #[cfg(feature = "librespot")]
     {

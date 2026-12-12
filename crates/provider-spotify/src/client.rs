@@ -18,6 +18,21 @@ const MAX_SLEEP_SECS: u64 = 5;
 const BUCKET_CAPACITY: f64 = 8.0;
 const BUCKET_REFILL_PER_SEC: f64 = 4.0;
 
+const MEDIA_IDLE: Duration = Duration::from_secs(30);
+
+/// Audio bodies drain at the listener's pace, so only the connect, the
+/// response head and each single read are bounded.
+pub(crate) fn media_agent(proxy: Option<ureq::Proxy>, idle: Duration) -> Agent {
+    Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(20)))
+        .timeout_per_read(Some(idle))
+        .http_status_as_error(false)
+        .proxy(proxy)
+        .build()
+        .into()
+}
+
 pub(crate) struct Config {
     pub(crate) client_id: Option<String>,
     pub(crate) catalog_id: Option<String>,
@@ -110,6 +125,7 @@ pub(crate) enum Method {
 
 pub(crate) struct WebClient {
     agent: Agent,
+    media: Agent,
     pub(crate) cfg: Config,
     pub(crate) catalog: Option<crate::catalog_auth::CatalogAuth>,
     bucket: Mutex<(f64, Instant)>,
@@ -127,12 +143,14 @@ impl WebClient {
         let agent: Agent = Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(20)))
             .http_status_as_error(false)
-            .proxy(proxy)
+            .proxy(proxy.clone())
             .build()
             .into();
+        let media = media_agent(proxy, MEDIA_IDLE);
         let bypass_bucket = cfg.api_base.starts_with("http://127.0.0.1");
         Ok(Self {
             agent,
+            media,
             catalog: crate::catalog_auth::CatalogAuth::from_config(&cfg),
             cfg,
             bucket: Mutex::new((BUCKET_CAPACITY, Instant::now())),
@@ -142,6 +160,10 @@ impl WebClient {
 
     pub(crate) fn agent(&self) -> &Agent {
         &self.agent
+    }
+
+    pub(crate) fn media_agent(&self) -> &Agent {
+        &self.media
     }
 
     /// `GET {api_base}{path}` with a bearer token.

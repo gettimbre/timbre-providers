@@ -201,7 +201,71 @@ impl AudioHandle for HttpHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::status_to_error;
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    /// Answers each connection with a 206 whose body trickles in 12 pieces
+    /// 250 ms apart.
+    fn trickle_server(body: Vec<u8>, conns: usize) -> Result<String, std::io::Error> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(conns) {
+                let Ok(mut s) = stream else { continue };
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let mut head = [0_u8; 4096];
+                    let _ = s.read(&mut head);
+                    let total = body.len();
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {total}\r\n\
+                         Content-Range: bytes 0-{}/{total}\r\nConnection: close\r\n\r\n",
+                        total - 1
+                    );
+                    for piece in body.chunks(total.div_ceil(12)) {
+                        let _ = s.write_all(piece);
+                        let _ = s.flush();
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                });
+            }
+        });
+        Ok(format!("http://{addr}/t"))
+    }
+
+    fn handle(agent: Agent, url: String, size: u64) -> HttpHandle {
+        HttpHandle {
+            agent,
+            url,
+            token: String::new(),
+            size,
+        }
+    }
+
+    #[test]
+    fn slow_media_body_outlives_the_api_timeout() -> Result<(), std::io::Error> {
+        let body = vec![7_u8; 12_000];
+        let url = trickle_server(body.clone(), 2)?;
+        let api: Agent = Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(1)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut buf = vec![0_u8; body.len()];
+        let size = body.len() as u64;
+        assert!(
+            handle(api, url.clone(), size).read_at(0, &mut buf).is_err(),
+            "the API agent should give up on a 3 s body"
+        );
+        let media = crate::client::media_agent(None, Duration::from_secs(2));
+        let got = handle(media, url, size).read_at(0, &mut buf);
+        assert_eq!(got.map_err(|e| e.message), Ok(body.len()));
+        assert_eq!(buf, body);
+        Ok(())
+    }
 
     #[test]
     fn audio_status_mapping() {
