@@ -1,6 +1,7 @@
 //! Public catalog ops: `search` (with `kinds`), `fetch`, `album`, `artist`.
 
 use crate::client::BcClient;
+use crate::codes::{NOT_FOUND, UPSTREAM_DECODE};
 use crate::model::{Native, art_key, image_id, native_of_url, permalink, wire_id};
 use crate::page::{attr_json, element_text, grid, meta};
 use crate::wire::{PUBLIC, Release, finish, search_hit};
@@ -104,7 +105,7 @@ pub(crate) fn release(c: &BcClient, native: &Native) -> Result<Release, PluginEr
         .ok_or_else(|| PluginError::invalid_request("not a release id"))?;
     let html = c.page(&c.site(sub, &path))?;
     Release::parse(native.clone(), &html).ok_or_else(|| {
-        PluginError::new("upstream.decode", "Bandcamp page has no release data", true)
+        PluginError::new(UPSTREAM_DECODE, "Bandcamp page has no release data", true)
             .with_status(502)
     })
 }
@@ -198,7 +199,7 @@ pub(crate) fn fetch(c: &BcClient, params: &Value) -> Result<Value, PluginError> 
         match fetch_one(c, &native) {
             Ok(Some(item)) => items.push(item),
             Ok(None) => {}
-            Err(e) if e.code == "not_found" => {}
+            Err(e) if e.code == NOT_FOUND => {}
             Err(e) => return Err(e),
         }
     }

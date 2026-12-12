@@ -2,6 +2,10 @@
 
 use crate::catalog::{native_param, release};
 use crate::client::{BcClient, media_status};
+use crate::codes::{
+    FORMAT_MISMATCH, NOT_FOUND, UNAVAILABLE_PREVIEW_ONLY, UNAVAILABLE_REMOVED, UPSTREAM_BODY,
+    UPSTREAM_SHORT_BODY, UPSTREAM_SIZE_UNKNOWN,
+};
 use crate::model::Native;
 use crate::wire::stream_url;
 use serde_json::{Value, json};
@@ -71,7 +75,7 @@ fn track_native(params: &Value) -> Result<Native, PluginError> {
 fn check_variant(v: Option<&str>) -> Result<(), PluginError> {
     match v {
         Some(x) if x != VARIANT => Err(closed(
-            "format.mismatch",
+            FORMAT_MISMATCH,
             &format!("variant `{x}` is not offered"),
         )),
         _ => Ok(()),
@@ -93,18 +97,18 @@ impl Streamer {
 
     fn resolve(&self, c: &BcClient, native: &Native, probe: bool) -> Result<Resolved, PluginError> {
         let r = match release(c, native) {
-            Err(e) if e.code == "not_found" => {
-                return Err(closed("unavailable.removed", "track page is gone"));
+            Err(e) if e.code == NOT_FOUND => {
+                return Err(closed(UNAVAILABLE_REMOVED, "track page is gone"));
             }
             other => other?,
         };
         let t = r
             .find_track()
-            .ok_or_else(|| closed("unavailable.removed", "track is no longer on this release"))?;
+            .ok_or_else(|| closed(UNAVAILABLE_REMOVED, "track is no longer on this release"))?;
         let url = stream_url(t)
             .ok_or_else(|| {
                 closed(
-                    "unavailable.preview_only",
+                    UNAVAILABLE_PREVIEW_ONLY,
                     "the artist has not enabled streaming for this track",
                 )
             })?
@@ -158,7 +162,7 @@ impl Streamer {
         if self.proxied {
             if r.size.is_none() {
                 return Err(PluginError::new(
-                    "upstream.size_unknown",
+                    UPSTREAM_SIZE_UNKNOWN,
                     "stream size unknown",
                     true,
                 ));
@@ -183,9 +187,9 @@ impl Streamer {
             Some(r) => r,
             None => self.resolve(c, &native, true)?,
         };
-        let size = r.size.ok_or_else(|| {
-            PluginError::new("upstream.size_unknown", "stream size unknown", true)
-        })?;
+        let size = r
+            .size
+            .ok_or_else(|| PluginError::new(UPSTREAM_SIZE_UNKNOWN, "stream size unknown", true))?;
         if offset > size {
             return Err(PluginError::invalid_request("offset exceeds track size"));
         }
@@ -202,7 +206,7 @@ impl Streamer {
         if matches!(resp.status().as_u16(), 401 | 403 | 410) {
             let fresh = self.resolve(c, &native, true)?;
             if fresh.size != r.size {
-                return Err(closed("format.mismatch", "stream changed size on refresh"));
+                return Err(closed(FORMAT_MISMATCH, "stream changed size on refresh"));
             }
             r = fresh;
             resp = c.get_range(&r.url, offset, end)?;
@@ -224,11 +228,11 @@ fn pump(
     len: u64,
     mut writer: DataWriter,
 ) -> Result<(), PluginError> {
-    let body_err = |e: &std::io::Error| {
-        PluginError::new("upstream.body", format!("media read error: {e}"), true).with_status(502)
+    let body_err = |_: &std::io::Error| {
+        PluginError::new(UPSTREAM_BODY, "media read failed", true).with_status(502)
     };
     let short =
-        || PluginError::new("upstream.short_body", "media body ended early", true).with_status(502);
+        || PluginError::new(UPSTREAM_SHORT_BODY, "media body ended early", true).with_status(502);
     let mut reader = resp.into_body().into_reader();
     if skip > 0
         && std::io::copy(&mut (&mut reader).take(skip), &mut std::io::sink())

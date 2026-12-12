@@ -4,6 +4,7 @@
 
 use crate::catalog::{native_param, page_args, release};
 use crate::client::BcClient;
+use crate::codes::{AUTH_REQUIRED, AUTH_UNAUTHORIZED};
 use crate::model::{Native, art_key, art_url, native_of_url, permalink, subdomain, wire_id};
 use crate::wire::{ACCOUNT, finish};
 use serde_json::{Map, Value, json};
@@ -51,7 +52,7 @@ impl List {
 
 pub(crate) fn auth_required() -> PluginError {
     PluginError::new(
-        "auth.required",
+        AUTH_REQUIRED,
         "link a Bandcamp account (identity cookie) first",
         false,
     )
@@ -60,7 +61,7 @@ pub(crate) fn auth_required() -> PluginError {
 
 fn unauthorized() -> PluginError {
     PluginError::new(
-        "auth.unauthorized",
+        AUTH_UNAUTHORIZED,
         "Bandcamp rejected the identity cookie; link the account again",
         false,
     )

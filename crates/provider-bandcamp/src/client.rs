@@ -2,6 +2,10 @@
 //! cookie, artist subdomains through a site template, `429 Retry-After`
 //! backoff, closed status mapping and ranged media reads over one egress.
 
+use crate::codes::{
+    AUTH_UNAUTHORIZED, NOT_FOUND, UNAVAILABLE_REMOVED, UPSTREAM_DECODE, UPSTREAM_HTTP,
+    UPSTREAM_MEDIA, UPSTREAM_RATE_LIMITED, UPSTREAM_TRANSPORT, UPSTREAM_URL_EXPIRED,
+};
 use serde_json::Value;
 use std::time::Duration;
 use timbre_provider_sdk::PluginError;
@@ -49,27 +53,32 @@ impl Config {
 pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
     match status {
         401 | 403 => PluginError::new(
-            "auth.unauthorized",
+            AUTH_UNAUTHORIZED,
             "Bandcamp rejected the identity cookie; link the account again",
             false,
         )
         .with_status(401),
         404 | 410 => {
-            PluginError::new("not_found", "Bandcamp has no such page", false).with_status(404)
+            PluginError::new(NOT_FOUND, "Bandcamp has no such page", false).with_status(404)
         }
         429 => PluginError::new(
-            "upstream.rate_limited",
+            UPSTREAM_RATE_LIMITED,
             format!("rate limited; retry after {}s", retry_after.unwrap_or(60)),
             true,
         )
         .with_status(429),
-        s => PluginError::new("upstream.http", format!("Bandcamp returned {s}"), s >= 500)
+        s => PluginError::new(UPSTREAM_HTTP, format!("Bandcamp returned {s}"), s >= 500)
             .with_status(502),
     }
 }
 
-pub(crate) fn transport(err: &ureq::Error) -> PluginError {
-    PluginError::new("upstream.transport", format!("HTTP error: {err}"), true).with_status(502)
+/// A refusal of an anonymous request is a bot or edge check, not about any account.
+fn blocked(status: u16) -> PluginError {
+    PluginError::new(UPSTREAM_HTTP, format!("Bandcamp returned {status}"), true).with_status(502)
+}
+
+pub(crate) fn transport(_err: &ureq::Error) -> PluginError {
+    PluginError::new(UPSTREAM_TRANSPORT, "Bandcamp could not be reached", true).with_status(502)
 }
 
 fn retry_after(resp: &Response<Body>) -> Option<u64> {
@@ -82,10 +91,10 @@ fn retry_after(resp: &Response<Body>) -> Option<u64> {
 pub(crate) fn media_status(status: u16) -> PluginError {
     match status {
         401 | 403 | 410 => {
-            PluginError::new("upstream.url_expired", "stream URL expired", true).with_status(410)
+            PluginError::new(UPSTREAM_URL_EXPIRED, "stream URL expired", true).with_status(410)
         }
-        404 => PluginError::new("unavailable.removed", "stream is gone", false).with_status(409),
-        s => PluginError::new("upstream.media", format!("media host returned {s}"), true)
+        404 => PluginError::new(UNAVAILABLE_REMOVED, "stream is gone", false).with_status(409),
+        s => PluginError::new(UPSTREAM_MEDIA, format!("media host returned {s}"), true)
             .with_status(502),
     }
 }
@@ -166,6 +175,9 @@ impl BcClient {
                 }
                 return Err(status_error(429, wait));
             }
+            if cookie.is_none() && matches!(status, 401 | 403) {
+                return Err(blocked(status));
+            }
             if !(200..300).contains(&status) {
                 return Err(status_error(status, None));
             }
@@ -186,7 +198,7 @@ impl BcClient {
     ) -> Result<Value, PluginError> {
         let text = self.send(&format!("{}{path}", self.cfg.base), body, cookie)?;
         serde_json::from_str(&text).map_err(|_| {
-            PluginError::new("upstream.decode", "Bandcamp returned non-JSON", true).with_status(502)
+            PluginError::new(UPSTREAM_DECODE, "Bandcamp returned non-JSON", true).with_status(502)
         })
     }
 
@@ -273,5 +285,15 @@ mod tests {
         assert_eq!(body.len(), 40);
         assert!(c.page(&format!("{base}/page")).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn anonymous_refusal_is_not_an_account_error() {
+        let e = blocked(403);
+        assert_eq!(
+            (e.code.as_str(), e.status, e.retryable),
+            (UPSTREAM_HTTP, 502, true)
+        );
+        assert_eq!(status_error(403, None).code, AUTH_UNAUTHORIZED);
     }
 }

@@ -7,6 +7,7 @@
 mod cap;
 mod catalog;
 mod client;
+mod codes;
 mod library;
 mod model;
 mod page;
