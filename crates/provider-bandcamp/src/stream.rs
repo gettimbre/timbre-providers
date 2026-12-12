@@ -7,13 +7,14 @@ use crate::wire::stream_url;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read as _;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use timbre_provider_sdk::{DataWriter, PluginError, ResponseOutcome};
 
 const CHUNK: usize = 64 * 1024;
 const DEFAULT_TTL_MS: u64 = 10 * 60 * 1000;
 const MAX_TTL_MS: u64 = 6 * 3600 * 1000;
+const CACHE_CAP: usize = 512;
 pub(crate) const VARIANT: &str = "mp3-128";
 
 #[derive(Clone, Debug)]
@@ -22,6 +23,7 @@ struct Resolved {
     duration_ms: Option<u64>,
     size: Option<u64>,
     expires_at_ms: u64,
+    stored_at_ms: u64,
 }
 
 fn now_ms() -> u64 {
@@ -105,19 +107,27 @@ impl Streamer {
                 .and_then(|d| crate::model::whole(d * 1000.0)),
             size,
             expires_at_ms: url_expiry_ms(&url, now),
+            stored_at_ms: now,
             url,
         };
-        if let Ok(mut cache) = self.cache.lock() {
-            if cache.len() > 512 {
-                cache.retain(|_, v| v.expires_at_ms > now);
-            }
-            cache.insert(native.encode(), res.clone());
-        }
+        self.remember(native.encode(), res.clone(), now);
         Ok(res)
     }
 
+    fn remember(&self, key: String, res: Resolved, now: u64) {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::cap::make_room(
+            &mut cache,
+            &key,
+            CACHE_CAP,
+            |v| v.expires_at_ms <= now,
+            |v| v.stored_at_ms,
+        );
+        cache.insert(key, res);
+    }
+
     fn cached(&self, key: &str) -> Option<Resolved> {
-        let cache = self.cache.lock().ok()?;
+        let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         cache
             .get(key)
             .filter(|r| r.expires_at_ms > now_ms() + 60_000 && r.size.is_some())
@@ -260,5 +270,26 @@ mod tests {
             check_variant(Some("flac")).map_err(|e| e.code),
             Err("format.mismatch".to_owned())
         );
+    }
+
+    #[test]
+    fn stream_cache_is_capped() {
+        let s = Streamer::new(true);
+        let now = 1_700_000_000_000;
+        let entry = |i: u64, expires: u64| Resolved {
+            url: format!("https://t4.bcbits.com/stream/{i}"),
+            duration_ms: None,
+            size: Some(1),
+            expires_at_ms: expires,
+            stored_at_ms: i,
+        };
+        s.remember("stale".into(), entry(1000, now - 1), now);
+        for i in 0..CACHE_CAP as u64 * 2 {
+            s.remember(format!("t{i}"), entry(i, now + DEFAULT_TTL_MS), now);
+        }
+        let cache = s.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(cache.len(), CACHE_CAP);
+        assert!(!cache.contains_key("stale") && !cache.contains_key("t0"));
+        assert!(cache.contains_key(&format!("t{}", CACHE_CAP as u64 * 2 - 1)));
     }
 }

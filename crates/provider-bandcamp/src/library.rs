@@ -8,11 +8,12 @@ use crate::model::{Native, art_key, art_url, native_of_url, permalink, subdomain
 use crate::wire::{ACCOUNT, finish};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use timbre_provider_sdk::PluginError;
 
 const MAX_WALK: u64 = 500;
+const CURSOR_CAP: usize = 512;
 const DOWNLOAD_FORMATS: [&str; 8] = [
     "mp3-v0",
     "mp3-320",
@@ -68,11 +69,13 @@ pub(crate) struct Fan {
     pub(crate) name: Option<String>,
 }
 
+type CursorKey = (u64, List, u64);
+
 /// `cookie -> fan`, plus token cursors keyed by `(fan, list, offset)`.
 #[derive(Default)]
 pub(crate) struct Library {
     fans: Mutex<HashMap<String, u64>>,
-    cursors: Mutex<HashMap<(u64, List, u64), String>>,
+    cursors: Mutex<HashMap<CursorKey, (String, u64)>>,
 }
 
 impl Library {
@@ -124,8 +127,9 @@ impl Library {
         let (mut pos, mut token) = match self
             .cursors
             .lock()
-            .ok()
-            .and_then(|m| m.get(&(fan, list, offset)).cloned())
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(fan, list, offset))
+            .map(|(t, _)| t.clone())
         {
             Some(t) => (offset, t),
             None if offset > MAX_WALK => {
@@ -186,13 +190,16 @@ impl Library {
             }
         }
         let has_more = more || leftover;
-        if has_more && let Ok(mut m) = self.cursors.lock() {
-            if m.len() > 2048 {
-                m.clear();
-            }
-            m.insert((fan, list, offset + items.len() as u64), last_token);
+        if has_more {
+            self.remember_cursor((fan, list, offset + items.len() as u64), last_token, now);
         }
         Ok(json!({ "items": items, "has_more": has_more }))
+    }
+
+    fn remember_cursor(&self, key: CursorKey, token: String, now: u64) {
+        let mut m = self.cursors.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::cap::make_room(&mut m, &key, CURSOR_CAP, |_| false, |v| v.1);
+        m.insert(key, (token, now));
     }
 
     pub(crate) fn collections(
@@ -359,4 +366,21 @@ fn to_item(e: &Value, list: List, links: Option<&Map<String, Value>>) -> Option<
         })));
     }
     Some(finish(Value::Object(m)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_cache_is_capped() {
+        let lib = Library::default();
+        for i in 0..CURSOR_CAP as u64 + 10 {
+            lib.remember_cursor((7, List::Wishlist, i), format!("tok{i}"), i);
+        }
+        let m = lib.cursors.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(m.len(), CURSOR_CAP);
+        assert!(!m.contains_key(&(7, List::Wishlist, 0)));
+        assert!(m.contains_key(&(7, List::Wishlist, CURSOR_CAP as u64 + 9)));
+    }
 }

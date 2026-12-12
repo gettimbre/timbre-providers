@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod cap;
 mod catalog;
 mod client;
 mod library;
