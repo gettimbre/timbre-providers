@@ -1,6 +1,7 @@
 //! Credential blob, transparent access-token refresh, and `CredentialsUpdated`
 //! publication honouring the host's CAS answer.
 
+use crate::bounded::{MAX_ACCOUNTS, make_room};
 use crate::client::TokenResponse;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -124,6 +125,14 @@ impl TokenManager {
         let accepted = sink.publish(&acct.id, next_gen, next.encode()?)?;
         let mut cache = self.lock();
         if accepted {
+            let now = now_ms();
+            make_room(
+                &mut cache,
+                &acct.id,
+                MAX_ACCOUNTS,
+                |(_, c)| !c.fresh(now),
+                |(_, c)| c.expires_at_ms,
+            );
             cache.insert(acct.id.clone(), (next_gen, next.clone()));
         } else {
             // The host holds a newer generation; the next request carries it.

@@ -3,6 +3,7 @@
 
 use crate::api::Authed;
 use crate::audio::{AudioSource, SlicedReader};
+use crate::bounded::{MAX_ACCOUNTS, make_room};
 use crate::model::{Native, Track};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -25,9 +26,12 @@ struct Refusal {
     error: PluginError,
 }
 
+/// Account id, track id, opened at, reader.
+type OpenFile = (String, String, Instant, Arc<SlicedReader>);
+
 pub(crate) struct Streamer {
     pub(crate) source: Box<dyn AudioSource>,
-    open: Mutex<VecDeque<(String, Instant, Arc<SlicedReader>)>>,
+    open: Mutex<VecDeque<OpenFile>>,
     refused: Mutex<HashMap<String, Refusal>>,
 }
 
@@ -123,7 +127,16 @@ impl Streamer {
         if let Err(e) = &opened
             && e.code == REFUSED
         {
-            self.refusals().insert(
+            let mut refused = self.refusals();
+            let now = Instant::now();
+            make_room(
+                &mut refused,
+                &api.acct.id,
+                MAX_ACCOUNTS,
+                |r| r.until <= now,
+                |r| r.until,
+            );
+            refused.insert(
                 api.acct.id.clone(),
                 Refusal {
                     token,
@@ -135,16 +148,18 @@ impl Streamer {
         opened.map_err(log_upstream)
     }
 
-    fn cached_reader(&self, id: &str) -> Option<Arc<SlicedReader>> {
+    /// Handles hold one account's decrypted audio, so only that account
+    /// gets them back.
+    fn cached_reader(&self, account: &str, id: &str) -> Option<Arc<SlicedReader>> {
         let mut open = self.lock();
-        open.retain(|(_, at, _)| at.elapsed() < OPEN_TTL);
+        open.retain(|(_, _, at, _)| at.elapsed() < OPEN_TTL);
         open.iter()
-            .find(|(t, _, _)| t == id)
-            .map(|(_, _, r)| Arc::clone(r))
+            .find(|(a, t, _, _)| a == account && t == id)
+            .map(|(_, _, _, r)| Arc::clone(r))
     }
 
     fn reader(&self, api: &Authed<'_>, id: &str) -> Result<Arc<SlicedReader>, PluginError> {
-        if let Some(r) = self.cached_reader(id) {
+        if let Some(r) = self.cached_reader(&api.acct.id, id) {
             return Ok(r);
         }
         self.known_refusal(api)?;
@@ -154,13 +169,18 @@ impl Streamer {
         if open.len() >= OPEN_FILES {
             open.pop_front();
         }
-        open.push_back((id.to_owned(), Instant::now(), Arc::clone(&reader)));
+        open.push_back((
+            api.acct.id.clone(),
+            id.to_owned(),
+            Instant::now(),
+            Arc::clone(&reader),
+        ));
         Ok(reader)
     }
 
     pub(crate) fn locate(&self, api: &Authed<'_>, params: &Value) -> Result<Value, PluginError> {
         let id = track_id(params)?;
-        if self.cached_reader(&id).is_none() {
+        if self.cached_reader(&api.acct.id, &id).is_none() {
             self.known_refusal(api)?;
         }
         let track = match api.get::<Track>(
@@ -242,17 +262,150 @@ impl Streamer {
         }))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(String, Instant, Arc<SlicedReader>)>> {
-        self.open
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, VecDeque<OpenFile>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::AudioHandle;
+    use crate::client::{Config, WebClient};
     use crate::model::Restrictions;
+    use crate::token::{Credential, CredentialSink, TokenManager, now_ms};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use timbre_provider_sdk::AccountContext;
+
+    struct Ogg;
+    impl AudioHandle for Ogg {
+        fn file_size(&self) -> u64 {
+            1_000
+        }
+        fn format_id(&self) -> &'static str {
+            "ogg_vorbis_320"
+        }
+        fn bitrate_kbps(&self) -> u32 {
+            320
+        }
+        fn read_at(&self, pos: u64, buf: &mut [u8]) -> Result<usize, PluginError> {
+            let mut data = vec![0_u8; 1_000];
+            if let Some(p) = data.get_mut(167..171) {
+                p.copy_from_slice(b"OggS");
+            }
+            let src = data
+                .get(usize::try_from(pos).unwrap_or(usize::MAX)..)
+                .unwrap_or_default();
+            let n = src.len().min(buf.len());
+            buf.get_mut(..n)
+                .unwrap_or_default()
+                .copy_from_slice(src.get(..n).unwrap_or_default());
+            Ok(n)
+        }
+    }
+
+    /// Serves `sp-a` and refuses every other account.
+    #[derive(Default)]
+    struct OnlyA {
+        opens: Arc<AtomicUsize>,
+    }
+    impl AudioSource for OnlyA {
+        fn open(
+            &self,
+            account_id: &str,
+            _token: &str,
+            _track: &str,
+        ) -> Result<Arc<dyn AudioHandle>, PluginError> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            if account_id == "sp-a" {
+                Ok(Arc::new(Ogg))
+            } else {
+                Err(unavailable(REFUSED, "refused", 409))
+            }
+        }
+        fn user_id(&self, _token: &str) -> Result<String, PluginError> {
+            Err(PluginError::internal("unused"))
+        }
+        fn track_meta(&self, _: &str, _: &str, _: &str) -> Result<Track, PluginError> {
+            Err(PluginError::internal("unused"))
+        }
+    }
+
+    struct NoSink;
+    impl CredentialSink for NoSink {
+        fn publish(&self, _: &str, _: u64, _: String) -> Result<bool, PluginError> {
+            Ok(true)
+        }
+    }
+
+    fn web() -> Result<WebClient, PluginError> {
+        WebClient::new(Config {
+            client_id: Some("cid".into()),
+            catalog_id: None,
+            catalog_secret: None,
+            api_base: "http://127.0.0.1:9".into(),
+            accounts_base: "http://127.0.0.1:9".into(),
+            audio_base: None,
+            proxy_url: None,
+        })
+        .map_err(PluginError::internal)
+    }
+
+    fn account(id: &str) -> Result<AccountContext, PluginError> {
+        let cred = Credential {
+            access_token: format!("at-{id}"),
+            refresh_token: "rt".into(),
+            expires_at_ms: now_ms() + 3_600_000,
+            scope: None,
+        };
+        Ok(AccountContext {
+            id: id.into(),
+            version: 1,
+            credential: cred.encode()?,
+        })
+    }
+
+    #[test]
+    fn another_account_never_gets_an_open_handle() -> Result<(), PluginError> {
+        let (web, tokens) = (web()?, TokenManager::default());
+        let source = OnlyA::default();
+        let opens = Arc::clone(&source.opens);
+        let streamer = Streamer::new(Box::new(source));
+        let (a, b) = (account("sp-a")?, account("sp-b")?);
+        let authed = |acct| Authed {
+            web: &web,
+            tokens: &tokens,
+            acct,
+            sink: &NoSink,
+        };
+        streamer.reader(&authed(&a), "track1")?;
+        streamer.reader(&authed(&a), "track1")?;
+        let err = streamer.reader(&authed(&b), "track1").err();
+        assert_eq!(err.map(|e| e.code), Some(REFUSED.to_owned()));
+        // The second B call is answered by B's stored refusal.
+        assert!(streamer.reader(&authed(&b), "track1").is_err());
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+        assert_eq!(streamer.lock().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn refusals_are_capped() -> Result<(), PluginError> {
+        let (web, tokens) = (web()?, TokenManager::default());
+        let streamer = Streamer::new(Box::new(OnlyA::default()));
+        for i in 0..MAX_ACCOUNTS + 5 {
+            let b = account(&format!("sp-b{i}"))?;
+            let api = Authed {
+                web: &web,
+                tokens: &tokens,
+                acct: &b,
+                sink: &NoSink,
+            };
+            assert!(streamer.reader(&api, "t").is_err());
+        }
+        assert_eq!(streamer.refusals().len(), MAX_ACCOUNTS);
+        Ok(())
+    }
 
     fn t(playable: Option<bool>, reason: Option<&str>) -> Track {
         Track {

@@ -5,6 +5,7 @@
 
 mod api;
 mod audio;
+mod bounded;
 mod callback;
 mod catalog;
 mod catalog_auth;

@@ -5,6 +5,7 @@
 //! files, never whole-track buffers.
 
 use super::{AudioHandle, AudioSource};
+use crate::bounded::{MAX_ACCOUNTS, make_room};
 use librespot_audio::{AudioDecrypt, AudioFile};
 use librespot_core::authentication::Credentials;
 use librespot_core::error::ErrorKind;
@@ -15,6 +16,7 @@ use librespot_metadata::availability::UnavailabilityReason;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use timbre_provider_sdk::PluginError;
 use tokio::runtime::Runtime;
 
@@ -28,7 +30,7 @@ pub(crate) struct LibrespotSource {
     rt: Runtime,
     client_id: String,
     proxy: Option<url::Url>,
-    sessions: Mutex<HashMap<String, Session>>,
+    sessions: Mutex<HashMap<String, (Session, Instant)>>,
 }
 
 struct LibrespotHandle {
@@ -64,13 +66,13 @@ impl LibrespotSource {
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(s) = sessions.get(account_id)
+        if let Some((s, _)) = sessions.get(account_id)
             && !s.is_invalid()
         {
             return Ok(s.clone());
         }
         let session = self.connect(token)?;
-        sessions.insert(account_id.to_owned(), session.clone());
+        keep(&mut sessions, account_id.to_owned(), session.clone());
         Ok(session)
     }
 
@@ -192,10 +194,14 @@ impl AudioSource for LibrespotSource {
             )
             .with_status(502));
         }
-        self.sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(format!("sp-{user}"), session);
+        keep(
+            &mut self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            format!("sp-{user}"),
+            session,
+        );
         Ok(user)
     }
 }
@@ -238,6 +244,17 @@ impl AudioHandle for LibrespotHandle {
         }
         Ok(filled)
     }
+}
+
+fn keep(sessions: &mut HashMap<String, (Session, Instant)>, account: String, session: Session) {
+    make_room(
+        sessions,
+        &account,
+        MAX_ACCOUNTS,
+        |(s, _)| s.is_invalid(),
+        |(_, at)| *at,
+    );
+    sessions.insert(account, (session, Instant::now()));
 }
 
 fn log(line: &str) {
