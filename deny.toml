@@ -1,0 +1,51 @@
+# Gates every crate in the tree by advisories, licenses, bans and sources.
+# Most of the exceptions below enter only through librespot 0.8 (provider-spotify);
+# revisit them whenever librespot is bumped.
+
+[graph]
+all-features = true
+
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa via librespot-core 0.8, no fixed release" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile via hyper-proxy2 in librespot-core 0.8" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono via oauth2 in librespot-oauth 0.8" },
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.38 pinned by librespot-core 0.8" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.38 pinned by librespot-core 0.8" },
+    { id = "RUSTSEC-2026-0346", reason = "rustls 0.22 via hyper-proxy2 in librespot-core 0.8" },
+    { id = "RUSTSEC-2026-0349", reason = "rustls 0.22 via hyper-proxy2 in librespot-core 0.8" },
+    { id = "RUSTSEC-2026-0049", reason = "rustls-webpki 0.102 via hyper-proxy2 in librespot-core 0.8" },
+    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.102 via hyper-proxy2 in librespot-core 0.8" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.102 via hyper-proxy2 in librespot-core 0.8" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.102 via hyper-proxy2 in librespot-core 0.8" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.102 via hyper-proxy2 in librespot-core 0.8" },
+]
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "ISC", "Zlib", "BSD-3-Clause"]
+exceptions = [
+    { crate = "priority-queue", allow = ["MPL-2.0"] },
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
+
+# webpki 0.22 has no license field; its LICENSE is the ISC-style text.
+[[licenses.clarify]]
+crate = "webpki"
+expression = "ISC"
+license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
+
+# Covers the workspace crates and timbre-provider-sdk (publish = false).
+[licenses.private]
+ignore = true
+
+[bans]
+# librespot brings a second generation of rustls, hyper-rustls, rand and the
+# windows crates; a skip list for it would be longer than the rest of this file.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/lunateque/timbre.git"]
