@@ -4,6 +4,7 @@
 use crate::auth::Session;
 use crate::catalog::{Api, fetch, search};
 use crate::client::{Config, WebClient, logged_in};
+use crate::codes;
 use crate::discovery;
 use crate::library::{LibraryCache, collection_items, collections};
 use crate::model::{PROVIDER_ID, art_url};
@@ -56,7 +57,7 @@ impl YtmProvider {
         let session = match req.account.as_ref().map(|a| a.credential.trim()) {
             Some(c) if !c.is_empty() => Some(Session::parse(c).map_err(|_| {
                 PluginError::new(
-                    "auth.unauthorized",
+                    codes::AUTH_UNAUTHORIZED,
                     "stored YouTube Music cookies are unusable; re-link",
                     false,
                 )
@@ -104,7 +105,7 @@ impl YtmProvider {
         let header = find(&menu, "activeAccountHeaderRenderer");
         if header.is_none() || logged_in(&menu) == Some(false) {
             return Err(PluginError::new(
-                "auth.unauthorized",
+                codes::AUTH_UNAUTHORIZED,
                 "YouTube Music did not accept these cookies as a signed-in session",
                 false,
             )

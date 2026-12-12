@@ -2,6 +2,7 @@
 
 use crate::auth::Session;
 use crate::client::{Client, WebClient, logged_in};
+use crate::codes;
 use crate::discovery::watch;
 use crate::header::{Header, header};
 use crate::model::{LIKED_ID, Native, is_catalog_playlist};
@@ -22,7 +23,7 @@ pub(crate) struct Api<'a> {
 
 pub(crate) fn auth_required(what: &str) -> PluginError {
     PluginError::new(
-        "auth.required",
+        codes::AUTH_REQUIRED,
         format!("link YouTube Music browser cookies to {what}"),
         false,
     )
@@ -52,7 +53,7 @@ impl Api<'_> {
         )?;
         if self.session.is_some() && logged_in(&resp) == Some(false) {
             return Err(PluginError::new(
-                "auth.unauthorized",
+                codes::AUTH_UNAUTHORIZED,
                 "YouTube Music treated the linked cookies as signed out; re-link them",
                 false,
             )

@@ -3,6 +3,7 @@
 //! media reads through the same egress proxy.
 
 use crate::auth::Session;
+use crate::codes;
 use serde_json::{Value, json};
 use std::time::Duration;
 use timbre_provider_sdk::PluginError;
@@ -81,34 +82,43 @@ pub(crate) struct WebClient {
 pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
     match status {
         401 => PluginError::new(
-            "auth.unauthorized",
+            codes::AUTH_UNAUTHORIZED,
             "YouTube Music rejected the session; re-link fresh cookies",
             false,
         )
         .with_status(401),
         // Bot checks and region or attestation refusals also answer 403.
         403 => PluginError::new(
-            "upstream.forbidden",
+            codes::UPSTREAM_FORBIDDEN,
             "YouTube Music refused the request (403); the linked session may still be valid",
             true,
         )
         .with_status(403),
-        404 => PluginError::new("not_found", "YouTube Music has no such entity", false)
+        404 => PluginError::new(codes::NOT_FOUND, "YouTube Music has no such entity", false)
             .with_status(404),
         429 => PluginError::new(
-            "upstream.rate_limited",
+            codes::UPSTREAM_RATE_LIMITED,
             format!("rate limited; retry after {}s", retry_after.unwrap_or(60)),
             true,
         )
         .with_status(429),
         400 => PluginError::invalid_request("InnerTube rejected the request").with_status(400),
-        s => PluginError::new("upstream.http", format!("InnerTube returned {s}"), s >= 500)
-            .with_status(502),
+        s => PluginError::new(
+            codes::UPSTREAM_HTTP,
+            format!("InnerTube returned {s}"),
+            s >= 500,
+        )
+        .with_status(502),
     }
 }
 
-fn transport(err: &ureq::Error) -> PluginError {
-    PluginError::new("upstream.transport", format!("HTTP error: {err}"), true).with_status(502)
+fn transport(_err: &ureq::Error) -> PluginError {
+    PluginError::new(
+        codes::UPSTREAM_TRANSPORT,
+        "could not reach YouTube Music",
+        true,
+    )
+    .with_status(502)
 }
 
 /// Cookies and `SAPISIDHASH` only go to `YouTube` hosts or a loopback mock.
@@ -137,7 +147,7 @@ impl WebClient {
     fn with_api_timeout(cfg: Config, api_timeout: Duration) -> Result<Self, String> {
         let proxy = match cfg.proxy.as_deref() {
             Some(p) => {
-                Some(ureq::Proxy::new(p).map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?)
+                Some(ureq::Proxy::new(p).map_err(|_| "invalid TIMBRE_PROXY_URL".to_owned())?)
             }
             None => None,
         };
@@ -207,7 +217,7 @@ impl WebClient {
         }
         if client == Client::WebRemix && session.is_some() && !auth_origin(&url) {
             return Err(PluginError::new(
-                "config.auth_origin",
+                codes::CONFIG_AUTH_ORIGIN,
                 "refusing to send YouTube Music cookies outside youtube.com",
                 false,
             )
@@ -264,7 +274,7 @@ impl WebClient {
                 .read_to_string()
                 .map_err(|e| transport(&e))?;
             return serde_json::from_str(&text).map_err(|_| {
-                PluginError::new("upstream.decode", "InnerTube returned non-JSON", true)
+                PluginError::new(codes::UPSTREAM_DECODE, "InnerTube returned non-JSON", true)
                     .with_status(502)
             });
         }
@@ -310,13 +320,20 @@ impl WebClient {
 
 pub(crate) fn media_status(status: u16) -> PluginError {
     match status {
-        403 | 410 => {
-            PluginError::new("upstream.url_expired", "stream URL expired", true).with_status(410)
-        }
-        451 => PluginError::new("unavailable.geo", "stream blocked in this region", false)
-            .with_status(451),
-        s => PluginError::new("upstream.media", format!("media host returned {s}"), true)
-            .with_status(502),
+        403 | 410 => PluginError::new(codes::UPSTREAM_URL_EXPIRED, "stream URL expired", true)
+            .with_status(410),
+        451 => PluginError::new(
+            codes::UNAVAILABLE_GEO,
+            "stream blocked in this region",
+            false,
+        )
+        .with_status(451),
+        s => PluginError::new(
+            codes::UPSTREAM_MEDIA,
+            format!("media host returned {s}"),
+            true,
+        )
+        .with_status(502),
     }
 }
 

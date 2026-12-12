@@ -5,6 +5,7 @@
 
 use crate::cache::Capped;
 use crate::client::{WebClient, media_status};
+use crate::codes;
 use crate::model::Native;
 use crate::player::{Format, Playability, choose, formats, playability, request};
 use crate::ytdlp::YtDlp;
@@ -191,7 +192,7 @@ impl Streamer {
             Some(y) => y.resolve(id, pin),
             None => Err(original.unwrap_or_else(|| {
                 PluginError::new(
-                    "upstream.cipher",
+                    codes::UPSTREAM_CIPHER,
                     "only signature-ciphered formats are offered; install yt-dlp or set TIMBRE_YTDLP_BIN",
                     true,
                 )
@@ -221,7 +222,7 @@ impl Streamer {
         m.insert("duration_ms".into(), json!(f.duration_ms));
         if self.proxied {
             let size = r.size.ok_or_else(|| {
-                PluginError::new("upstream.size_unknown", "stream size unknown", true)
+                PluginError::new(codes::UPSTREAM_SIZE_UNKNOWN, "stream size unknown", true)
                     .with_status(502)
             })?;
             m.insert("size".into(), json!(size));
@@ -256,7 +257,7 @@ impl Streamer {
             None => self.resolve_format(web, account, &id, want)?,
         };
         let size = r.size.ok_or_else(|| {
-            PluginError::new("upstream.size_unknown", "stream size unknown", true)
+            PluginError::new(codes::UPSTREAM_SIZE_UNKNOWN, "stream size unknown", true)
         })?;
         if offset > size {
             return Err(PluginError::invalid_request("offset exceeds track size"));
@@ -276,7 +277,7 @@ impl Streamer {
             let fresh = self.resolve_format(web, account, &id, Some(&r.format.format_id()))?;
             if fresh.size != r.size {
                 return Err(PluginError::new(
-                    "format.mismatch",
+                    codes::FORMAT_MISMATCH,
                     "stream changed size on refresh",
                     false,
                 )
@@ -305,7 +306,7 @@ impl Streamer {
         let r = self.resolve(web, account, id, want, &[])?;
         match want {
             Some(f) if f != r.format.format_id() => Err(PluginError::new(
-                "format.mismatch",
+                codes::FORMAT_MISMATCH,
                 format!("format `{f}` is no longer offered"),
                 false,
             )
@@ -321,11 +322,13 @@ fn pump(
     len: u64,
     mut writer: DataWriter,
 ) -> Result<(), PluginError> {
-    let body_err = |e: &std::io::Error| {
-        PluginError::new("upstream.body", format!("media read error: {e}"), true).with_status(502)
+    let body_err = |_: &std::io::Error| {
+        PluginError::new(codes::UPSTREAM_BODY, "media read failed", true).with_status(502)
     };
-    let short =
-        || PluginError::new("upstream.short_body", "media body ended early", true).with_status(502);
+    let short = || {
+        PluginError::new(codes::UPSTREAM_SHORT_BODY, "media body ended early", true)
+            .with_status(502)
+    };
     let mut reader = resp.into_body().into_reader();
     if skip > 0
         && std::io::copy(&mut (&mut reader).take(skip), &mut std::io::sink())

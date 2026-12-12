@@ -8,6 +8,7 @@ mod auth;
 mod cache;
 mod catalog;
 mod client;
+mod codes;
 mod discovery;
 mod header;
 mod library;

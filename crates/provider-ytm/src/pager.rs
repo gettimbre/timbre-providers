@@ -3,6 +3,7 @@
 //! sequential pages cost one request each.
 
 use crate::cache::Capped;
+use crate::codes;
 use crate::parse::{Item, continuation, items};
 use serde_json::Value;
 use std::sync::{Mutex, PoisonError};
@@ -89,9 +90,11 @@ impl Pager {
             token = Some(next);
             skip = 0;
         }
-        Err(
-            PluginError::new("upstream.cursor_loop", "continuation chain too long", true)
-                .with_status(502),
+        Err(PluginError::new(
+            codes::UPSTREAM_CURSOR_LOOP,
+            "continuation chain too long",
+            true,
         )
+        .with_status(502))
     }
 }

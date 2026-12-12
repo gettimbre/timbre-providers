@@ -3,6 +3,7 @@
 //! `timbre_provider_sdk::spawn`, so it lives inside the plugin's kill-on-close
 //! job (Windows) or dies with the spawning thread (`PR_SET_PDEATHSIG`).
 
+use crate::codes;
 use crate::player::{Format, unavailable};
 use serde_json::Value;
 use std::io::Read;
@@ -140,11 +141,11 @@ impl YtDlp {
             return Err(classify_stderr(&stderr));
         }
         let v: Value = serde_json::from_slice(&stdout).map_err(|_| {
-            PluginError::new("upstream.ytdlp", "yt-dlp printed no JSON", true).with_status(502)
+            PluginError::new(codes::UPSTREAM_YTDLP, "yt-dlp printed no JSON", true).with_status(502)
         })?;
         parse_output(&v).ok_or_else(|| {
             unavailable(
-                "unavailable.removed",
+                codes::UNAVAILABLE_REMOVED,
                 "yt-dlp found no audio-only format",
                 409,
             )
@@ -179,9 +180,8 @@ fn drain_bounded(mut r: impl Read, cap: u64) -> Vec<u8> {
 }
 
 fn run(cmd: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>, String), PluginError> {
-    let spawn_err = |e: std::io::Error| {
-        PluginError::new("upstream.ytdlp", format!("cannot start yt-dlp: {e}"), true)
-            .with_status(502)
+    let spawn_err = |_: std::io::Error| {
+        PluginError::new(codes::UPSTREAM_YTDLP, "cannot start yt-dlp", true).with_status(502)
     };
     let mut child = timbre_provider_sdk::spawn(cmd).map_err(spawn_err)?;
     let drain =
@@ -199,10 +199,12 @@ fn run(cmd: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>, String), 
                 for h in [out, err].into_iter().flatten() {
                     let _ = h.join();
                 }
-                return Err(
-                    PluginError::new("upstream.ytdlp_timeout", "yt-dlp timed out", true)
-                        .with_status(504),
-                );
+                return Err(PluginError::new(
+                    codes::UPSTREAM_YTDLP_TIMEOUT,
+                    "yt-dlp timed out",
+                    true,
+                )
+                .with_status(504));
             }
         }
     };
@@ -219,32 +221,36 @@ pub(crate) fn classify_stderr(stderr: &str) -> PluginError {
     let s = stderr.to_ascii_lowercase();
     if s.contains("country") || s.contains("geo") {
         unavailable(
-            "unavailable.geo",
+            codes::UNAVAILABLE_GEO,
             "video is not available in this region",
             451,
         )
     } else if s.contains("premium") || s.contains("members-only") || s.contains("join this channel")
     {
         unavailable(
-            "unavailable.preview_only",
+            codes::UNAVAILABLE_PREVIEW_ONLY,
             "video needs Premium or a membership",
             409,
         )
     } else if s.contains("sign in") || s.contains("age") || s.contains("cookies") {
         unavailable(
-            "auth.required",
+            codes::AUTH_REQUIRED,
             "video needs a signed-in account (age or bot check)",
             401,
         )
     } else if s.contains("unavailable") || s.contains("removed") || s.contains("private video") {
         unavailable(
-            "unavailable.removed",
+            codes::UNAVAILABLE_REMOVED,
             "video is unavailable or was removed",
             409,
         )
     } else {
-        PluginError::new("upstream.ytdlp", "yt-dlp failed to resolve the video", true)
-            .with_status(502)
+        PluginError::new(
+            codes::UPSTREAM_YTDLP,
+            "yt-dlp failed to resolve the video",
+            true,
+        )
+        .with_status(502)
     }
 }
 

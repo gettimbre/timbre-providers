@@ -2,6 +2,7 @@
 //! codes and audio format choice (`WebM` Opus first, M4A AAC fallback).
 
 use crate::client::{Client, WebClient};
+use crate::codes;
 use serde_json::{Value, json};
 use timbre_provider_sdk::PluginError;
 
@@ -78,18 +79,18 @@ pub(crate) fn playability(resp: &Value) -> Playability {
     match status {
         "OK" => Playability::Ok,
         _ if r.contains("country") || r.contains("region") => {
-            Playability::Final(unavailable("unavailable.geo", "video is not available in this region", 451))
+            Playability::Final(unavailable(codes::UNAVAILABLE_GEO, "video is not available in this region", 451))
         }
         _ if r.contains("premium") || r.contains("members") || r.contains("join this channel") => {
             Playability::Final(unavailable(
-                "unavailable.preview_only",
+                codes::UNAVAILABLE_PREVIEW_ONLY,
                 "video requires a YouTube Music Premium or channel membership",
                 409,
             ))
         }
         "LOGIN_REQUIRED" if r.contains("bot") => Playability::Blocked(
             PluginError::new(
-                "upstream.bot_check",
+                codes::UPSTREAM_BOT_CHECK,
                 "YouTube asked to confirm this is not a bot; set TIMBRE_PROXY_URL to a residential egress or install yt-dlp with a PO token",
                 true,
             )
@@ -97,12 +98,12 @@ pub(crate) fn playability(resp: &Value) -> Playability {
         ),
         "LOGIN_REQUIRED" | "AGE_CHECK_REQUIRED" | "CONTENT_CHECK_REQUIRED" | "AGE_VERIFICATION_REQUIRED" => {
             Playability::Blocked(unavailable(
-                "auth.required",
+                codes::AUTH_REQUIRED,
                 "video is age-restricted or needs a signed-in account",
                 401,
             ))
         }
-        _ => Playability::Final(unavailable("unavailable.removed", "video is unavailable or was removed", 409)),
+        _ => Playability::Final(unavailable(codes::UNAVAILABLE_REMOVED, "video is unavailable or was removed", 409)),
     }
 }
 
@@ -168,7 +169,7 @@ pub(crate) fn choose(
             .find(|f| f.itag.to_string() == pin || f.format_id() == pin)
             .ok_or_else(|| {
                 PluginError::new(
-                    "format.mismatch",
+                    codes::FORMAT_MISMATCH,
                     format!("pinned variant `{pin}` is no longer offered"),
                     false,
                 )
@@ -184,7 +185,7 @@ pub(crate) fn choose(
     }
     list.into_iter().next().ok_or_else(|| {
         unavailable(
-            "unavailable.removed",
+            codes::UNAVAILABLE_REMOVED,
             "no audio-only formats are offered",
             409,
         )
