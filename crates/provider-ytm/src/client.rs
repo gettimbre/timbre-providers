@@ -10,6 +10,7 @@ use ureq::http::Response;
 use ureq::{Agent, Body};
 
 const MAX_RETRY_SLEEP_SECS: u64 = 5;
+const API_TIMEOUT: Duration = Duration::from_secs(25);
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 
@@ -72,7 +73,8 @@ impl Config {
 }
 
 pub(crate) struct WebClient {
-    agent: Agent,
+    api: Agent,
+    media: Agent,
     pub(crate) cfg: Config,
 }
 
@@ -129,18 +131,32 @@ fn retry_after(resp: &Response<Body>) -> Option<u64> {
 
 impl WebClient {
     pub(crate) fn new(cfg: Config) -> Result<Self, String> {
-        let mut builder = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(25)))
-            .http_status_as_error(false);
-        if let Some(p) = cfg.proxy.as_deref() {
-            let proxy =
-                ureq::Proxy::new(p).map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?;
-            builder = builder.proxy(Some(proxy));
-        }
-        Ok(Self {
-            agent: builder.build().into(),
-            cfg,
-        })
+        Self::with_api_timeout(cfg, API_TIMEOUT)
+    }
+
+    fn with_api_timeout(cfg: Config, api_timeout: Duration) -> Result<Self, String> {
+        let proxy = match cfg.proxy.as_deref() {
+            Some(p) => {
+                Some(ureq::Proxy::new(p).map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?)
+            }
+            None => None,
+        };
+        let api: Agent = Agent::config_builder()
+            .timeout_global(Some(api_timeout))
+            .http_status_as_error(false)
+            .proxy(proxy.clone())
+            .build()
+            .into();
+        // A proxied read drains at the host's pace, which can outlast any
+        // wall-clock bound; ureq 3 has no per-read idle timeout.
+        let media: Agent = Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(api_timeout))
+            .http_status_as_error(false)
+            .proxy(proxy)
+            .build()
+            .into();
+        Ok(Self { api, media, cfg })
     }
 
     fn context(&self, client: Client) -> Value {
@@ -199,7 +215,7 @@ impl WebClient {
         }
         for attempt in 0..3_u8 {
             let mut req = self
-                .agent
+                .api
                 .post(url.as_str())
                 .header("Content-Type", "application/json")
                 .header("Origin", &self.cfg.origin)
@@ -264,7 +280,7 @@ impl WebClient {
         end: u64,
     ) -> Result<Response<Body>, PluginError> {
         let mut req = self
-            .agent
+            .media
             .get(url)
             .header("Range", &format!("bytes={start}-{end}"));
         for (k, v) in headers {
@@ -363,6 +379,55 @@ mod tests {
         let session = Session::parse("SAPISID=k")?;
         let err = web.post("browse", &[], json!({}), Client::WebRemix, Some(&session));
         assert_eq!(err.err().map(|e| e.code), Some("config.auth_origin".into()));
+        Ok(())
+    }
+
+    /// Serves a 10-byte body one byte every 300 ms.
+    fn trickle_server() -> Result<String, std::io::Error> {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut s) = stream else { continue };
+                std::thread::spawn(move || {
+                    let mut buf = [0_u8; 2048];
+                    let _ = s.read(&mut buf);
+                    let head = "HTTP/1.1 206 Partial Content\r\nContent-Length: 10\r\nContent-Range: bytes 0-9/10\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(head.as_bytes());
+                    for b in b"0123456789" {
+                        std::thread::sleep(Duration::from_millis(300));
+                        if s.write_all(&[*b]).and_then(|()| s.flush()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Ok(format!("http://{addr}/videoplayback"))
+    }
+
+    #[test]
+    fn media_reads_outlive_the_api_timeout() -> Result<(), String> {
+        let mut cfg = config("http://127.0.0.1:9/youtubei/v1");
+        cfg.proxy = None;
+        let web = WebClient::with_api_timeout(cfg, Duration::from_secs(1))?;
+        let url = trickle_server().map_err(|e| e.to_string())?;
+        let started = std::time::Instant::now();
+        let body = web
+            .get_range(&url, &[], 0, 9)
+            .map_err(|e| e.message)?
+            .into_body()
+            .read_to_vec()
+            .map_err(|e| e.to_string())?;
+        assert_eq!(body, b"0123456789");
+        assert!(started.elapsed() > Duration::from_secs(2));
+        let api = web
+            .api
+            .get(&url)
+            .call()
+            .and_then(|r| r.into_body().read_to_vec());
+        assert!(api.is_err(), "the api agent keeps its global timeout");
         Ok(())
     }
 
