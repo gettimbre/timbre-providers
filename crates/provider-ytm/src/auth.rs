@@ -141,6 +141,17 @@ impl Session {
     }
 }
 
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let jar = self.lock();
+        f.debug_struct("Session")
+            .field("cookies", &jar.pairs.len())
+            .field("jar", &"[REDACTED]")
+            .field("rotated", &jar.rotated)
+            .finish()
+    }
+}
+
 impl Clone for Session {
     fn clone(&self) -> Self {
         Self {
@@ -174,6 +185,11 @@ mod tests {
         assert_eq!(h.len(), "SAPISIDHASH 1700000000_".len() + 40);
         assert!(Session::parse("HSID=a; SID=b").is_err());
         assert!(!s.fingerprint().contains("sec_ret"));
+        let dbg = format!("{s:?}");
+        assert!(
+            !dbg.contains("sec_ret") && dbg.contains("[REDACTED]"),
+            "{dbg}"
+        );
         assert_eq!(s.rotated(), None);
         Ok(())
     }

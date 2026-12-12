@@ -31,6 +31,21 @@ pub(crate) struct Config {
     pub(crate) proxy: Option<String>,
 }
 
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |o: &Option<String>| o.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("Config")
+            .field("api_base", &self.api_base)
+            .field("origin", &self.origin)
+            .field("web_version", &self.web_version)
+            .field("vr_version", &self.vr_version)
+            .field("visitor_data", &redact(&self.visitor_data))
+            .field("po_token", &redact(&self.po_token))
+            .field("proxy", &redact(&self.proxy))
+            .finish()
+    }
+}
+
 fn env(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
@@ -92,6 +107,17 @@ pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError
 
 fn transport(err: &ureq::Error) -> PluginError {
     PluginError::new("upstream.transport", format!("HTTP error: {err}"), true).with_status(502)
+}
+
+/// Cookies and `SAPISIDHASH` only go to `YouTube` hosts or a loopback mock.
+fn auth_origin(url: &url::Url) -> bool {
+    match (url.scheme(), url.host()) {
+        ("https", Some(url::Host::Domain(h))) => h == "youtube.com" || h.ends_with(".youtube.com"),
+        ("http", Some(url::Host::Domain(h))) => h == "localhost",
+        ("http", Some(url::Host::Ipv4(ip))) => ip.is_loopback(),
+        ("http", Some(url::Host::Ipv6(ip))) => ip.is_loopback(),
+        _ => false,
+    }
 }
 
 fn retry_after(resp: &Response<Body>) -> Option<u64> {
@@ -162,6 +188,14 @@ impl WebClient {
         url.query_pairs_mut().append_pair("prettyPrint", "false");
         for (k, v) in query {
             url.query_pairs_mut().append_pair(k, v);
+        }
+        if client == Client::WebRemix && session.is_some() && !auth_origin(&url) {
+            return Err(PluginError::new(
+                "config.auth_origin",
+                "refusing to send YouTube Music cookies outside youtube.com",
+                false,
+            )
+            .with_status(502));
         }
         for attempt in 0..3_u8 {
             let mut req = self
@@ -300,5 +334,42 @@ mod tests {
         ] } });
         assert_eq!(logged_in(&r), Some(false));
         assert_eq!(logged_in(&json!({})), None);
+    }
+
+    fn config(api_base: &str) -> Config {
+        Config {
+            api_base: api_base.to_owned(),
+            origin: "https://music.youtube.com".to_owned(),
+            web_version: "1".to_owned(),
+            vr_version: "1".to_owned(),
+            visitor_data: Some("visitor-secret".to_owned()),
+            po_token: Some("po-secret".to_owned()),
+            proxy: Some("http://user:proxy-secret@127.0.0.1:1".to_owned()),
+        }
+    }
+
+    #[test]
+    fn cookies_only_go_to_youtube_origins() -> Result<(), PluginError> {
+        let ok = |u: &str| url::Url::parse(u).is_ok_and(|u| auth_origin(&u));
+        assert!(ok("https://music.youtube.com/youtubei/v1/browse"));
+        assert!(ok("https://youtube.com/x"));
+        assert!(ok("http://127.0.0.1:9/youtubei/v1"));
+        assert!(!ok("http://music.youtube.com/youtubei/v1"));
+        assert!(!ok("https://music.youtube.com.evil.example/x"));
+        assert!(!ok("https://evil.example/youtubei/v1"));
+        let mut cfg = config("https://evil.example/youtubei/v1");
+        cfg.proxy = None;
+        let web = WebClient::new(cfg).map_err(PluginError::internal)?;
+        let session = Session::parse("SAPISID=k")?;
+        let err = web.post("browse", &[], json!({}), Client::WebRemix, Some(&session));
+        assert_eq!(err.err().map(|e| e.code), Some("config.auth_origin".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn config_debug_hides_secrets() {
+        let dbg = format!("{:?}", config("https://music.youtube.com/youtubei/v1"));
+        assert!(!dbg.contains("secret"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

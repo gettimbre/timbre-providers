@@ -12,6 +12,14 @@ use std::time::{Duration, Instant};
 use timbre_provider_sdk::PluginError;
 
 const POLL: Duration = Duration::from_millis(50);
+const PROXY_VARS: [&str; 6] = [
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+];
 
 pub(crate) struct YtDlp {
     bin: PathBuf,
@@ -19,6 +27,19 @@ pub(crate) struct YtDlp {
     po_token: Option<String>,
     watch_base: String,
     timeout: Duration,
+}
+
+impl std::fmt::Debug for YtDlp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |o: &Option<String>| o.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("YtDlp")
+            .field("bin", &self.bin)
+            .field("proxy", &redact(&self.proxy))
+            .field("po_token", &redact(&self.po_token))
+            .field("watch_base", &self.watch_base)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 /// Formats plus request headers the media host expects from this client.
@@ -75,9 +96,6 @@ impl YtDlp {
         .map(|s| (*s).to_owned())
         .collect();
         args.push(selector);
-        if let Some(p) = self.proxy.as_deref() {
-            args.extend(["--proxy".to_owned(), p.to_owned()]);
-        }
         if let Some(t) = self.po_token.as_deref() {
             args.extend([
                 "--extractor-args".to_owned(),
@@ -88,16 +106,29 @@ impl YtDlp {
         args
     }
 
-    pub(crate) fn resolve(
-        &self,
-        video_id: &str,
-        pin: Option<&str>,
-    ) -> Result<Resolved, PluginError> {
+    /// The proxy goes through the child's environment: argv is visible to
+    /// every local user and the URL may carry credentials.
+    fn command(&self, video_id: &str, pin: Option<&str>) -> Command {
         let mut cmd = Command::new(&self.bin);
         cmd.args(self.args(video_id, pin))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(p) = self.proxy.as_deref() {
+            for var in PROXY_VARS {
+                cmd.env(var, p);
+            }
+            cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+        }
+        cmd
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        video_id: &str,
+        pin: Option<&str>,
+    ) -> Result<Resolved, PluginError> {
+        let mut cmd = self.command(video_id, pin);
         let (status, stdout, stderr) = run(&mut cmd, self.timeout)?;
         if !status {
             return Err(classify_stderr(&stderr));
@@ -248,24 +279,53 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn argv_carries_proxy_po_token_and_ends_options() {
-        let y = YtDlp {
+    const PROXY: &str = "socks5://user:hunter2@127.0.0.1:1080";
+
+    fn ytdlp() -> YtDlp {
+        YtDlp {
             bin: PathBuf::from("yt-dlp"),
-            proxy: Some("socks5://127.0.0.1:1080".into()),
+            proxy: Some(PROXY.into()),
             po_token: Some("tok".into()),
             watch_base: "https://music.invalid/watch?v=".into(),
             timeout: Duration::from_secs(1),
-        };
+        }
+    }
+
+    #[test]
+    fn proxy_rides_the_environment_and_stays_off_argv() {
+        let y = ytdlp();
+        let cmd = y.command("-AAAAAAAAAA", None);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|a| a == "--proxy" || a.contains("hunter2")));
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_ascii_uppercase(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for var in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+            assert!(
+                envs.contains(&(var.to_owned(), Some(PROXY.to_owned()))),
+                "{var}"
+            );
+        }
+        assert!(envs.contains(&("NO_PROXY".to_owned(), None)));
+        let dbg = format!("{y:?}");
+        assert!(!dbg.contains("hunter2") && !dbg.contains("tok\""));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn argv_carries_po_token_and_ends_options() {
+        let y = ytdlp();
         let a = y.args("-AAAAAAAAAA", Some("140"));
         let pos = |s: &str| a.iter().position(|x| x == s);
-        assert_eq!(
-            pos("--proxy")
-                .map(|i| i + 1)
-                .and_then(|i| a.get(i))
-                .map(String::as_str),
-            Some("socks5://127.0.0.1:1080")
-        );
         assert!(a.contains(&"youtube:po_token=web_music.gvs+tok".to_owned()));
         assert!(a.contains(&"140".to_owned()));
         assert_eq!(
