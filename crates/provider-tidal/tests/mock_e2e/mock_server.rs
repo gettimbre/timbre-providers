@@ -2,7 +2,8 @@
 //! media host. Checks the client id, bearer tokens and `countryCode`.
 
 use crate::fixtures::{
-    CLIENT_ID, GOOD_ACCESS, GOOD_REFRESH, REFRESHED_ACCESS, USER, media, media_size, segment,
+    CLIENT_ID, GOOD_ACCESS, GOOD_REFRESH, REFRESHED_ACCESS, UNENTITLED_ACCESS, USER, media,
+    media_size, segment,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -184,7 +185,10 @@ fn route(req: &Req, stats: &Stats, base: &str) -> Reply {
         .headers
         .get("authorization")
         .and_then(|a| a.strip_prefix("Bearer "));
-    if !matches!(bearer, Some(GOOD_ACCESS | REFRESHED_ACCESS)) {
+    if !matches!(
+        bearer,
+        Some(GOOD_ACCESS | REFRESHED_ACCESS | UNENTITLED_ACCESS)
+    ) {
         return fail(401, "The token has expired. (Expired on time)");
     }
     if path == "/sessions" {

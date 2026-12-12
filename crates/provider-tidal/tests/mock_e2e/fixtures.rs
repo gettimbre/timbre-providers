@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 pub(crate) const CLIENT_ID: &str = "byoc-client-test";
 pub(crate) const GOOD_ACCESS: &str = "at-good";
 pub(crate) const REFRESHED_ACCESS: &str = "at-2";
+/// Valid token of a second account whose plan has no streaming rights.
+pub(crate) const UNENTITLED_ACCESS: &str = "at-unentitled";
 pub(crate) const GOOD_REFRESH: &str = "rt-good";
 pub(crate) const USER: u64 = 77;
 pub(crate) const PL_PUBLIC: &str = "aaaaaaaa-1111-2222-3333-444444444444";

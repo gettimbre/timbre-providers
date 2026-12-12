@@ -192,7 +192,15 @@ impl TokenManager {
         let accepted = sink.publish(&acct.id, next_gen, next.encode()?)?;
         let mut cache = self.lock();
         if accepted {
-            cache.insert(acct.id.clone(), (next_gen, next.clone()));
+            let now = now_ms();
+            crate::capped::insert(
+                &mut cache,
+                acct.id.clone(),
+                (next_gen, next.clone()),
+                crate::capped::CAP,
+                |(_, c)| c.expires_at_ms <= now,
+                |(_, c)| c.expires_at_ms,
+            );
         } else {
             // The host holds a newer generation; the next request carries it.
             cache.remove(&acct.id);
@@ -344,6 +352,21 @@ mod tests {
         drop(seen);
         assert_eq!(tm.credential(&a, &r, &s, false)?.access, "at-1");
         assert_eq!(r.0.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn refreshed_credentials_stay_capped() -> Result<(), PluginError> {
+        let (r, s) = (FakeRefresher(Cell::new(0)), sink(true));
+        let tm = TokenManager::default();
+        for i in 0..crate::capped::CAP + 20 {
+            let a = AccountContext {
+                id: format!("tidal-{i}"),
+                ..acct(1, "rt", 1)?
+            };
+            tm.credential(&a, &r, &s, false)?;
+        }
+        assert_eq!(tm.lock().len(), crate::capped::CAP);
         Ok(())
     }
 

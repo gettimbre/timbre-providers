@@ -1,9 +1,9 @@
 //! `locate` / `read`: BTS and DASH manifests, segmented proxied reads, DRM,
 //! previews, quality pins and stream URL refresh.
 
-use crate::fixtures::{SEG_INIT, SEG_LEN, media, media_size};
+use crate::fixtures::{SEG_INIT, SEG_LEN, UNENTITLED_ACCESS, media, media_size};
 use crate::mock_server::MockTidal;
-use crate::{account, at, code, ok, spawn};
+use crate::{account, at, code, credential, ok, spawn};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 
@@ -82,6 +82,41 @@ fn segmented_dash_is_proxied_and_byte_exact() -> Result<(), String> {
     assert_eq!(all, full);
     let calls = server.stats.playback_calls.load(Ordering::Relaxed);
     assert_eq!(calls, 1, "manifest and segment sizes are cached");
+    Ok(())
+}
+
+#[test]
+fn cached_stream_urls_stay_with_the_account_that_resolved_them() -> Result<(), String> {
+    let server = MockTidal::start()?;
+    let mut p = spawn(&server, "proxied", &[])?;
+    let params =
+        json!({ "native": "t.2001", "format": "hi_res_lossless", "offset": 0, "len": 100 });
+    let full = media(2001, "HI_RES_LOSSLESS");
+    let a = account();
+    assert_eq!(
+        ok(p.read(Some(&a), &params)?)?.as_slice(),
+        full.get(..100).ok_or("slice")?
+    );
+    let other = timbre_provider_sdk::AccountContext {
+        id: "tidal-88".into(),
+        version: 1,
+        credential: credential(UNENTITLED_ACCESS, "rt-other", 4_102_444_800_000),
+    };
+    let before = server.stats.playback_calls.load(Ordering::Relaxed);
+    let denied = p.read(Some(&other), &params)?;
+    assert!(denied.is_err(), "account B must not reuse A's signed URLs");
+    assert_eq!(
+        server.stats.playback_calls.load(Ordering::Relaxed),
+        before + 1
+    );
+    assert_eq!(
+        ok(p.read(Some(&a), &params)?)?.as_slice(),
+        full.get(..100).ok_or("slice")?
+    );
+    assert_eq!(
+        server.stats.playback_calls.load(Ordering::Relaxed),
+        before + 1
+    );
     Ok(())
 }
 

@@ -5,6 +5,7 @@
 
 mod api;
 mod auth;
+mod capped;
 mod catalog;
 mod client;
 mod discovery;

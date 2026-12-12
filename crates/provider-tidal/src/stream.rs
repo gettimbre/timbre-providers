@@ -3,13 +3,14 @@
 //! over the concatenated DASH init + media segments.
 
 use crate::api::Api;
+use crate::capped;
 use crate::client::{media_status, range};
 use crate::manifest::{self, Media};
 use crate::model::{LADDER, LOW, Native, Tier, num, target, text, tier_by_api, tier_by_label};
 use crate::pump::{plan, pump};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use timbre_provider_sdk::{DataWriter, PluginError, ResponseOutcome};
 
 const URL_TTL_MS: u64 = 20 * 60 * 1000;
@@ -85,9 +86,16 @@ fn playback_info(api: &Api<'_>, id: &str, tier: Tier) -> Result<Value, PluginErr
     }
 }
 
+/// `(account, track, tier label)`: signed URLs are bound to the account that asked.
+type Key = (String, String, &'static str);
+
+fn account_of<'a>(api: &'a Api<'_>) -> &'a str {
+    api.acct.map_or("", |a| a.id.as_str())
+}
+
 pub(crate) struct Streamer {
     pub(crate) proxied: bool,
-    cache: Mutex<HashMap<String, Resolved>>,
+    cache: Mutex<HashMap<Key, Resolved>>,
 }
 
 impl Streamer {
@@ -96,6 +104,22 @@ impl Streamer {
             proxied,
             cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<Key, Resolved>> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn remember(&self, acct: &str, id: &str, label: &'static str, r: &Resolved) {
+        let now = crate::token::now_ms();
+        capped::insert(
+            &mut self.lock(),
+            (acct.to_owned(), id.to_owned(), label),
+            r.clone(),
+            capped::CAP,
+            |v| v.expires_at_ms <= now,
+            |v| v.expires_at_ms,
+        );
     }
 
     fn resolve(
@@ -158,9 +182,7 @@ impl Streamer {
             mime: mf.mime,
             expires_at_ms: crate::token::now_ms() + URL_TTL_MS,
         };
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(format!("{id}|{}", got.label), r.clone());
-        }
+        self.remember(account_of(api), id, got.label, &r);
         Ok(r)
     }
 
@@ -206,10 +228,9 @@ impl Streamer {
         Ok(json!({ "http": m }))
     }
 
-    fn cached(&self, id: &str, label: &str) -> Option<Resolved> {
-        let cache = self.cache.lock().ok()?;
-        cache
-            .get(&format!("{id}|{label}"))
+    fn cached(&self, acct: &str, id: &str, label: &'static str) -> Option<Resolved> {
+        self.lock()
+            .get(&(acct.to_owned(), id.to_owned(), label))
             .filter(|r| r.expires_at_ms > crate::token::now_ms() + 60_000)
             .filter(|r| r.parts.iter().all(|(_, s)| s.is_some()))
             .cloned()
@@ -223,7 +244,8 @@ impl Streamer {
         exact: bool,
         reuse: bool,
     ) -> Result<Resolved, PluginError> {
-        if reuse && let Some(r) = self.cached(id, tier.label) {
+        let acct = account_of(api);
+        if reuse && let Some(r) = self.cached(acct, id, tier.label) {
             return Ok(r);
         }
         let mut r = self.resolve(api, id, tier, exact)?;
@@ -232,10 +254,8 @@ impl Streamer {
                 *size = api.client.probe_size(url)?;
             }
         }
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(format!("{id}|{}", r.tier.label), r.clone());
-            cache.insert(format!("{id}|{}", tier.label), r.clone());
-        }
+        self.remember(acct, id, r.tier.label, &r);
+        self.remember(acct, id, tier.label, &r);
         Ok(r)
     }
 
@@ -345,5 +365,19 @@ mod tests {
             vec![("a".into(), 8, 9), ("b".into(), 0, 4), ("c".into(), 0, 2)]
         );
         assert_eq!(plan(&r, 0, 22).len(), 3);
+
+        let s = Streamer::new(true);
+        let fresh = Resolved {
+            expires_at_ms: crate::token::now_ms() + URL_TTL_MS,
+            ..r
+        };
+        s.remember("tidal-1", "2001", "low", &fresh);
+        assert!(s.cached("tidal-1", "2001", "low").is_some());
+        assert!(s.cached("tidal-2", "2001", "low").is_none());
+        assert!(s.cached("", "2001", "low").is_none());
+        for i in 0..capped::CAP + 50 {
+            s.remember("tidal-1", &i.to_string(), "low", &fresh);
+        }
+        assert_eq!(s.lock().len(), capped::CAP);
     }
 }

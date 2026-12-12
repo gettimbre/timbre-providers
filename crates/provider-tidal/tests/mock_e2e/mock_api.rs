@@ -1,8 +1,8 @@
 //! Catalog, discovery, library and `playbackinfo` routes of the mock API.
 
 use crate::fixtures::{
-    PL_MINE, PL_PUBLIC, USER, album, artist, page, playback, playlist, playlist_tracks, search,
-    track,
+    PL_MINE, PL_PUBLIC, UNENTITLED_ACCESS, USER, album, artist, page, playback, playlist,
+    playlist_tracks, search, track,
 };
 use crate::mock_server::{Reply, Req, Stats, fail, ok};
 use serde_json::{Value, json};
@@ -109,6 +109,11 @@ pub(crate) fn api(req: &Req, path: &str, stats: &Stats, base: &str) -> Reply {
         ["tracks", "2003", "playbackinfo"] => fail(404, "use postpaywall"),
         ["tracks", id, "playbackinfo" | "playbackinfopostpaywall"] => {
             stats.playback_calls.fetch_add(1, Ordering::Relaxed);
+            if req.headers.get("authorization").map(String::as_str)
+                == Some(&format!("Bearer {UNENTITLED_ACCESS}"))
+            {
+                return fail(403, "subscription required");
+            }
             let want = req.args.get("audioquality").map_or("LOW", String::as_str);
             match id.parse::<u64>().ok().and_then(|t| playback(base, t, want)) {
                 Some(v) if req.args.get("playbackmode").map(String::as_str) == Some("STREAM") => {
