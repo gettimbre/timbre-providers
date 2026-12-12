@@ -2,6 +2,7 @@
 //! one `token` poll per `account.complete_link`, user lookup via `/sessions`.
 
 use crate::client::{Method, SCOPE, TidalClient, TokenResponse, status_error};
+use crate::codes;
 use crate::model::text;
 use crate::token::Credential;
 use serde_json::{Value, json};
@@ -19,7 +20,12 @@ pub(crate) fn begin_link(client: &TidalClient) -> Result<Value, PluginError> {
         return Err(status_error(status, None));
     }
     let decode = || {
-        PluginError::new("upstream.decode", "TIDAL device reply unreadable", true).with_status(502)
+        PluginError::new(
+            codes::UPSTREAM_DECODE,
+            "TIDAL device reply unreadable",
+            true,
+        )
+        .with_status(502)
     };
     let device = field(&body, &["deviceCode", "device_code"]).ok_or_else(decode)?;
     let user_code = field(&body, &["userCode", "user_code"]).ok_or_else(decode)?;
@@ -54,16 +60,17 @@ fn poll_error(status: u16, body: &Value) -> PluginError {
         "authorization_pending" => PluginError::auth_pending(),
         "slow_down" => PluginError::auth_slow_down(),
         "expired_token" => PluginError::new(
-            "auth.expired",
+            codes::AUTH_EXPIRED,
             "the device code expired; start linking again",
             false,
         )
         .with_status(410),
         "access_denied" => {
-            PluginError::new("auth.denied", "the link request was declined", false).with_status(403)
+            PluginError::new(codes::AUTH_DENIED, "the link request was declined", false)
+                .with_status(403)
         }
         "invalid_grant" | "invalid_client" | "unauthorized_client" => PluginError::new(
-            "auth.unauthorized",
+            codes::AUTH_UNAUTHORIZED,
             "TIDAL refused the device code or client id",
             false,
         )
@@ -96,7 +103,8 @@ pub(crate) fn complete_link(client: &TidalClient, params: &Value) -> Result<Valu
         return Err(poll_error(status, &body));
     }
     let grant: TokenResponse = serde_json::from_value(body.clone()).map_err(|_| {
-        PluginError::new("upstream.decode", "TIDAL token reply unreadable", true).with_status(502)
+        PluginError::new(codes::UPSTREAM_DECODE, "TIDAL token reply unreadable", true)
+            .with_status(502)
     })?;
     let mut cred = Credential::from_grant(&grant, None)?;
     let mut user = body.get("user").cloned().unwrap_or(Value::Null);
@@ -110,7 +118,7 @@ pub(crate) fn complete_link(client: &TidalClient, params: &Value) -> Result<Valu
                 .map(|v| v.to_string().trim_matches('"').to_owned())
                 .filter(|s| !s.is_empty() && s != "null")
                 .ok_or_else(|| {
-                    PluginError::new("upstream.decode", "TIDAL returned no user id", true)
+                    PluginError::new(codes::UPSTREAM_DECODE, "TIDAL returned no user id", true)
                         .with_status(502)
                 })?;
         }

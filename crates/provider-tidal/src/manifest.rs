@@ -2,6 +2,7 @@
 //! and DASH MPD (`application/dash+xml`) without DRM, as one direct file or
 //! an init segment plus numbered media segments.
 
+use crate::codes;
 use serde_json::Value;
 use timbre_provider_sdk::PluginError;
 
@@ -25,7 +26,7 @@ pub(crate) struct Manifest {
 
 pub(crate) fn drm() -> PluginError {
     PluginError::new(
-        "unavailable.drm",
+        codes::UNAVAILABLE_DRM,
         "TIDAL only offers this stream encrypted",
         false,
     )
@@ -33,7 +34,7 @@ pub(crate) fn drm() -> PluginError {
 }
 
 fn bad(msg: &str) -> PluginError {
-    PluginError::new("upstream.decode", msg, true).with_status(502)
+    PluginError::new(codes::UPSTREAM_DECODE, msg, true).with_status(502)
 }
 
 pub(crate) fn b64_decode(raw: &str) -> Option<Vec<u8>> {

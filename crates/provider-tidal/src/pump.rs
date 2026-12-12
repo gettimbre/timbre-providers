@@ -1,6 +1,7 @@
 //! Byte-range planning over the concatenated stream parts and the chunked
 //! copy from a media response into the host data stream.
 
+use crate::codes;
 use crate::stream::Resolved;
 use std::io::Read as _;
 use timbre_provider_sdk::{DataWriter, PluginError};
@@ -31,15 +32,16 @@ pub(crate) fn pump(
     len: u64,
     writer: &mut DataWriter,
 ) -> Result<(), PluginError> {
-    let body_err = |e: &std::io::Error| {
-        PluginError::new("upstream.body", format!("media read error: {e}"), true).with_status(502)
+    let body_err =
+        || PluginError::new(codes::UPSTREAM_BODY, "media read failed", true).with_status(502);
+    let short = || {
+        PluginError::new(codes::UPSTREAM_SHORT_BODY, "media body ended early", true)
+            .with_status(502)
     };
-    let short =
-        || PluginError::new("upstream.short_body", "media body ended early", true).with_status(502);
     let mut reader = resp.into_body().into_reader();
     if skip > 0
         && std::io::copy(&mut (&mut reader).take(skip), &mut std::io::sink())
-            .map_err(|e| body_err(&e))?
+            .map_err(|_| body_err())?
             < skip
     {
         return Err(short());
@@ -54,7 +56,7 @@ pub(crate) fn pump(
         let slot = buf
             .get_mut(..want)
             .ok_or_else(|| PluginError::internal("chunk bounds"))?;
-        let n = reader.read(slot).map_err(|e| body_err(&e))?;
+        let n = reader.read(slot).map_err(|_| body_err())?;
         if n == 0 {
             return Err(short());
         }

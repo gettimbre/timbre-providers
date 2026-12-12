@@ -2,6 +2,7 @@
 //! `related` (track radio) and `lyrics` (synced subtitles or plain text).
 
 use crate::api::{Api, optional, page_args, paged, raw_items};
+use crate::codes;
 use crate::meta::{self, PUBLIC, strip_markup};
 use crate::model::{Native, id_of, target, text};
 use serde_json::{Value, json};
@@ -53,7 +54,7 @@ pub(crate) fn album(api: &Api<'_>, params: &Value) -> Result<Value, PluginError>
     };
     let raw = api.get(&format!("/albums/{id}"), &[])?;
     let item = meta::album(&raw, PUBLIC, &api.art).ok_or_else(|| {
-        PluginError::new("upstream.decode", "album without id or title", true).with_status(502)
+        PluginError::new(codes::UPSTREAM_DECODE, "album without id or title", true).with_status(502)
     })?;
     let (tracks, _) = album_items(api, &id, 0, TRACK_PAGE * MAX_TRACK_PAGES)?;
     Ok(json!({ "album": item, "tracks": album_tracks(api, &raw, &tracks, PUBLIC) }))
@@ -69,7 +70,7 @@ pub(crate) fn artist(api: &Api<'_>, params: &Value) -> Result<Value, PluginError
     };
     let raw = api.get(&format!("/artists/{id}"), &[])?;
     let mut artist = meta::artist(&raw, PUBLIC, &api.art).ok_or_else(|| {
-        PluginError::new("upstream.decode", "artist without id or name", true).with_status(502)
+        PluginError::new(codes::UPSTREAM_DECODE, "artist without id or name", true).with_status(502)
     })?;
     let bio = optional(api.get(&format!("/artists/{id}/bio"), &[]))?;
     if let Some(b) = text(&bio, "/text")

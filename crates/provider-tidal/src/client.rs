@@ -2,6 +2,7 @@
 //! calls to `api.tidal.com/v1` with `countryCode`, `429 Retry-After` backoff,
 //! closed status mapping and ranged media reads through the egress proxy.
 
+use crate::codes;
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -100,45 +101,60 @@ pub(crate) struct Reply {
 pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
     match status {
         401 => PluginError::new(
-            "auth.unauthorized",
+            codes::AUTH_UNAUTHORIZED,
             "TIDAL rejected the access token; link the account again",
             false,
         )
         .with_status(401),
         403 => PluginError::new(
-            "auth.forbidden",
+            codes::AUTH_FORBIDDEN,
             "TIDAL refused this request for the account",
             false,
         )
         .with_status(403),
-        404 => PluginError::new("not_found", "TIDAL has no such entity", false).with_status(404),
-        412 => PluginError::new("upstream.conflict", "playlist changed meanwhile", true)
+        404 => {
+            PluginError::new(codes::NOT_FOUND, "TIDAL has no such entity", false).with_status(404)
+        }
+        412 => PluginError::new(codes::UPSTREAM_CONFLICT, "playlist changed meanwhile", true)
             .with_status(409),
         429 => PluginError::new(
-            "upstream.rate_limited",
+            codes::UPSTREAM_RATE_LIMITED,
             format!("rate limited; retry after {}s", retry_after.unwrap_or(60)),
             true,
         )
         .with_status(429),
         400 => PluginError::invalid_request("TIDAL rejected the request").with_status(400),
-        s => PluginError::new("upstream.http", format!("TIDAL returned {s}"), s >= 500)
-            .with_status(502),
+        s => PluginError::new(
+            codes::UPSTREAM_HTTP,
+            format!("TIDAL returned {s}"),
+            s >= 500,
+        )
+        .with_status(502),
     }
 }
 
-pub(crate) fn transport(err: &ureq::Error) -> PluginError {
-    PluginError::new("upstream.transport", format!("HTTP error: {err}"), true).with_status(502)
+pub(crate) fn transport() -> PluginError {
+    PluginError::new(codes::UPSTREAM_TRANSPORT, "could not reach TIDAL", true).with_status(502)
 }
 
 pub(crate) fn media_status(status: u16) -> PluginError {
     match status {
         401 | 403 | 410 => {
-            PluginError::new("upstream.url_expired", "stream URL expired", true).with_status(410)
+            PluginError::new(codes::UPSTREAM_URL_EXPIRED, "stream URL expired", true)
+                .with_status(410)
         }
-        451 => PluginError::new("unavailable.geo", "stream blocked in this region", false)
-            .with_status(451),
-        s => PluginError::new("upstream.media", format!("media host returned {s}"), true)
-            .with_status(502),
+        451 => PluginError::new(
+            codes::UNAVAILABLE_GEO,
+            "stream blocked in this region",
+            false,
+        )
+        .with_status(451),
+        s => PluginError::new(
+            codes::UPSTREAM_MEDIA,
+            format!("media host returned {s}"),
+            true,
+        )
+        .with_status(502),
     }
 }
 
@@ -154,7 +170,7 @@ fn decode(text: &str) -> Result<Value, PluginError> {
         return Ok(Value::Null);
     }
     serde_json::from_str(text).map_err(|_| {
-        PluginError::new("upstream.decode", "TIDAL returned non-JSON", true).with_status(502)
+        PluginError::new(codes::UPSTREAM_DECODE, "TIDAL returned non-JSON", true).with_status(502)
     })
 }
 
@@ -244,15 +260,12 @@ impl TidalClient {
             .header("User-Agent", UA)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .send(form(&all).as_str())
-            .map_err(|e| transport(&e))?;
+            .map_err(|_| transport())?;
         let status = resp.status().as_u16();
         if status == 429 {
             return Err(status_error(429, retry_after(&resp)));
         }
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| transport(&e))?;
+        let text = resp.body_mut().read_to_string().map_err(|_| transport())?;
         Ok((status, decode(&text).unwrap_or(Value::Null)))
     }
 
@@ -325,7 +338,7 @@ impl TidalClient {
                         .send(body.as_str())
                 }
             }
-            .map_err(|e| transport(&e))?;
+            .map_err(|_| transport())?;
             let status = resp.status().as_u16();
             if status == 429 {
                 let wait = retry_after(&resp);
@@ -343,10 +356,7 @@ impl TidalClient {
                 .get("etag")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
-            let text = resp
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| transport(&e))?;
+            let text = resp.body_mut().read_to_string().map_err(|_| transport())?;
             return Ok(Reply {
                 body: decode(&text)?,
                 etag,
@@ -390,7 +400,7 @@ pub(crate) fn range(
         .header("User-Agent", UA)
         .header("Range", &format!("bytes={start}-{end}"))
         .call()
-        .map_err(|e| transport(&e))
+        .map_err(|_| transport())
 }
 
 #[cfg(test)]

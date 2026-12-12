@@ -2,6 +2,7 @@
 //! [`TokenManager`], `countryCode` on every call, one forced refresh on `401`.
 
 use crate::client::{Method, Reply, TidalClient};
+use crate::codes;
 use crate::meta::Art;
 use crate::token::{Credential, CredentialSink, TokenManager};
 use serde_json::{Value, json};
@@ -9,7 +10,7 @@ use timbre_provider_sdk::{AccountContext, PluginError};
 
 pub(crate) fn auth_required() -> PluginError {
     PluginError::new(
-        "auth.required",
+        codes::AUTH_REQUIRED,
         "link a TIDAL account (device code) first",
         false,
     )

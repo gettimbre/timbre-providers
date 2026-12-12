@@ -8,6 +8,7 @@ mod auth;
 mod capped;
 mod catalog;
 mod client;
+mod codes;
 mod discovery;
 mod library;
 mod manifest;

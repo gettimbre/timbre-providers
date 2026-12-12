@@ -2,6 +2,7 @@
 //! publication honouring the host's CAS answer.
 
 use crate::client::{TidalClient, TokenResponse};
+use crate::codes;
 use crate::model::id_of;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,7 +71,7 @@ impl Credential {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 PluginError::new(
-                    "upstream.no_refresh_token",
+                    codes::UPSTREAM_NO_REFRESH_TOKEN,
                     "grant had no refresh token",
                     false,
                 )
@@ -93,7 +94,7 @@ impl Credential {
     pub(crate) fn parse(blob: &str) -> Result<Self, PluginError> {
         serde_json::from_str(blob).map_err(|_| {
             PluginError::new(
-                "auth.unauthorized",
+                codes::AUTH_UNAUTHORIZED,
                 "stored TIDAL credential is unreadable",
                 false,
             )
@@ -139,7 +140,7 @@ fn grant_error(status: u16, body: &Value) -> PluginError {
     match (status, code) {
         (400 | 401, "invalid_grant" | "invalid_client" | "unauthorized_client" | "") => {
             PluginError::new(
-                "auth.unauthorized",
+                codes::AUTH_UNAUTHORIZED,
                 "TIDAL refused the refresh token; link the account again",
                 false,
             )
@@ -163,7 +164,7 @@ impl Refresher for TidalClient {
             return Err(grant_error(status, &body));
         }
         serde_json::from_value(body).map_err(|_| {
-            PluginError::new("upstream.decode", "TIDAL token reply unreadable", true)
+            PluginError::new(codes::UPSTREAM_DECODE, "TIDAL token reply unreadable", true)
                 .with_status(502)
         })
     }

@@ -5,6 +5,7 @@
 use crate::api::Api;
 use crate::capped;
 use crate::client::{media_status, range};
+use crate::codes;
 use crate::manifest::{self, Media};
 use crate::model::{LADDER, LOW, Native, Tier, num, target, text, tier_by_api, tier_by_label};
 use crate::pump::{plan, pump};
@@ -132,7 +133,7 @@ impl Streamer {
         let info = playback_info(api, id, tier)?;
         if text(&info, "/assetPresentation").is_some_and(|p| p.eq_ignore_ascii_case("PREVIEW")) {
             return Err(closed(
-                "unavailable.preview_only",
+                codes::UNAVAILABLE_PREVIEW_ONLY,
                 "TIDAL only offers a preview of this track to the account",
                 409,
             ));
@@ -142,7 +143,7 @@ impl Streamer {
             .unwrap_or(tier);
         if exact && got != tier {
             return Err(closed(
-                "format.mismatch",
+                codes::FORMAT_MISMATCH,
                 &format!("quality {} is no longer offered", tier.label),
                 409,
             ));
@@ -191,7 +192,11 @@ impl Streamer {
         let r = match params.get("variant").and_then(Value::as_str) {
             Some(p) => {
                 let tier = tier_by_label(p).ok_or_else(|| {
-                    closed("format.mismatch", &format!("unknown variant `{p}`"), 409)
+                    closed(
+                        codes::FORMAT_MISMATCH,
+                        &format!("unknown variant `{p}`"),
+                        409,
+                    )
                 })?;
                 self.resolve(api, &id, tier, true)?
             }
@@ -213,7 +218,7 @@ impl Streamer {
         if self.proxied || r.segmented {
             if size.is_none() {
                 return Err(PluginError::new(
-                    "upstream.size_unknown",
+                    codes::UPSTREAM_SIZE_UNKNOWN,
                     "stream size unknown",
                     true,
                 ));
@@ -267,13 +272,18 @@ impl Streamer {
         let id = track_of(params)?;
         let want = params.get("format").and_then(Value::as_str);
         let tier = match want {
-            Some(f) => tier_by_label(f)
-                .ok_or_else(|| closed("format.mismatch", &format!("unknown format `{f}`"), 409))?,
+            Some(f) => tier_by_label(f).ok_or_else(|| {
+                closed(
+                    codes::FORMAT_MISMATCH,
+                    &format!("unknown format `{f}`"),
+                    409,
+                )
+            })?,
             None => wanted_tier(params),
         };
         let mut r = self.sized(api, &id, tier, want.is_some(), true)?;
         let size = r.size().ok_or_else(|| {
-            PluginError::new("upstream.size_unknown", "stream size unknown", true)
+            PluginError::new(codes::UPSTREAM_SIZE_UNKNOWN, "stream size unknown", true)
         })?;
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
         if offset > size {
@@ -298,7 +308,7 @@ impl Streamer {
             let fresh = self.sized(api, &id, r.tier, true, false)?;
             if fresh.size() != r.size() {
                 return Err(closed(
-                    "format.mismatch",
+                    codes::FORMAT_MISMATCH,
                     "stream changed size on refresh",
                     409,
                 ));
