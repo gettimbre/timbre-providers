@@ -16,6 +16,7 @@ use crate::typed::FollowCursors;
 use crate::wire::PROVIDER_ID;
 use crate::write::library_write;
 use serde_json::{Value, json};
+use std::io::Write;
 use timbre_provider_sdk::{
     AuthKind, Capability, Delivery, PROTOCOL_VERSION, PluginError, PluginHello, ProviderHandler,
     Request, RequestCtx, ResponseOutcome,
@@ -105,22 +106,54 @@ impl SpotifyProvider {
             .ok_or_else(|| PluginError::invalid_request("missing OAuth state"))?;
         let (verifier, redirect) = self.links.take(state)?;
         let client_id = self.web.cfg.require_client_id()?;
-        let grant = self.web.token_request(&[
-            ("grant_type", "authorization_code"),
-            ("code", &pasted.code),
-            ("redirect_uri", &redirect),
-            ("client_id", client_id),
-            ("code_verifier", &verifier),
-        ])?;
+        let grant = self
+            .web
+            .token_request(&[
+                ("grant_type", "authorization_code"),
+                ("code", &pasted.code),
+                ("redirect_uri", &redirect),
+                ("client_id", client_id),
+                ("code_verifier", &verifier),
+            ])
+            .map_err(|e| link_log("token exchange", e))?;
         let cred = Credential::from_grant(grant, None)?;
-        let me: Me = self.web.get_json("/me", &[], &cred.access_token)?;
+        // The shared librespot client id is often rate limited on the Web
+        // API; the token is valid, so take the user id from the AP login.
+        let (id, display) = match self.web.get_json::<Me>("/me", &[], &cred.access_token) {
+            Ok(me) => {
+                let display = me.display_name.filter(|d| !d.is_empty());
+                (me.id.clone(), display.unwrap_or(me.id))
+            }
+            Err(e) if e.status == 429 || e.status >= 500 => {
+                link_log("GET /v1/me", e);
+                let id = self
+                    .streamer
+                    .source
+                    .user_id(&cred.access_token)
+                    .map_err(|e| link_log("AP username", e))?;
+                (id.clone(), id)
+            }
+            Err(e) => return Err(link_log("GET /v1/me", e)),
+        };
         Ok(json!({
-            "account_id": format!("sp-{}", me.id),
-            "display": me.display_name.filter(|d| !d.is_empty()).unwrap_or_else(|| me.id.clone()),
+            "account_id": format!("sp-{id}"),
+            "display": display,
             "generation": 1,
             "credential": cred.encode()?
         }))
     }
+}
+
+/// The host reports link failures without saying which upstream call broke.
+fn link_log(step: &str, e: PluginError) -> PluginError {
+    let _ = writeln!(
+        std::io::stderr(),
+        "link: {step} failed: {}: {} (HTTP {})",
+        e.code,
+        e.message,
+        e.status
+    );
+    e
 }
 
 impl ProviderHandler for SpotifyProvider {

@@ -31,6 +31,7 @@ pub(crate) struct Stats {
     pub(crate) following_calls: AtomicUsize,
     pub(crate) writes: Mutex<Vec<String>>,
     pub(crate) redirects: Mutex<Vec<String>>,
+    pub(crate) me_rate_limited: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) struct Req {

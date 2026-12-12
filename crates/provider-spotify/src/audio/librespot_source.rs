@@ -67,6 +67,12 @@ impl LibrespotSource {
         {
             return Ok(s.clone());
         }
+        let session = self.connect(token)?;
+        sessions.insert(account_id.to_owned(), session.clone());
+        Ok(session)
+    }
+
+    fn connect(&self, token: &str) -> Result<Session, PluginError> {
         let mut cfg = SessionConfig::default();
         cfg.client_id.clone_from(&self.client_id);
         cfg.proxy.clone_from(&self.proxy);
@@ -75,9 +81,7 @@ impl LibrespotSource {
             let session = Session::new(cfg, None);
             session.connect(creds, false).await.map(|()| session)
         });
-        let session = session.map_err(|e| classify_error(e.kind, &e.to_string()))?;
-        sessions.insert(account_id.to_owned(), session.clone());
-        Ok(session)
+        session.map_err(|e| classify_error(e.kind, &e.to_string()))
     }
 }
 
@@ -132,6 +136,26 @@ impl AudioSource for LibrespotSource {
             })
         })?;
         Ok(Arc::new(handle))
+    }
+
+    /// AP login answers with the canonical username, which is the Web API
+    /// user id; the session is kept for the first playback.
+    fn user_id(&self, access_token: &str) -> Result<String, PluginError> {
+        let session = self.connect(access_token)?;
+        let user = session.username();
+        if user.is_empty() {
+            return Err(PluginError::new(
+                "upstream.librespot",
+                "access point returned no username",
+                true,
+            )
+            .with_status(502));
+        }
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(format!("sp-{user}"), session);
+        Ok(user)
     }
 }
 

@@ -32,6 +32,9 @@ pub(crate) trait AudioSource: Send + Sync {
         access_token: &str,
         track_id: &str,
     ) -> Result<Arc<dyn AudioHandle>, PluginError>;
+
+    /// Spotify user id behind `access_token`, resolved without the Web API.
+    fn user_id(&self, access_token: &str) -> Result<String, PluginError>;
 }
 
 pub(crate) struct SlicedReader {

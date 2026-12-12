@@ -110,6 +110,28 @@ impl AudioSource for HttpSource {
             })?;
         Ok(Arc::new(handle))
     }
+
+    fn user_id(&self, access_token: &str) -> Result<String, PluginError> {
+        let mut resp = self
+            .agent
+            .get(&format!("{}/username", self.base))
+            .header("Authorization", &format!("Bearer {access_token}"))
+            .call()
+            .map_err(|e| {
+                PluginError::new("upstream.transport", format!("HTTP error: {e}"), true)
+                    .with_status(502)
+            })?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(status_to_error(status));
+        }
+        let name = resp.body_mut().read_to_string().unwrap_or_default();
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(status_to_error(502));
+        }
+        Ok(name.to_owned())
+    }
 }
 
 impl AudioHandle for HttpHandle {

@@ -80,3 +80,28 @@ fn librespot_client_id_is_used_without_settings() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn rate_limited_profile_falls_back_to_the_ap_username() -> Result<(), String> {
+    let server = MockSpotify::start()?;
+    server
+        .stats
+        .me_rate_limited
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut p = spawn(&server)?;
+    let (_, state, challenge) = begin(&mut p, &json!({}))?;
+    *server
+        .stats
+        .expected_challenge
+        .lock()
+        .map_err(|e| e.to_string())? = Some(challenge);
+    let done = ok(p.rpc(
+        "account.complete_link",
+        None,
+        &json!({ "secret": "mock-code", "state": state }),
+    )?)?;
+    assert_eq!(s(Some(&done), "account_id"), Some("sp-mockuser"));
+    assert_eq!(s(Some(&done), "display"), Some("mockuser"));
+    assert!(s(Some(&done), "credential").is_some_and(|c| c.contains("at-linked")));
+    Ok(())
+}

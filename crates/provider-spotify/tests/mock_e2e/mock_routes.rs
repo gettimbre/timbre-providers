@@ -27,6 +27,18 @@ pub(crate) fn extra(req: &Req, stats: &Stats) -> Option<Reply> {
     }
     let parts: Vec<&str> = req.path.split('/').collect();
     let reply = match parts.as_slice() {
+        ["", "me"]
+            if stats
+                .me_rate_limited
+                .load(std::sync::atomic::Ordering::Relaxed) =>
+        {
+            Reply(
+                429,
+                vec!["Retry-After: 30".into()],
+                b"{\"error\":{\"status\":429}}".to_vec(),
+            )
+        }
+        ["", "audio", "username"] => Reply(200, Vec::new(), b"mockuser".to_vec()),
         ["", "artists", AR, "top-tracks"] => {
             json_reply(200, &json!({ "tracks": [track(T_OK), track(T_GEO)] }))
         }
