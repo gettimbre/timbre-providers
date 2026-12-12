@@ -1,7 +1,14 @@
 # timbre-providers
 
-External out-of-process `timbre-provider-v1` plugins maintained independently
-from the Timbre server core.
+Music provider plugins for [Timbre](https://github.com/lunateque/timbre). Each
+crate builds one standalone binary that a Timbre server launches as a child
+process and talks to over the `timbre-provider-v1` protocol: search, metadata,
+the user's library and audio from one streaming service. The server core stays
+free of any service-specific code; everything that knows about SoundCloud,
+Spotify, Yandex Music, YouTube Music, Qobuz, TIDAL or Bandcamp lives here.
+
+Rules for changing a plugin are in [AGENTS.md](AGENTS.md) and in each crate's
+own AGENTS.md.
 
 ## Included Providers
 
@@ -105,15 +112,80 @@ from the Timbre server core.
     collection, wishlist and followed artists as `account` items; purchases
     carry download availability flags in `ext`, never download links.
 
-Setting up credentials and `timbre.toml` blocks for each provider:
-[SETUP_PROVIDERS.md](SETUP_PROVIDERS.md).
+## Build
 
-## Building & Verifying
+Needs the Rust toolchain from `rust-toolchain.toml` (rustup installs it) and
+[just](https://github.com/casey/just). The SDK comes from the public Timbre
+repo at the rev pinned in `Cargo.toml`, so a plain clone builds:
 
 ```sh
-cargo build --release --bin provider-soundcloud --bin provider-spotify --bin provider-yandex --bin provider-ytm --bin provider-qobuz --bin provider-tidal --bin provider-bandcamp
-cargo test
+cargo build --release --locked -p provider-qobuz      # one plugin
+cargo build --release --locked --workspace            # all of them
 ```
 
-Run protocol conformance against a local mock or live target with
-`timbre-plugin-conformance` from `../timbre/plugin-sdk`.
+Binaries land in `target/release/provider-<id>[.exe]`.
+
+## Checks
+
+```sh
+just setup   # once: installs the pinned cargo-deny
+just ci      # fmt, clippy -D warnings, cargo deny, tests
+```
+
+`just ci` first installs `timbre-plugin-conformance` from the pinned SDK rev
+into `target/conformance`; every crate's mock e2e suite runs it against the
+plugin. To use another build of the tool, set `TIMBRE_CONFORMANCE_BIN`.
+`.github/workflows/ci.yml` runs the same gate.
+
+## Local SDK
+
+To build against a Timbre checkout next to this repo (`../timbre`) instead of
+the pinned rev, create `.cargo/config.toml` (ignored by git):
+
+```toml
+[patch."https://github.com/lunateque/timbre.git"]
+timbre-provider-sdk = { path = "../timbre/plugin-sdk" }
+```
+
+The patch rewrites the SDK entry in `Cargo.lock`, so `--locked` and `just ci`
+refuse to run while it is in place; use plain `cargo test`, and point
+`TIMBRE_CONFORMANCE_BIN` at `../timbre/plugin-sdk/target/debug/timbre-plugin-conformance`
+if the protocol changed. Do not commit `Cargo.lock` while patched. When the
+SDK change is on Timbre's `main`, move the `rev` in `Cargo.toml`, delete the
+patch and run `just ci`.
+
+## Adding a plugin to a Timbre server
+
+Timbre runs a plugin only if its SHA-256 matches the pin in the server
+config, so every rebuild needs a new pin. Build, hash, then add a block to
+`timbre.toml`:
+
+```sh
+cargo build --release --locked -p provider-qobuz
+sha256sum target/release/provider-qobuz        # Linux
+shasum -a 256 target/release/provider-qobuz    # macOS
+(Get-FileHash target/release/provider-qobuz.exe).Hash.ToLower()   # PowerShell
+```
+
+```toml
+[providers.plugins.qobuz]
+binary = "/opt/timbre/plugins/provider-qobuz"
+sha256 = "<64 hex chars from above>"
+
+[providers.plugins.qobuz.env]
+TIMBRE_QOBUZ_APP_ID = "<app id>"
+TIMBRE_QOBUZ_APP_SECRET = "<app secret>"
+```
+
+On Windows, `pwsh -File scripts/print-toml.ps1 -Build` builds the plugins and
+prints these blocks with real paths and hashes and placeholder settings. Fill
+credentials in `timbre.toml` only; never commit it or a filled-in
+`plugins.toml`. What each provider needs is in
+[SETUP_PROVIDERS.md](SETUP_PROVIDERS.md); with the server's setup wizard the
+same settings can be entered in the client instead.
+
+## License
+
+Not decided yet. The workspace manifest still says `MIT`, but the plugins
+statically link `timbre-provider-sdk`, which is `AGPL-3.0-only`. Do not
+distribute binaries until this is settled.
