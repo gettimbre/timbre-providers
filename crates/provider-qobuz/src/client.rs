@@ -111,23 +111,37 @@ fn hex(bytes: &[u8]) -> String {
 
 pub(crate) struct QobuzClient {
     agent: Agent,
+    media: Agent,
     pub(crate) cfg: Config,
 }
 
 impl QobuzClient {
     pub(crate) fn new(cfg: Config) -> Result<Self, String> {
-        let mut builder = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(25)))
-            .http_status_as_error(false);
-        if let Some(p) = cfg.proxy.as_deref() {
-            let proxy =
-                ureq::Proxy::new(p).map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?;
-            builder = builder.proxy(Some(proxy));
-        }
-        Ok(Self {
-            agent: builder.build().into(),
-            cfg,
-        })
+        Self::with_api_timeout(cfg, Duration::from_secs(25))
+    }
+
+    fn with_api_timeout(cfg: Config, api_timeout: Duration) -> Result<Self, String> {
+        let proxy = cfg
+            .proxy
+            .as_deref()
+            .map(ureq::Proxy::new)
+            .transpose()
+            .map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?;
+        let agent = Agent::config_builder()
+            .timeout_global(Some(api_timeout))
+            .http_status_as_error(false)
+            .proxy(proxy.clone())
+            .build()
+            .into();
+        // Proxied bodies drain at the host's pace and may pause for minutes.
+        let media = Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(20)))
+            .http_status_as_error(false)
+            .proxy(proxy)
+            .build()
+            .into();
+        Ok(Self { agent, media, cfg })
     }
 
     pub(crate) fn app_id(&self) -> Result<&str, PluginError> {
@@ -225,7 +239,7 @@ impl QobuzClient {
         start: u64,
         end: u64,
     ) -> Result<Response<Body>, PluginError> {
-        self.agent
+        self.media
             .get(url)
             .header("User-Agent", UA)
             .header("Range", &format!("bytes={start}-{end}"))
@@ -277,6 +291,55 @@ mod tests {
         assert_eq!(status_error(401, None).code, "auth.unauthorized");
         assert!(status_error(429, Some(30)).message.contains("30"));
         assert_eq!(media_status(403).code, "upstream.url_expired");
+    }
+
+    #[test]
+    fn media_body_may_outlast_the_api_timeout() -> Result<(), String> {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        const LEN: usize = 6;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut s, _) = listener.accept()?;
+            let mut r = BufReader::new(s.try_clone()?);
+            let mut line = String::new();
+            while r.read_line(&mut line)? > 2 {
+                line.clear();
+            }
+            write!(
+                s,
+                "HTTP/1.1 206 X\r\nContent-Length: {LEN}\r\nContent-Range: bytes 0-{}/{LEN}\r\nConnection: close\r\n\r\n",
+                LEN - 1
+            )?;
+            for b in 0..LEN {
+                s.write_all(&[u8::try_from(b).unwrap_or(0)])?;
+                s.flush()?;
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            Ok(())
+        });
+        let cfg = Config {
+            api_base: format!("http://{addr}"),
+            app_id: None,
+            app_secret: None,
+            proxy: None,
+            proxied: true,
+        };
+        let client = QobuzClient::with_api_timeout(cfg, Duration::from_secs(1))?;
+        let resp = client
+            .get_range(&format!("http://{addr}/media"), 0, 5)
+            .map_err(|e| e.message)?;
+        let mut body = Vec::new();
+        resp.into_body()
+            .into_reader()
+            .read_to_end(&mut body)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(body.len(), LEN);
+        server
+            .join()
+            .map_err(|_| "server panicked".to_owned())?
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     #[test]
