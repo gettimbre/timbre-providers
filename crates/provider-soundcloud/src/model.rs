@@ -2,6 +2,7 @@
 //! private `secret_token`s), and artwork key normalization.
 
 use serde::Deserialize;
+use std::fmt;
 use url::Url;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -85,7 +86,7 @@ pub(crate) struct ScExtra {
     pub(crate) bpm: Option<f64>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct ScTrack {
     pub(crate) id: u64,
     #[serde(default)]
@@ -151,7 +152,7 @@ pub(crate) fn is_private_sharing(sharing: Option<&str>) -> bool {
     sharing.is_some_and(|s| !s.eq_ignore_ascii_case("public"))
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct ScPlaylist {
     pub(crate) id: u64,
     #[serde(default)]
@@ -210,19 +211,71 @@ pub(crate) struct ScLikeEntry {
     pub(crate) playlist: Option<ScPlaylist>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TrackKey {
     pub(crate) id: u64,
     pub(crate) secret_token: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum CollectionKey {
     Likes,
     Playlist {
         id: u64,
         secret_token: Option<String>,
     },
+}
+
+const REDACTED: &str = "[REDACTED]";
+
+fn redact(secret: Option<&String>) -> Option<&'static str> {
+    secret.map(|_| REDACTED)
+}
+
+impl fmt::Debug for ScTrack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScTrack")
+            .field("id", &self.id)
+            .field("title", &self.title)
+            .field(
+                "track_authorization",
+                &redact(self.track_authorization.as_ref()),
+            )
+            .field("secret_token", &redact(self.secret_token.as_ref()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for ScPlaylist {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScPlaylist")
+            .field("id", &self.id)
+            .field("title", &self.title)
+            .field("secret_token", &redact(self.secret_token.as_ref()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for TrackKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrackKey")
+            .field("id", &self.id)
+            .field("secret_token", &redact(self.secret_token.as_ref()))
+            .finish()
+    }
+}
+
+impl fmt::Debug for CollectionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Likes => f.write_str("Likes"),
+            Self::Playlist { id, secret_token } => f
+                .debug_struct("Playlist")
+                .field("id", id)
+                .field("secret_token", &redact(secret_token.as_ref()))
+                .finish(),
+        }
+    }
 }
 
 pub(crate) fn strip_provider_prefix(raw: &str) -> &str {
@@ -362,4 +415,28 @@ pub(crate) fn preset_kbps(preset: &str) -> Option<u32> {
 
 pub(crate) fn is_he_aac_mime(mime_lower: &str) -> bool {
     mime_lower.contains("mp4a.40.5") || mime_lower.contains("mp4a.40.29")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_secret_tokens() -> Result<(), String> {
+        let key = parse_track_key("t.7.s-hidden42");
+        let printed = format!("{key:?}");
+        assert!(printed.contains("[REDACTED]"));
+        assert!(!printed.contains("s-hidden42"));
+
+        let track: ScTrack = serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "track_authorization": "auth-hidden-77",
+            "secret_token": "s-hidden42"
+        }))
+        .map_err(|e| e.to_string())?;
+        let printed = format!("{track:?}");
+        assert!(!printed.contains("auth-hidden-77"));
+        assert!(!printed.contains("s-hidden42"));
+        Ok(())
+    }
 }

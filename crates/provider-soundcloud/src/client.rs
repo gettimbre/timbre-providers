@@ -132,14 +132,24 @@ impl ScHttpClient {
         self.get_url_json(parsed.as_str(), oauth_token)
     }
 
-    /// Execute a `GET` request against an absolute `SoundCloud` API/media URL
+    /// Execute a `GET` request against an absolute `SoundCloud` API URL
     /// (such as `transcoding.url` or `next_href`), ensuring `client_id` is
-    /// present and refreshed once if rejected with `401`/`403`.
+    /// present and refreshed once if rejected with `401`/`403`. URLs off the
+    /// API origin are refused: they come from upstream JSON and would carry
+    /// the OAuth header and `track_authorization`.
     pub(crate) fn get_url_json<T: DeserializeOwned>(
         &self,
         raw_url: &str,
         oauth_token: Option<&str>,
     ) -> Result<T, PluginError> {
+        if !self.is_api_url(raw_url) {
+            return Err(PluginError::new(
+                "upstream.foreign_url",
+                "upstream pointed a request outside the API origin",
+                false,
+            )
+            .with_status(502));
+        }
         let mut active_cid = self.ensure_client_id(None)?;
         for cid_attempt in 0_u8..2 {
             let signed_url = attach_client_id(raw_url, &active_cid)?;
@@ -382,4 +392,40 @@ pub(crate) fn scan_js_for_client_id(js: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offline_client() -> ScHttpClient {
+        ScHttpClient {
+            agent: Agent::config_builder().build().into(),
+            api_base: "https://api-v2.soundcloud.com".to_owned(),
+            web_base: "https://soundcloud.com".to_owned(),
+            art_base: DEFAULT_ART_BASE.to_owned(),
+            configured_client_id: Some("cid".to_owned()),
+            client_id: Mutex::new(Some("cid".to_owned())),
+            bucket: Mutex::new(TokenBucket::new(true)),
+        }
+    }
+
+    #[test]
+    fn oauth_request_to_foreign_origin_is_refused() {
+        let client = offline_client();
+        for url in [
+            "https://evil.example/media/soundcloud:tracks:1/stream/hls",
+            "http://api-v2.soundcloud.com/media/x",
+            "https://api-v2.soundcloud.com.evil.example/media/x",
+        ] {
+            let err = client
+                .get_url_json::<serde_json::Value>(url, Some("user-token"))
+                .err();
+            assert_eq!(
+                err.map(|e| e.code),
+                Some("upstream.foreign_url".to_owned()),
+                "{url}"
+            );
+        }
+    }
 }
