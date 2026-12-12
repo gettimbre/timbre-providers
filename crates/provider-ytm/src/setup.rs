@@ -17,27 +17,37 @@ pub(crate) fn config_fields() -> Vec<ConfigFieldSpec> {
     ]
 }
 
+/// Google's sign-in page, landing on `YouTube` Music once the session exists.
+pub(crate) const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
+
+/// Manual path, shared by the paste screens and `account.begin_link`.
+pub(crate) const PASTE_STEPS: &str = "Sign in at https://music.youtube.com in a private window, copy the Cookie request header of any music.youtube.com request from DevTools Network (it must contain SAPISID), paste it here, then close the private window without signing out. A signed-in tab left open keeps rotating the cookies and signs this copy out.";
+
+/// Shown beside the login window and again on the paste screen the client
+/// falls back to when the window cannot open or capture fails.
+const WINDOW_STEPS: &str = "Sign in to your Google account in the window that opens. It closes by itself once YouTube Music has your session, and nothing stays signed in on this computer. If the window does not open or you prefer to paste: sign in at https://music.youtube.com in a private window, copy the Cookie request header of any music.youtube.com request from DevTools Network (it must contain SAPISID), paste it here, then close the private window without signing out.";
+
 pub(crate) fn auth_hints() -> Vec<AuthHint> {
     vec![
         AuthHint::BrowserSession {
-            login_url: "https://music.youtube.com".into(),
+            login_url: LOGIN_URL.into(),
             cookie_domain: ".youtube.com".into(),
             capture_kind: CaptureKind::CookieHeader,
             cookie_names: vec!["SAPISID".into(), "__Secure-3PAPISID".into()],
             header_name: None,
             url_prefix: None,
-            allow_embedded_webview: false,
-            instructions: "Open a private window, sign in at https://music.youtube.com, copy the Cookie request header of any music.youtube.com request from DevTools Network (it must contain SAPISID), then close the private window without signing out. A tab left open keeps rotating the cookies and signs this copy out within the hour.".into(),
+            allow_embedded_webview: true,
+            instructions: WINDOW_STEPS.into(),
         },
         AuthHint::PasteSecret {
-            instructions: Some("In a private window sign in at https://music.youtube.com, copy the Cookie header of any music.youtube.com request from DevTools Network, then close the window without signing out.".into()),
+            instructions: Some(PASTE_STEPS.into()),
         },
     ]
 }
 
 #[cfg(test)]
 mod tests {
-    use timbre_provider_sdk::AuthHint;
+    use timbre_provider_sdk::{AuthHint, CaptureKind};
 
     #[test]
     fn setup_texts_link_to_where_credentials_come_from() {
@@ -56,5 +66,45 @@ mod tests {
                 assert!(help.contains("https://"), "{}: {help}", field.key);
             }
         }
+    }
+
+    #[test]
+    fn login_window_first_with_paste_fallback() -> Result<(), String> {
+        let hints = super::auth_hints();
+        let [
+            AuthHint::BrowserSession {
+                login_url,
+                cookie_domain,
+                capture_kind,
+                cookie_names,
+                allow_embedded_webview,
+                instructions,
+                ..
+            },
+            AuthHint::PasteSecret {
+                instructions: Some(paste),
+            },
+        ] = hints.as_slice()
+        else {
+            return Err(format!(
+                "expected a login window then a paste fallback: {hints:?}"
+            ));
+        };
+        assert!(*allow_embedded_webview);
+        assert_eq!(*capture_kind, CaptureKind::CookieHeader);
+        assert_eq!(cookie_domain, ".youtube.com");
+        assert!(cookie_names.iter().any(|n| n == "SAPISID"));
+        assert!(login_url.starts_with("https://accounts.google.com/"));
+        assert!(login_url.contains("continue=https%3A%2F%2Fmusic.youtube.com"));
+        assert!(!login_url.contains(char::is_whitespace));
+        assert!(instructions.contains("window that opens"));
+        for text in [instructions, paste] {
+            assert!(text.contains("private window"), "{text}");
+            assert!(text.contains("SAPISID"), "{text}");
+            // The host drops setup texts over 1024 bytes or with control characters.
+            assert!(text.len() <= 1024, "{} bytes", text.len());
+            assert!(text.is_ascii() && !text.contains(char::is_control));
+        }
+        Ok(())
     }
 }

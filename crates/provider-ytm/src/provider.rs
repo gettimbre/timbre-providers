@@ -208,7 +208,7 @@ impl ProviderHandler for YtmProvider {
         let value = match req.op.as_str() {
             "account.begin_link" => json!({
                 "kind": "token_prompt",
-                "instructions": "Sign in to music.youtube.com in a private window, copy the request `Cookie` header from the browser dev tools, paste it here, then close the private window without signing out. It stays on this server and is only sent to YouTube Music."
+                "instructions": crate::setup::PASTE_STEPS
             }),
             "account.complete_link" => self.complete_link(p)?,
             "art.url" => {

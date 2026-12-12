@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
-use timbre_provider_sdk::AccountContext;
+use timbre_provider_sdk::{AccountContext, AuthHint};
 
 pub(crate) const GOOD_COOKIE: &str = "HSID=h; SSID=s; SAPISID=good; __Secure-3PAPISID=good";
 
@@ -99,6 +99,16 @@ fn cookie_link_validates_session_and_signs_requests() -> Result<(), String> {
     let server = MockYtm::start()?;
     let mut p = spawn(&server, "http", false, &[])?;
     assert_eq!(p.hello.provider_id, "ytm");
+    assert!(matches!(
+        p.hello.auth_hints.as_slice(),
+        [
+            AuthHint::BrowserSession {
+                allow_embedded_webview: true,
+                ..
+            },
+            AuthHint::PasteSecret { .. }
+        ]
+    ));
     let begin = ok(p.rpc("account.begin_link", None, &json!({}))?)?;
     assert_eq!(begin.get("kind"), Some(&json!("token_prompt")));
     let done = ok(p.rpc(
@@ -109,6 +119,12 @@ fn cookie_link_validates_session_and_signs_requests() -> Result<(), String> {
     assert_eq!(done.get("account_id"), Some(&json!("ytm-mockuser")));
     assert_eq!(done.get("display"), Some(&json!("Mock User")));
     assert_eq!(done.get("credential"), Some(&json!(GOOD_COOKIE)));
+    let pasted = ok(p.rpc(
+        "account.complete_link",
+        None,
+        &json!({ "method": "paste_secret", "secret": GOOD_COOKIE }),
+    )?)?;
+    assert_eq!(pasted.get("account_id"), Some(&json!("ytm-mockuser")));
     let stale = p.rpc(
         "account.complete_link",
         None,
