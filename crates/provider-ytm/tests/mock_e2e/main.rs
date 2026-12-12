@@ -126,6 +126,32 @@ fn cookie_link_validates_session_and_signs_requests() -> Result<(), String> {
 }
 
 #[test]
+fn rotated_cookies_go_back_to_the_vault_once() -> Result<(), String> {
+    let server = MockYtm::start()?;
+    let mut p = spawn(&server, "http", false, &[])?;
+    let cookie = format!("{GOOD_COOKIE}; SIDCC=old; ROTATE=1");
+    let acct = account(&cookie);
+    ok(p.rpc("search", Some(&acct), &json!({ "query": "synth" }))?)?;
+    assert_eq!(p.credential_updates.len(), 1);
+    let update = p.credential_updates.first().ok_or("no update")?;
+    assert_eq!(update.get("account"), Some(&json!("ytm-mockuser")));
+    assert_eq!(update.get("generation"), Some(&json!(2)));
+    let rotated = update
+        .get("credential")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(rotated, format!("{GOOD_COOKIE}; SIDCC=rotated; ROTATE=1"));
+    let next = AccountContext {
+        version: 2,
+        ..account(&rotated)
+    };
+    ok(p.rpc("search", Some(&next), &json!({ "query": "synth" }))?)?;
+    assert_eq!(p.credential_updates.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn search_and_fetch_carry_full_metadata() -> Result<(), String> {
     let server = MockYtm::start()?;
     let mut p = spawn(&server, "http", false, &[])?;

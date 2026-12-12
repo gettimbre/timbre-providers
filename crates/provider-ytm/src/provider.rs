@@ -13,8 +13,8 @@ use crate::stream::Streamer;
 use crate::ytdlp::YtDlp;
 use serde_json::{Value, json};
 use timbre_provider_sdk::{
-    AuthKind, Capability, Delivery, PROTOCOL_VERSION, PluginError, PluginHello, ProviderHandler,
-    Request, RequestCtx, ResponseOutcome,
+    AccountContext, AuthKind, Capability, Delivery, PROTOCOL_VERSION, PluginError, PluginHello,
+    ProviderHandler, Request, RequestCtx, ResponseOutcome,
 };
 
 pub(crate) struct YtmProvider {
@@ -71,6 +71,22 @@ impl YtmProvider {
         })
     }
 
+    /// Runs `op` and hands rotated cookies back to the vault whatever the
+    /// outcome, so the next request starts from the jar Google expects.
+    fn with_api(
+        &self,
+        sink: &dyn CredentialSink,
+        req: &Request,
+        op: impl FnOnce(&Api<'_>) -> Result<Value, PluginError>,
+    ) -> Result<Value, PluginError> {
+        let api = self.api(req)?;
+        let out = op(&api);
+        if let (Some(account), Some(session)) = (req.account.as_ref(), api.session.as_ref()) {
+            persist_rotation(sink, account, session);
+        }
+        out
+    }
+
     fn complete_link(&self, params: &Value) -> Result<Value, PluginError> {
         let raw = params
             .get("secret")
@@ -114,8 +130,38 @@ impl YtmProvider {
             "account_id": account_id,
             "display": display,
             "generation": 1,
-            "credential": session.cookie
+            "credential": session.cookie()
         }))
+    }
+}
+
+pub(crate) trait CredentialSink {
+    fn publish(
+        &self,
+        account: &str,
+        generation: u64,
+        credential: String,
+    ) -> Result<bool, PluginError>;
+}
+
+impl CredentialSink for RequestCtx {
+    fn publish(
+        &self,
+        account: &str,
+        generation: u64,
+        credential: String,
+    ) -> Result<bool, PluginError> {
+        self.emit_credentials_updated(account, generation, credential)
+    }
+}
+
+/// A lost CAS race or a failed ack only costs this rotation; the host still
+/// holds a session that worked a moment ago.
+fn persist_rotation(sink: &dyn CredentialSink, account: &AccountContext, session: &Session) {
+    if let Some(cookie) = session.rotated()
+        && cookie != account.credential.trim()
+    {
+        let _ = sink.publish(&account.id, account.version.saturating_add(1), cookie);
     }
 }
 
@@ -155,14 +201,14 @@ impl ProviderHandler for YtmProvider {
 
     fn handle_request(
         &self,
-        _ctx: &RequestCtx,
+        ctx: &RequestCtx,
         req: Request,
     ) -> Result<ResponseOutcome, PluginError> {
         let p = &req.params;
         let value = match req.op.as_str() {
             "account.begin_link" => json!({
                 "kind": "token_prompt",
-                "instructions": "Open music.youtube.com signed in, copy the request `Cookie` header from the browser dev tools and paste it here. It stays on this server and is only sent to YouTube Music."
+                "instructions": "Sign in to music.youtube.com in a private window, copy the request `Cookie` header from the browser dev tools, paste it here, then close the private window without signing out. It stays on this server and is only sent to YouTube Music."
             }),
             "account.complete_link" => self.complete_link(p)?,
             "art.url" => {
@@ -171,14 +217,18 @@ impl ProviderHandler for YtmProvider {
                     art_url(key).ok_or_else(|| PluginError::invalid_request("invalid art_key"))?;
                 json!({ "url": url, "expires_at_ms": null })
             }
-            "search" => search(&self.api(&req)?, &self.pager, p)?,
-            "fetch" => fetch(&self.api(&req)?, p)?,
-            "collections" => collections(&self.api(&req)?, &self.library, &self.pager, p)?,
-            "lyrics" => discovery::lyrics(&self.api(&req)?, p)?,
-            "album" => discovery::album(&self.api(&req)?, p)?,
-            "artist" => discovery::artist(&self.api(&req)?, p)?,
-            "related" => discovery::related(&self.api(&req)?, p)?,
-            "collection_items" => collection_items(&self.api(&req)?, &self.pager, p)?,
+            "search" => self.with_api(ctx, &req, |a| search(a, &self.pager, p))?,
+            "fetch" => self.with_api(ctx, &req, |a| fetch(a, p))?,
+            "collections" => {
+                self.with_api(ctx, &req, |a| collections(a, &self.library, &self.pager, p))?
+            }
+            "lyrics" => self.with_api(ctx, &req, |a| discovery::lyrics(a, p))?,
+            "album" => self.with_api(ctx, &req, |a| discovery::album(a, p))?,
+            "artist" => self.with_api(ctx, &req, |a| discovery::artist(a, p))?,
+            "related" => self.with_api(ctx, &req, |a| discovery::related(a, p))?,
+            "collection_items" => {
+                self.with_api(ctx, &req, |a| collection_items(a, &self.pager, p))?
+            }
             "locate" => self.streamer.locate(&self.web, p)?,
             "read" => return self.streamer.read(&self.web, p),
             other => {
@@ -188,5 +238,45 @@ impl ProviderHandler for YtmProvider {
             }
         };
         Ok(ResponseOutcome::json(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Sink(RefCell<Vec<(String, u64, String)>>);
+
+    impl CredentialSink for Sink {
+        fn publish(&self, a: &str, g: u64, c: String) -> Result<bool, PluginError> {
+            self.0.borrow_mut().push((a.to_owned(), g, c));
+            Ok(true)
+        }
+    }
+
+    fn account(cookie: &str) -> AccountContext {
+        AccountContext {
+            id: "acct".into(),
+            version: 4,
+            credential: cookie.into(),
+        }
+    }
+
+    #[test]
+    fn rotated_cookies_are_published_with_next_generation() -> Result<(), PluginError> {
+        let acct = account("SIDCC=old; SAPISID=k");
+        let session = Session::parse(&acct.credential)?;
+        let sink = Sink::default();
+        persist_rotation(&sink, &acct, &session);
+        assert!(sink.0.borrow().is_empty());
+        session.absorb(["SIDCC=new; path=/; domain=.youtube.com"]);
+        persist_rotation(&sink, &acct, &session);
+        assert_eq!(
+            sink.0.borrow().as_slice(),
+            [("acct".to_owned(), 5, "SIDCC=new; SAPISID=k".to_owned())]
+        );
+        Ok(())
     }
 }

@@ -63,12 +63,19 @@ pub(crate) struct WebClient {
 
 pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
     match status {
-        401 | 403 => PluginError::new(
+        401 => PluginError::new(
             "auth.unauthorized",
             "YouTube Music rejected the session; re-link fresh cookies",
             false,
         )
         .with_status(401),
+        // Bot checks and region or attestation refusals also answer 403.
+        403 => PluginError::new(
+            "upstream.forbidden",
+            "YouTube Music refused the request (403); the linked session may still be valid",
+            true,
+        )
+        .with_status(403),
         404 => PluginError::new("not_found", "YouTube Music has no such entity", false)
             .with_status(404),
         429 => PluginError::new(
@@ -177,12 +184,20 @@ impl WebClient {
             }
             if let (Client::WebRemix, Some(s)) = (client, session) {
                 req = req
-                    .header("Cookie", &s.cookie)
+                    .header("Cookie", &s.cookie())
                     .header("Authorization", &s.authorization(&self.cfg.origin))
                     .header("X-Goog-AuthUser", "0");
             }
             let mut resp = req.send(payload.as_str()).map_err(|e| transport(&e))?;
             let status = resp.status().as_u16();
+            if let (Client::WebRemix, Some(s)) = (client, session) {
+                s.absorb(
+                    resp.headers()
+                        .get_all("set-cookie")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok()),
+                );
+            }
             if status == 429 {
                 let wait = retry_after(&resp);
                 if attempt < 2 && wait.is_some_and(|s| s <= MAX_RETRY_SLEEP_SECS) {
@@ -274,7 +289,9 @@ mod tests {
     #[test]
     fn statuses_map_to_closed_codes() {
         assert_eq!(status_error(401, None).status, 401);
-        assert_eq!(status_error(403, None).code, "auth.unauthorized");
+        assert_eq!(status_error(401, None).code, "auth.unauthorized");
+        assert_eq!(status_error(403, None).code, "upstream.forbidden");
+        assert!(status_error(403, None).retryable);
         assert!(status_error(429, Some(30)).message.contains("30"));
         assert!(status_error(503, None).retryable);
         assert_eq!(media_status(410).code, "upstream.url_expired");

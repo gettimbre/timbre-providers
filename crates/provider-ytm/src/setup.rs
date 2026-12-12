@@ -27,10 +27,10 @@ pub(crate) fn auth_hints() -> Vec<AuthHint> {
             header_name: None,
             url_prefix: None,
             allow_embedded_webview: false,
-            instructions: "Sign in at https://music.youtube.com in your regular browser, then copy the Cookie request header of any music.youtube.com request from DevTools Network (it must contain SAPISID).".into(),
+            instructions: "Open a private window, sign in at https://music.youtube.com, copy the Cookie request header of any music.youtube.com request from DevTools Network (it must contain SAPISID), then close the private window without signing out. A tab left open keeps rotating the cookies and signs this copy out within the hour.".into(),
         },
         AuthHint::PasteSecret {
-            instructions: Some("Open https://music.youtube.com and sign in, then copy the Cookie header of any music.youtube.com request from DevTools Network.".into()),
+            instructions: Some("In a private window sign in at https://music.youtube.com, copy the Cookie header of any music.youtube.com request from DevTools Network, then close the window without signing out.".into()),
         },
     ]
 }

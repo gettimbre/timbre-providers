@@ -133,7 +133,15 @@ fn read_req(stream: &TcpStream) -> Option<Req> {
 
 fn serve(mut stream: TcpStream, stats: &Stats, media: &[u8], base: &str) {
     let Some(req) = read_req(&stream) else { return };
-    let Reply(code, headers, body) = route(&req, stats, media, base);
+    let Reply(code, mut headers, body) = route(&req, stats, media, base);
+    if let Some(c) = req.headers.get("cookie")
+        && c.contains("ROTATE=1")
+        && !c.contains("SIDCC=rotated")
+    {
+        headers.push(
+            "Set-Cookie: SIDCC=rotated; expires=Sat, 12-Dec-2099 10:00:00 GMT; path=/; domain=.youtube.com; priority=high".into(),
+        );
+    }
     let mut head = format!(
         "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
