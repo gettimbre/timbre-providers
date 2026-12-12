@@ -1,6 +1,6 @@
 # timbre-providers
 
-Music provider plugins for [Timbre](https://github.com/lunateque/timbre). Each
+Music provider plugins for [Timbre](https://github.com/gettimbre/timbre). Each
 crate builds one standalone binary that a Timbre server launches as a child
 process and talks to over the `timbre-provider-v1` protocol: search, metadata,
 the user's library and audio from one streaming service. The server core stays
@@ -143,7 +143,7 @@ To build against a Timbre checkout next to this repo (`../timbre`) instead of
 the pinned rev, create `.cargo/config.toml` (ignored by git):
 
 ```toml
-[patch."https://github.com/lunateque/timbre.git"]
+[patch."https://github.com/gettimbre/timbre.git"]
 timbre-provider-sdk = { path = "../timbre/plugin-sdk" }
 ```
 
@@ -186,7 +186,5 @@ same settings can be entered in the client instead.
 
 ## License
 
-[MIT](LICENSE). `timbre-provider-sdk` is MIT from its relicensing commit on,
-while the Timbre server stays AGPL-3.0-only. Until the SDK `rev` in
-`Cargo.toml` reaches that commit the plugins still link an AGPL-3.0-only SDK,
-so do not distribute binaries before the bump.
+[MIT](LICENSE). The pinned `timbre-provider-sdk` is MIT as well; the Timbre
+server itself stays AGPL-3.0-only.

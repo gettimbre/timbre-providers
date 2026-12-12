@@ -34,10 +34,6 @@ crate = "webpki"
 expression = "ISC"
 license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
 
-# Covers the workspace crates and timbre-provider-sdk (publish = false).
-[licenses.private]
-ignore = true
-
 [bans]
 # librespot brings a second generation of rustls, hyper-rustls, rand and the
 # windows crates; a skip list for it would be longer than the rest of this file.
@@ -48,4 +44,4 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/lunateque/timbre.git"]
+allow-git = ["https://github.com/gettimbre/timbre.git"]

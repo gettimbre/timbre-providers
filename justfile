@@ -1,7 +1,7 @@
 set shell := ["sh", "-eu", "-c"]
 set windows-shell := ["sh", "-eu", "-c"]
 
-sdk_git := "https://github.com/lunateque/timbre.git"
+sdk_git := "https://github.com/gettimbre/timbre.git"
 sdk_rev := `sed -n 's/^timbre-provider-sdk = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml`
 
 # The whole gate; stops at the first failure.
