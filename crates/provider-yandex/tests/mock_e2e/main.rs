@@ -327,7 +327,7 @@ fn missing_or_wrong_sign_key_fails_cleanly() -> Result<(), String> {
     let server = MockYmServer::start()?;
     let mut no_key = spawn_with(&server, None)?;
     let res = no_key.rpc("locate", None, &json!({ "native": "t.101" }))?;
-    assert_eq!(err_code(res), Some("config.sign_key_missing".into()));
+    assert_eq!(err_code(res), Some("config_missing".into()));
     assert!(
         no_key
             .rpc("search", None, &json!({ "query": "x" }))?

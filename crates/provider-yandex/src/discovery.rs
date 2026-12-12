@@ -169,14 +169,9 @@ pub(crate) fn lyrics(
     token: Option<&str>,
 ) -> Result<Value, PluginError> {
     let id = want_track(target(params, None)?)?;
-    let key = client.sign_key().ok_or_else(|| {
-        PluginError::new(
-            "config.sign_key_missing",
-            "set TIMBRE_YM_SIGN_KEY to enable Yandex lyrics",
-            false,
-        )
-        .with_status(503)
-    })?;
+    let key = client
+        .sign_key()
+        .ok_or_else(|| PluginError::config_missing("TIMBRE_YM_SIGN_KEY"))?;
     if let Some(r) = lyrics_ref(client, &id, "LRC", key, token)? {
         let lines = parse_lrc(&client.get_text(&r.download_url)?);
         if !lines.is_empty() {

@@ -51,12 +51,8 @@ pub(crate) fn begin_link(client: &TidalClient) -> Result<Value, PluginError> {
 
 fn poll_error(status: u16, body: &Value) -> PluginError {
     match body.get("error").and_then(Value::as_str).unwrap_or("") {
-        "authorization_pending" | "slow_down" => PluginError::new(
-            "auth.pending",
-            "waiting for the code to be confirmed at link.tidal.com",
-            true,
-        )
-        .with_status(409),
+        "authorization_pending" => PluginError::auth_pending(),
+        "slow_down" => PluginError::auth_slow_down(),
         "expired_token" => PluginError::new(
             "auth.expired",
             "the device code expired; start linking again",
@@ -143,8 +139,10 @@ mod tests {
         let pending = poll_error(400, &json!({ "error": "authorization_pending" }));
         assert_eq!(
             (pending.code.as_str(), pending.retryable),
-            ("auth.pending", true)
+            ("auth_pending", true)
         );
+        let slow = poll_error(400, &json!({ "error": "slow_down" }));
+        assert_eq!((slow.code.as_str(), slow.status), ("auth_slow_down", 409));
         assert_eq!(
             poll_error(400, &json!({ "error": "expired_token" })).status,
             410

@@ -118,25 +118,17 @@ impl QobuzClient {
     }
 
     pub(crate) fn app_id(&self) -> Result<&str, PluginError> {
-        self.cfg.app_id.as_deref().ok_or_else(|| {
-            PluginError::new(
-                "config.app_id_missing",
-                "set TIMBRE_QOBUZ_APP_ID to your own Qobuz application id",
-                false,
-            )
-            .with_status(503)
-        })
+        self.cfg
+            .app_id
+            .as_deref()
+            .ok_or_else(|| PluginError::config_missing("TIMBRE_QOBUZ_APP_ID"))
     }
 
     pub(crate) fn app_secret(&self) -> Result<&str, PluginError> {
-        self.cfg.app_secret.as_deref().ok_or_else(|| {
-            PluginError::new(
-                "config.app_secret_missing",
-                "set TIMBRE_QOBUZ_APP_SECRET to stream; the catalog works without it",
-                false,
-            )
-            .with_status(503)
-        })
+        self.cfg
+            .app_secret
+            .as_deref()
+            .ok_or_else(|| PluginError::config_missing("TIMBRE_QOBUZ_APP_SECRET"))
     }
 
     /// `GET {api}/{endpoint}` (`post` sends the same pairs as a form body).

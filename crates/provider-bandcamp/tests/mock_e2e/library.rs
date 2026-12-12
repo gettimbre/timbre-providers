@@ -29,7 +29,7 @@ fn cookie_link_resolves_the_fan() -> Result<(), String> {
     let done = ok(p.rpc(
         "account.complete_link",
         None,
-        &json!({ "secret": format!("identity={GOOD_COOKIE}") }),
+        &json!({ "method": "browser_session", "secret": format!("identity={GOOD_COOKIE}") }),
     )?)?;
     assert_eq!(at(&done, "/account_id"), "bandcamp-4242");
     assert_eq!(at(&done, "/display"), "nightlistener");

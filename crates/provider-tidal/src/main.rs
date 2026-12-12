@@ -14,6 +14,7 @@ mod meta;
 mod model;
 mod provider;
 mod pump;
+mod setup;
 mod stream;
 mod token;
 

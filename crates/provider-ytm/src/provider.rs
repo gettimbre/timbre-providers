@@ -122,6 +122,8 @@ impl YtmProvider {
 impl ProviderHandler for YtmProvider {
     fn hello(&self) -> PluginHello {
         PluginHello {
+            config_fields: crate::setup::config_fields(),
+            auth_hints: crate::setup::auth_hints(),
             protocol: PROTOCOL_VERSION,
             provider_id: PROVIDER_ID.to_owned(),
             display_name: "YouTube Music".to_owned(),

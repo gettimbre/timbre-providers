@@ -175,14 +175,10 @@ impl TidalClient {
     }
 
     pub(crate) fn client_id(&self) -> Result<&str, PluginError> {
-        self.cfg.client_id.as_deref().ok_or_else(|| {
-            PluginError::new(
-                "config.client_id_missing",
-                "set TIMBRE_TIDAL_CLIENT_ID to your own TIDAL application client id",
-                false,
-            )
-            .with_status(503)
-        })
+        self.cfg
+            .client_id
+            .as_deref()
+            .ok_or_else(|| PluginError::config_missing("TIMBRE_TIDAL_CLIENT_ID"))
     }
 
     /// Form `POST {auth}/{endpoint}`; returns the status with the decoded body

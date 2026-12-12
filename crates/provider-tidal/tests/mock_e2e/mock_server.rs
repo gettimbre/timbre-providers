@@ -244,6 +244,7 @@ fn auth(req: &Req, ep: &str, stats: &Stats) -> Reply {
             "dev-code-1" => ok(&token_reply(GOOD_ACCESS, Some(GOOD_REFRESH), true)),
             "dev-code-nouser" => ok(&token_reply(GOOD_ACCESS, Some(GOOD_REFRESH), false)),
             "dev-expired" => oauth("expired_token"),
+            "dev-slow" => oauth("slow_down"),
             _ => oauth("invalid_grant"),
         },
         ("token", "refresh_token") => {

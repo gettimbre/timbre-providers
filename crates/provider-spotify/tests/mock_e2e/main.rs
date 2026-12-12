@@ -5,6 +5,7 @@ mod conformance;
 mod discovery;
 mod fixtures;
 mod ipc;
+mod link;
 mod mock_routes;
 mod mock_server;
 mod streaming;
@@ -145,7 +146,7 @@ fn pkce_link_flow_is_one_shot_and_byoc() -> Result<(), String> {
     let mut bare = PluginHarness::spawn(&[("TIMBRE_SPOTIFY_AUDIO_BASE", "http://127.0.0.1:9")])?;
     assert_eq!(
         code(bare.rpc("account.begin_link", None, &json!({}))?),
-        Some("config.client_id_missing".into())
+        Some("config_missing".into())
     );
     assert_eq!(
         code(bare.rpc("search", None, &json!({ "query": "x" }))?),

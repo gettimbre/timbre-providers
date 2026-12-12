@@ -100,7 +100,7 @@ fn missing_secret_blocks_streams_but_not_catalog() -> Result<(), String> {
     );
     let r = locate(&mut p, &json!({ "native": "t.1001" }))?;
     let err = r.clone().err().unwrap_or_default();
-    assert_eq!(code(r).as_deref(), Some("config.app_secret_missing"));
+    assert_eq!(code(r).as_deref(), Some("config_missing"));
     assert_eq!(at(&err, "/status"), 503);
     let read = p.read(
         Some(&account(GOOD_TOKEN)),
@@ -110,7 +110,7 @@ fn missing_secret_blocks_streams_but_not_catalog() -> Result<(), String> {
         read.err()
             .and_then(|e| at(&e, "/code").as_str().map(str::to_owned))
             .as_deref(),
-        Some("config.app_secret_missing")
+        Some("config_missing")
     );
     assert_eq!(server.stats.file_url_calls.load(Ordering::Relaxed), 0);
     Ok(())

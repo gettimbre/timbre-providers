@@ -5,6 +5,7 @@
 
 mod api;
 mod audio;
+mod callback;
 mod catalog;
 mod client;
 mod discovery;
@@ -13,6 +14,7 @@ mod meta;
 mod model;
 mod pkce;
 mod provider;
+mod setup;
 mod stream;
 mod token;
 mod typed;

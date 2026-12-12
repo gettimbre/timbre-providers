@@ -13,6 +13,7 @@ mod meta;
 mod model;
 mod provider;
 mod search;
+mod setup;
 mod wire;
 
 use provider::SoundCloudProvider;

@@ -54,7 +54,12 @@ impl QobuzProvider {
         let token = params
             .get("secret")
             .and_then(Value::as_str)
-            .map(str::trim)
+            .map(|s| {
+                let s = s.trim();
+                s.split_once(':')
+                    .filter(|(k, _)| k.trim().eq_ignore_ascii_case("x-user-auth-token"))
+                    .map_or(s, |(_, v)| v.trim())
+            })
             .filter(|s| !s.is_empty() && s.len() <= 512 && !s.contains(char::is_whitespace))
             .ok_or_else(|| PluginError::invalid_request("paste the Qobuz user_auth_token"))?;
         let resp = self.client.call(
@@ -82,6 +87,8 @@ impl QobuzProvider {
 impl ProviderHandler for QobuzProvider {
     fn hello(&self) -> PluginHello {
         PluginHello {
+            config_fields: crate::setup::config_fields(),
+            auth_hints: crate::setup::auth_hints(),
             protocol: PROTOCOL_VERSION,
             provider_id: PROVIDER_ID.to_owned(),
             display_name: "Qobuz".to_owned(),

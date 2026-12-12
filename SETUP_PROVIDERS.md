@@ -11,6 +11,10 @@ own: nothing ships in this repository, and nothing here should be committed.
 3. Open Sources in the client, pick the provider and press Link (or just
    browse if the provider works without an account).
 
+With the server's setup wizard the same settings can be entered in Sources
+instead of `timbre.toml`: every plugin announces its fields and link flows in
+`HELLO`, and the env lines below stay as a fallback.
+
 Common options for every block: `proxy_url = "socks5://..."` (becomes
 `TIMBRE_PROXY_URL`), `requires_account = true|false` to override what the
 plugin announces.
@@ -28,16 +32,17 @@ plugin announces.
 - Link: paste your Yandex Music OAuth token. Opens My Wave, likes, own,
   liked and generated playlists (Плейлист дня, Дежавю, Премьера, Тайник).
 - `TIMBRE_YM_SIGN_KEY`: the `get-file-info` signing key. Without it the
-  catalog works and playback / lyrics answer `config.*` errors.
+  catalog works and playback / lyrics answer `config_missing`.
 - Optional: `TIMBRE_YM_QUALITY` (`lossless` | `hq` | `nq`),
   `TIMBRE_YM_CLIENT` if the signing key belongs to another client header.
 
 ## spotify
 
-- Register an app in the Spotify developer dashboard, add your redirect URI
-  (the one the client opens after login) and your account as a user.
-- `TIMBRE_SPOTIFY_CLIENT_ID`, `TIMBRE_SPOTIFY_REDIRECT_URI` (same value as in
-  the dashboard). PKCE, no secret.
+- Register an app in the Spotify developer dashboard, add the redirect URI
+  `http://127.0.0.1:43821/callback` and your account as a user.
+- `TIMBRE_SPOTIFY_CLIENT_ID`. PKCE, no secret. `TIMBRE_SPOTIFY_REDIRECT_URI`
+  only when you registered another loopback URI; a loopback URI from the
+  desktop client wins over both. Pasting the whole callback URL also works.
 - Account required. Accounts linked before the library scopes were added
   need one relink.
 
@@ -54,7 +59,7 @@ plugin announces.
 
 - `TIMBRE_QOBUZ_APP_ID` (needed for every call) and
   `TIMBRE_QOBUZ_APP_SECRET` (needed only for playback; without it the
-  catalog works and playback answers `config.app_secret_missing`).
+  catalog works and playback answers `config_missing`).
 - Link: paste the `user_auth_token` of your Qobuz session.
 - Hi-Res needs a subscription that allows it; otherwise the best allowed
   format is served.
@@ -62,7 +67,7 @@ plugin announces.
 ## tidal
 
 - `TIMBRE_TIDAL_CLIENT_ID` (plus `TIMBRE_TIDAL_CLIENT_SECRET` if your client
-  has one). Without it every op answers `config.client_id_missing`.
+  has one). Without it every op answers `config_missing`.
 - Link is a device flow: the client shows a code and a link, confirm it on
   the TIDAL page, then press Complete. Tokens refresh on their own.
 - Optional: `TIMBRE_TIDAL_COUNTRY` when the session has no country.

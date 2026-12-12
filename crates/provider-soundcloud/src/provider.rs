@@ -176,6 +176,8 @@ impl SoundCloudProvider {
             .get("secret")
             .and_then(Value::as_str)
             .map(str::trim)
+            // A browser-session capture arrives as `oauth_token=<value>`.
+            .map(|s| s.strip_prefix("oauth_token=").unwrap_or(s).trim())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| PluginError::invalid_request("missing OAuth token"))?;
         let me: ScUser = self.client.get_api_json("/me", &[], Some(token))?;
@@ -210,6 +212,8 @@ impl SoundCloudProvider {
 impl ProviderHandler for SoundCloudProvider {
     fn hello(&self) -> PluginHello {
         PluginHello {
+            config_fields: crate::setup::config_fields(),
+            auth_hints: crate::setup::auth_hints(),
             protocol: PROTOCOL_VERSION,
             provider_id: "soundcloud".to_owned(),
             display_name: "SoundCloud".to_owned(),

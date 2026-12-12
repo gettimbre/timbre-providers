@@ -126,8 +126,15 @@ fn device_flow_pending_then_success() -> Result<(), String> {
     let poll = json!({ "method": "device_code", "secret": at(&begin, "/poll_token") });
     let pending = p.rpc("account.complete_link", None, &poll)?;
     let err = pending.clone().err().unwrap_or_default();
-    assert_eq!(code(pending).as_deref(), Some("auth.pending"));
+    assert_eq!(code(pending).as_deref(), Some("auth_pending"));
     assert_eq!(at(&err, "/retryable"), true);
+    assert_eq!(at(&err, "/status"), 409);
+    let slow = p.rpc(
+        "account.complete_link",
+        None,
+        &json!({ "method": "device_code", "secret": "dev-slow" }),
+    )?;
+    assert_eq!(code(slow).as_deref(), Some("auth_slow_down"));
     let done = ok(p.rpc("account.complete_link", None, &poll)?)?;
     assert_eq!(at(&done, "/account_id"), "tidal-77");
     assert_eq!(at(&done, "/display"), "mock_listener");
@@ -163,7 +170,7 @@ fn missing_client_id_is_clean_config_error_and_hello_still_works() -> Result<(),
     for op in ["search", "account.begin_link"] {
         let r = p.rpc(op, Some(&account()), &json!({ "query": "synth" }))?;
         let err = r.clone().err().unwrap_or_default();
-        assert_eq!(code(r).as_deref(), Some("config.client_id_missing"), "{op}");
+        assert_eq!(code(r).as_deref(), Some("config_missing"), "{op}");
         assert_eq!(at(&err, "/status"), 503);
     }
     Ok(())

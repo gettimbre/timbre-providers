@@ -47,14 +47,9 @@ impl Config {
     }
 
     pub(crate) fn require_client_id(&self) -> Result<&str, PluginError> {
-        self.client_id.as_deref().ok_or_else(|| {
-            PluginError::new(
-                "config.client_id_missing",
-                "set TIMBRE_SPOTIFY_CLIENT_ID to your own Spotify app client id",
-                false,
-            )
-            .with_status(503)
-        })
+        self.client_id
+            .as_deref()
+            .ok_or_else(|| PluginError::config_missing("TIMBRE_SPOTIFY_CLIENT_ID"))
     }
 }
 

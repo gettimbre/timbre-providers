@@ -9,6 +9,7 @@ mod discovery;
 mod library;
 mod model;
 mod provider;
+mod setup;
 mod stream;
 mod wire;
 

@@ -15,6 +15,7 @@ mod pager;
 mod parse;
 mod player;
 mod provider;
+mod setup;
 mod stream;
 mod wire;
 mod ytdlp;

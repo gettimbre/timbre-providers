@@ -269,12 +269,16 @@ fn byoc_link_collections_and_mixed_likes() -> Result<(), String> {
         .rpc(
             "account.complete_link",
             None,
-            &json!({ "secret": VALID_OAUTH_TOKEN }),
+            &json!({ "method": "browser_session", "secret": format!("oauth_token={VALID_OAUTH_TOKEN}") }),
         )?
         .map_err(|e| format!("complete_link err: {e}"))?;
     assert_eq!(
         complete.get("display").and_then(Value::as_str),
         Some("demo_user")
+    );
+    assert_eq!(
+        complete.get("credential").and_then(Value::as_str),
+        Some(VALID_OAUTH_TOKEN)
     );
 
     let acct = demo_account();

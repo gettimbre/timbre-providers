@@ -33,33 +33,45 @@ pub(crate) fn challenge_s256(verifier: &str) -> String {
 
 #[derive(Default)]
 pub(crate) struct PendingLinks {
-    inner: Mutex<HashMap<String, (Instant, String)>>,
+    inner: Mutex<HashMap<String, Pending>>,
+}
+
+struct Pending {
+    at: Instant,
+    verifier: String,
+    redirect_uri: String,
 }
 
 impl PendingLinks {
-    /// Returns `(state, challenge)` and remembers the verifier under `state`.
-    pub(crate) fn begin(&self) -> Result<(String, String), PluginError> {
+    /// Returns `(state, challenge)` and remembers the verifier and the
+    /// redirect URI under `state`; the token exchange must repeat that URI.
+    pub(crate) fn begin(&self, redirect_uri: &str) -> Result<(String, String), PluginError> {
         let verifier = random_token(VERIFIER_LEN)?;
         let state = random_token(24)?;
         let challenge = challenge_s256(&verifier);
         let mut map = self.lock();
-        map.retain(|_, (at, _)| at.elapsed() < PENDING_TTL);
+        map.retain(|_, p| p.at.elapsed() < PENDING_TTL);
         if map.len() >= MAX_PENDING
-            && let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, (at, _))| *at)
-                .map(|(k, _)| k.clone())
+            && let Some(oldest) = map.iter().min_by_key(|(_, p)| p.at).map(|(k, _)| k.clone())
         {
             map.remove(&oldest);
         }
-        map.insert(state.clone(), (Instant::now(), verifier));
+        map.insert(
+            state.clone(),
+            Pending {
+                at: Instant::now(),
+                verifier,
+                redirect_uri: redirect_uri.to_owned(),
+            },
+        );
         Ok((state, challenge))
     }
 
     /// One-shot: the verifier is removed whether or not the exchange succeeds.
-    pub(crate) fn take(&self, state: &str) -> Result<String, PluginError> {
+    /// Returns `(verifier, redirect_uri)`.
+    pub(crate) fn take(&self, state: &str) -> Result<(String, String), PluginError> {
         match self.lock().remove(state) {
-            Some((at, verifier)) if at.elapsed() < PENDING_TTL => Ok(verifier),
+            Some(p) if p.at.elapsed() < PENDING_TTL => Ok((p.verifier, p.redirect_uri)),
             _ => Err(PluginError::new(
                 "link.state_unknown",
                 "link state expired or unknown; start linking again",
@@ -69,7 +81,7 @@ impl PendingLinks {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Instant, String)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Pending>> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -100,9 +112,10 @@ mod tests {
     #[test]
     fn pending_state_is_one_shot() -> Result<(), PluginError> {
         let links = PendingLinks::default();
-        let (state, challenge) = links.begin()?;
-        let verifier = links.take(&state)?;
+        let (state, challenge) = links.begin("http://127.0.0.1:1/cb")?;
+        let (verifier, redirect) = links.take(&state)?;
         assert_eq!(challenge_s256(&verifier), challenge);
+        assert_eq!(redirect, "http://127.0.0.1:1/cb");
         assert_eq!(
             links.take(&state).err().map(|e| e.code),
             Some("link.state_unknown".to_owned())

@@ -68,17 +68,15 @@ impl SpotifyProvider {
         })
     }
 
-    fn begin_link(&self) -> Result<Value, PluginError> {
+    fn begin_link(&self, params: &Value) -> Result<Value, PluginError> {
         let client_id = self.web.cfg.require_client_id()?;
-        let redirect = self.web.cfg.redirect_uri.as_deref().ok_or_else(|| {
-            PluginError::new(
-                "config.redirect_uri_missing",
-                "set TIMBRE_SPOTIFY_REDIRECT_URI to a redirect URI registered in your Spotify app",
-                false,
-            )
-            .with_status(503)
-        })?;
-        let (state, challenge) = self.links.begin()?;
+        let redirect = params
+            .get("redirect_uri")
+            .and_then(Value::as_str)
+            .filter(|u| crate::callback::is_loopback(u))
+            .or(self.web.cfg.redirect_uri.as_deref())
+            .unwrap_or(crate::callback::DEFAULT_REDIRECT_URI);
+        let (state, challenge) = self.links.begin(redirect)?;
         let mut url = url::Url::parse(&format!("{}/authorize", self.web.cfg.accounts_base))
             .map_err(|_| PluginError::internal("bad accounts base"))?;
         url.query_pairs_mut()
@@ -93,23 +91,25 @@ impl SpotifyProvider {
     }
 
     fn complete_link(&self, params: &Value) -> Result<Value, PluginError> {
-        let code = params
+        let secret = params
             .get("secret")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| PluginError::invalid_request("missing authorization code"))?;
+        let pasted = crate::callback::Pasted::parse(secret)?;
         let state = params
             .get("state")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or(pasted.state.as_deref())
             .ok_or_else(|| PluginError::invalid_request("missing OAuth state"))?;
-        let verifier = self.links.take(state)?;
+        let (verifier, redirect) = self.links.take(state)?;
         let client_id = self.web.cfg.require_client_id()?;
-        let redirect = self.web.cfg.redirect_uri.as_deref().unwrap_or_default();
         let grant = self.web.token_request(&[
             ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", redirect),
+            ("code", &pasted.code),
+            ("redirect_uri", &redirect),
             ("client_id", client_id),
             ("code_verifier", &verifier),
         ])?;
@@ -127,6 +127,8 @@ impl SpotifyProvider {
 impl ProviderHandler for SpotifyProvider {
     fn hello(&self) -> PluginHello {
         PluginHello {
+            config_fields: crate::setup::config_fields(),
+            auth_hints: crate::setup::auth_hints(),
             protocol: PROTOCOL_VERSION,
             provider_id: PROVIDER_ID.to_owned(),
             display_name: "Spotify".to_owned(),
@@ -161,7 +163,7 @@ impl ProviderHandler for SpotifyProvider {
     ) -> Result<ResponseOutcome, PluginError> {
         let p = &req.params;
         match req.op.as_str() {
-            "account.begin_link" => return self.begin_link().map(ResponseOutcome::json),
+            "account.begin_link" => return self.begin_link(p).map(ResponseOutcome::json),
             "account.complete_link" => return self.complete_link(p).map(ResponseOutcome::json),
             "art.url" => {
                 let key = p.get("art_key").and_then(Value::as_str).unwrap_or_default();

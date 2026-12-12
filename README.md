@@ -69,7 +69,7 @@ from the Timbre server core.
 - `provider-qobuz` (`crates/provider-qobuz`):
   - BYOC only: `TIMBRE_QOBUZ_APP_ID` for every call, `TIMBRE_QOBUZ_APP_SECRET`
     only for signed `track/getFileUrl` (without it the catalog still works and
-    playback answers `config.app_secret_missing`); `user_auth_token` is linked
+    playback answers `config_missing`); `user_auth_token` is linked
     through a token prompt.
   - Search by `kinds`, fetch, album (discs, label, UPC, release type, best
     bit depth and sample rate), artist (biography, top tracks, discography,
@@ -82,7 +82,7 @@ from the Timbre server core.
 - `provider-tidal` (`crates/provider-tidal`):
   - BYOC device-flow OAuth (`TIMBRE_TIDAL_CLIENT_ID`, optional
     `TIMBRE_TIDAL_CLIENT_SECRET`) with transparent refresh through the
-    `CredentialsUpdated` CAS; no client id answers `config.client_id_missing`.
+    `CredentialsUpdated` CAS; no client id answers `config_missing`.
   - Search by `kinds`, fetch, album (discs, label, UPC, release type), artist
     (bio, top tracks, discography, similar), related, lyrics (synced LRC and
     plain), typed collections and `library.write` for favorites and playlists;

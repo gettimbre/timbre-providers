@@ -14,6 +14,7 @@ mod model;
 mod playlists;
 mod provider;
 mod search;
+mod setup;
 mod sign;
 mod station;
 mod wire;

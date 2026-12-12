@@ -96,7 +96,7 @@ fn token_link_validates_user_and_returns_account() -> Result<(), String> {
     let done = ok(p.rpc(
         "account.complete_link",
         None,
-        &json!({ "secret": GOOD_TOKEN }),
+        &json!({ "method": "browser_session", "secret": format!("X-User-Auth-Token: {GOOD_TOKEN}") }),
     )?)?;
     assert_eq!(at(&done, "/account_id"), "qobuz-4242");
     assert_eq!(at(&done, "/display"), "Mock Listener");
@@ -113,7 +113,7 @@ fn missing_app_id_is_clean_config_error_and_hello_still_works() -> Result<(), St
     assert_eq!(p.hello.capabilities.len(), 9);
     let r = p.rpc("search", None, &json!({ "query": "synth" }))?;
     let err = r.clone().err().unwrap_or_default();
-    assert_eq!(code(r).as_deref(), Some("config.app_id_missing"));
+    assert_eq!(code(r).as_deref(), Some("config_missing"));
     assert_eq!(at(&err, "/status"), 503);
     Ok(())
 }

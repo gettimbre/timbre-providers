@@ -170,14 +170,9 @@ impl FileInfoResolver {
         pin: Option<&str>,
         token: Option<&str>,
     ) -> Result<Resolved, PluginError> {
-        let key = client.sign_key().ok_or_else(|| {
-            PluginError::new(
-                "config.sign_key_missing",
-                "set TIMBRE_YM_SIGN_KEY to the get-file-info signing key to enable playback",
-                false,
-            )
-            .with_status(503)
-        })?;
+        let key = client
+            .sign_key()
+            .ok_or_else(|| PluginError::config_missing("TIMBRE_YM_SIGN_KEY"))?;
         let codecs: Vec<&str> = match pin {
             Some(p) => vec![codec_spec(p).map(|s| s.codec_id).ok_or_else(|| {
                 PluginError::new("format.mismatch", format!("unknown variant `{p}`"), false)

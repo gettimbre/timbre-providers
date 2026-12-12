@@ -57,6 +57,8 @@ impl BandcampProvider {
 impl ProviderHandler for BandcampProvider {
     fn hello(&self) -> PluginHello {
         PluginHello {
+            config_fields: Vec::new(),
+            auth_hints: crate::setup::auth_hints(),
             protocol: PROTOCOL_VERSION,
             provider_id: PROVIDER_ID.to_owned(),
             display_name: "Bandcamp".to_owned(),

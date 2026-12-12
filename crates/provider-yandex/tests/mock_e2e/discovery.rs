@@ -106,7 +106,7 @@ fn lyrics_synced_plain_and_missing() -> Result<(), String> {
 
     let mut unsigned = spawn_with(&server, None)?;
     let r = unsigned.rpc("lyrics", None, &json!({ "native": "t.101" }))?;
-    assert_eq!(err_code(r).as_deref(), Some("config.sign_key_missing"));
+    assert_eq!(err_code(r).as_deref(), Some("config_missing"));
     Ok(())
 }
 

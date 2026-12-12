@@ -30,6 +30,7 @@ pub(crate) struct Stats {
     pub(crate) expected_challenge: Mutex<Option<String>>,
     pub(crate) following_calls: AtomicUsize,
     pub(crate) writes: Mutex<Vec<String>>,
+    pub(crate) redirects: Mutex<Vec<String>>,
 }
 
 pub(crate) struct Req {
@@ -322,6 +323,9 @@ fn route_token(req: &Req, stats: &Stats) -> Reply {
     }
     match f("grant_type") {
         "authorization_code" => {
+            if let Ok(mut r) = stats.redirects.lock() {
+                r.push(f("redirect_uri").to_owned());
+            }
             let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(f("code_verifier").as_bytes()));
             let expected = stats
                 .expected_challenge

@@ -44,6 +44,10 @@ fn passes_timbre_plugin_conformance_cli() -> Result<(), String> {
     let _ = fs::remove_dir_all(&tmp);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let _ = std::fs::write(
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("yandex-conformance.json"),
+        stdout.as_bytes(),
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
@@ -74,6 +78,8 @@ fn passes_timbre_plugin_conformance_cli() -> Result<(), String> {
     };
     for id in [
         "ops.search",
+        "setup.config_fields",
+        "setup.auth_hints",
         "ops.fetch",
         "ops.collections",
         "ops.locate",

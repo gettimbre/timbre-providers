@@ -104,7 +104,7 @@ fn cookie_link_validates_session_and_signs_requests() -> Result<(), String> {
     let done = ok(p.rpc(
         "account.complete_link",
         None,
-        &json!({ "secret": format!("Cookie: {GOOD_COOKIE}") }),
+        &json!({ "method": "browser_session", "secret": format!("Cookie: {GOOD_COOKIE}") }),
     )?)?;
     assert_eq!(done.get("account_id"), Some(&json!("ytm-mockuser")));
     assert_eq!(done.get("display"), Some(&json!("Mock User")));

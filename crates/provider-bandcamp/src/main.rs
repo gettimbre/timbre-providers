@@ -10,6 +10,7 @@ mod library;
 mod model;
 mod page;
 mod provider;
+mod setup;
 mod stream;
 mod wire;
 
