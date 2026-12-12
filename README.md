@@ -186,6 +186,7 @@ same settings can be entered in the client instead.
 
 ## License
 
-Not decided yet. The workspace manifest still says `MIT`, but the plugins
-statically link `timbre-provider-sdk`, which is `AGPL-3.0-only`. Do not
-distribute binaries until this is settled.
+[MIT](LICENSE). `timbre-provider-sdk` is MIT from its relicensing commit on,
+while the Timbre server stays AGPL-3.0-only. Until the SDK `rev` in
+`Cargo.toml` reaches that commit the plugins still link an AGPL-3.0-only SDK,
+so do not distribute binaries before the bump.
