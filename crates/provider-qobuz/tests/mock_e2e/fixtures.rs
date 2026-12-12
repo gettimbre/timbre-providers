@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 pub(crate) const APP_ID: &str = "test-app-id";
 pub(crate) const APP_SECRET: &str = "test-app-secret";
 pub(crate) const GOOD_TOKEN: &str = "good-user-token";
+/// A linked account without a streaming plan: every `getFileUrl` is a sample.
+pub(crate) const FREE_TOKEN: &str = "free-user-token";
 pub(crate) const ALBUM: &str = "alsynth01";
 
 pub(crate) fn media_size(fid: u64) -> usize {

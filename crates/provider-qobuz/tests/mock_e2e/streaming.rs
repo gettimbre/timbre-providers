@@ -1,11 +1,12 @@
 //! `locate` and `read`: signed `getFileUrl`, the format ladder, pins,
 //! closed unavailability codes and byte-exact proxied windows.
 
-use crate::fixtures::{GOOD_TOKEN, media, media_size};
+use crate::fixtures::{FREE_TOKEN, GOOD_TOKEN, media, media_size};
 use crate::mock_server::MockQobuz;
 use crate::{account, at, code, ok, spawn};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
+use timbre_provider_sdk::AccountContext;
 
 fn locate(
     p: &mut crate::ipc::PluginHarness,
@@ -177,6 +178,42 @@ fn proxied_reads_are_byte_exact_and_refresh_expired_urls() -> Result<(), String>
             .and_then(|e| at(&e, "/code").as_str().map(str::to_owned))
             .as_deref(),
         Some("format.mismatch")
+    );
+    Ok(())
+}
+
+#[test]
+fn cached_stream_urls_stay_with_the_account_that_resolved_them() -> Result<(), String> {
+    let server = MockQobuz::start()?;
+    let mut p = spawn(&server, "proxied", &[])?;
+    let window = json!({ "native": "t.1002", "format": "flac_24_96", "offset": 0, "len": 100 });
+    let got = ok(p.read(Some(&account(GOOD_TOKEN)), &window)?)?;
+    assert_eq!(Some(got.as_slice()), media(1002, 7).get(..100));
+    let calls = server.stats.file_url_calls.load(Ordering::Relaxed);
+
+    let other = AccountContext {
+        id: "qobuz-7".into(),
+        version: 1,
+        credential: FREE_TOKEN.into(),
+    };
+    let refused = p.read(Some(&other), &window)?;
+    assert_eq!(
+        refused
+            .err()
+            .and_then(|e| at(&e, "/code").as_str().map(str::to_owned))
+            .as_deref(),
+        Some("unavailable.preview_only")
+    );
+    assert_eq!(
+        server.stats.file_url_calls.load(Ordering::Relaxed),
+        calls + 1
+    );
+
+    let again = ok(p.read(Some(&account(GOOD_TOKEN)), &window)?)?;
+    assert_eq!(again, got);
+    assert_eq!(
+        server.stats.file_url_calls.load(Ordering::Relaxed),
+        calls + 1
     );
     Ok(())
 }

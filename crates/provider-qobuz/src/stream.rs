@@ -10,12 +10,14 @@ use crate::model::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read as _;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use timbre_provider_sdk::{DataWriter, PluginError, ResponseOutcome};
 
 const CHUNK: usize = 64 * 1024;
 const DEFAULT_TTL_MS: u64 = 30 * 60 * 1000;
+const CACHE_CAP: usize = 256;
+const FRESH_MARGIN_MS: u64 = 60_000;
 
 #[derive(Clone, Debug)]
 struct Resolved {
@@ -134,22 +136,61 @@ fn wanted_tier(params: &Value) -> Tier {
     LADDER.iter().copied().find(ok).unwrap_or(MP3)
 }
 
+/// Signed URLs are entitlement-bound, so entries are keyed by account id.
+#[derive(Default)]
+struct UrlCache {
+    map: HashMap<String, (u64, Resolved)>,
+    seq: u64,
+}
+
+fn cache_key(account: &str, id: &str, label: &str) -> String {
+    format!("{account}|{id}|{label}")
+}
+
+impl UrlCache {
+    fn get(&self, key: &str, now: u64) -> Option<Resolved> {
+        self.map
+            .get(key)
+            .filter(|(_, r)| r.expires_at_ms > now + FRESH_MARGIN_MS)
+            .map(|(_, r)| r.clone())
+    }
+
+    fn insert(&mut self, key: String, r: Resolved, now: u64) {
+        if !self.map.contains_key(&key) && self.map.len() >= CACHE_CAP {
+            self.map
+                .retain(|_, (_, v)| v.expires_at_ms > now + FRESH_MARGIN_MS);
+            if self.map.len() >= CACHE_CAP
+                && let Some(oldest) = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, (seq, _))| *seq)
+                    .map(|(k, _)| k.clone())
+            {
+                self.map.remove(&oldest);
+            }
+        }
+        self.seq += 1;
+        self.map.insert(key, (self.seq, r));
+    }
+}
+
 pub(crate) struct Streamer {
     pub(crate) proxied: bool,
-    cache: Mutex<HashMap<String, Resolved>>,
+    cache: Mutex<UrlCache>,
 }
 
 impl Streamer {
     pub(crate) fn new(proxied: bool) -> Self {
         Self {
             proxied,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(UrlCache::default()),
         }
     }
 
     fn resolve(
         &self,
         c: &QobuzClient,
+        account: &str,
         token: Option<&str>,
         id: &str,
         tier: Tier,
@@ -203,15 +244,17 @@ impl Streamer {
             expires_at_ms: url_expiry_ms(&url).unwrap_or_else(|| now_ms() + DEFAULT_TTL_MS),
             url,
         };
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(format!("{id}|{}", got.label), r.clone());
-        }
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cache_key(account, id, got.label), r.clone(), now_ms());
         Ok(r)
     }
 
     pub(crate) fn locate(
         &self,
         c: &QobuzClient,
+        account: &str,
         token: Option<&str>,
         params: &Value,
     ) -> Result<Value, PluginError> {
@@ -222,9 +265,9 @@ impl Streamer {
                 let tier = tier_by_label(p).ok_or_else(|| {
                     closed("format.mismatch", &format!("unknown variant `{p}`"), 409)
                 })?;
-                self.resolve(c, token, &id, tier, true)?
+                self.resolve(c, account, token, &id, tier, true)?
             }
-            None => self.resolve(c, token, &id, wanted_tier(params), false)?,
+            None => self.resolve(c, account, token, &id, wanted_tier(params), false)?,
         };
         let codec = if r.tier.lossless { "flac" } else { "mp3" };
         let kbps = match (r.size, r.duration_ms) {
@@ -256,17 +299,17 @@ impl Streamer {
         Ok(json!({ "http": m }))
     }
 
-    fn cached(&self, id: &str, label: &str) -> Option<Resolved> {
-        let cache = self.cache.lock().ok()?;
-        cache
-            .get(&format!("{id}|{label}"))
-            .filter(|r| r.expires_at_ms > now_ms() + 60_000)
-            .cloned()
+    fn cached(&self, account: &str, id: &str, label: &str) -> Option<Resolved> {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cache_key(account, id, label), now_ms())
     }
 
     pub(crate) fn read(
         &self,
         c: &QobuzClient,
+        account: &str,
         token: Option<&str>,
         params: &Value,
     ) -> Result<ResponseOutcome, PluginError> {
@@ -278,9 +321,9 @@ impl Streamer {
             None => wanted_tier(params),
         };
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
-        let mut r = match self.cached(&id, tier.label) {
+        let mut r = match self.cached(account, &id, tier.label) {
             Some(r) => r,
-            None => self.resolve(c, token, &id, tier, want.is_some())?,
+            None => self.resolve(c, account, token, &id, tier, want.is_some())?,
         };
         let size = r.size.ok_or_else(|| {
             PluginError::new("upstream.size_unknown", "stream size unknown", true)
@@ -299,7 +342,7 @@ impl Streamer {
         let end = offset + len - 1;
         let mut resp = c.get_range(&r.url, offset, end)?;
         if matches!(resp.status().as_u16(), 401 | 403 | 410) {
-            let fresh = self.resolve(c, token, &id, r.tier, true)?;
+            let fresh = self.resolve(c, account, token, &id, r.tier, true)?;
             if fresh.size != r.size {
                 return Err(closed(
                     "format.mismatch",
@@ -394,5 +437,55 @@ mod tests {
             url_expiry_ms("https://cdn.invalid/f?etsp=1700000000"),
             Some(1_700_000_000_000)
         );
+    }
+
+    fn resolved(url: &str, expires_at_ms: u64) -> Resolved {
+        Resolved {
+            url: url.to_owned(),
+            tier: MP3,
+            bit_depth: None,
+            sample_rate: None,
+            mime: "audio/mpeg".into(),
+            duration_ms: None,
+            size: Some(1),
+            expires_at_ms,
+        }
+    }
+
+    #[test]
+    fn url_cache_is_per_account() {
+        let mut cache = UrlCache::default();
+        let far = 10 * FRESH_MARGIN_MS;
+        cache.insert(
+            cache_key("a", "1", "mp3_320"),
+            resolved("https://a", far),
+            0,
+        );
+        assert!(cache.get(&cache_key("a", "1", "mp3_320"), 0).is_some());
+        assert!(cache.get(&cache_key("b", "1", "mp3_320"), 0).is_none());
+        assert!(cache.get(&cache_key("", "1", "mp3_320"), 0).is_none());
+    }
+
+    #[test]
+    fn url_cache_is_capped_expired_first_then_oldest() {
+        let mut cache = UrlCache::default();
+        let far = 10 * FRESH_MARGIN_MS;
+        cache.insert("stale".into(), resolved("https://s", 1), 0);
+        for i in 1..CACHE_CAP {
+            cache.insert(format!("k{i}"), resolved("https://k", far), 0);
+        }
+        assert_eq!(cache.map.len(), CACHE_CAP);
+        cache.insert("new1".into(), resolved("https://n", far), 0);
+        assert_eq!(cache.map.len(), CACHE_CAP);
+        assert!(!cache.map.contains_key("stale"));
+        assert!(cache.map.contains_key("k1"));
+        cache.insert("new2".into(), resolved("https://n", far), 0);
+        assert_eq!(cache.map.len(), CACHE_CAP);
+        assert!(!cache.map.contains_key("k1"));
+        assert!(cache.map.contains_key("new1"));
+        for i in 0..CACHE_CAP * 4 {
+            cache.insert(format!("burst{i}"), resolved("https://b", far), 0);
+        }
+        assert_eq!(cache.map.len(), CACHE_CAP);
     }
 }

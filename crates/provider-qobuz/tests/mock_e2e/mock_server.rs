@@ -2,8 +2,8 @@
 //! media host. Checks `X-App-Id`, the user token and the `request_sig` md5.
 
 use crate::fixtures::{
-    ALBUM, APP_ID, APP_SECRET, GOOD_TOKEN, album, artist, favorites, media, media_size, playlist,
-    search, track, track_max, user_playlists,
+    ALBUM, APP_ID, APP_SECRET, FREE_TOKEN, GOOD_TOKEN, album, artist, favorites, media, media_size,
+    playlist, search, track, track_max, user_playlists,
 };
 use md5::{Digest, Md5};
 use serde_json::{Value, json};
@@ -324,7 +324,8 @@ fn file_url(req: &Req, stats: &Stats, base: &str) -> Reply {
         "sampling_rate": rate, "bit_depth": depth,
         "url": format!("{base}/media/{t}/{got}?etsp=4102444800&hmac=synthetic"),
     });
-    if t == 1004
+    let free = req.headers.get("x-user-auth-token").map(String::as_str) == Some(FREE_TOKEN);
+    if (t == 1004 || free)
         && let Some(m) = body.as_object_mut()
     {
         m.insert("sample".into(), json!(true));

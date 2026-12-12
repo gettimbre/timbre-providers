@@ -123,6 +123,7 @@ impl ProviderHandler for QobuzProvider {
     ) -> Result<ResponseOutcome, PluginError> {
         let p = &req.params;
         let api = self.api(&req);
+        let account = req.account.as_ref().map_or("", |a| a.id.as_str());
         let value = match req.op.as_str() {
             "account.begin_link" => json!({
                 "kind": "token_prompt",
@@ -142,8 +143,8 @@ impl ProviderHandler for QobuzProvider {
             "album" => discovery::album(&api, p)?,
             "artist" => discovery::artist(&api, p)?,
             "library.write" => library_write(&api, p)?,
-            "locate" => self.streamer.locate(&self.client, api.token, p)?,
-            "read" => return self.streamer.read(&self.client, api.token, p),
+            "locate" => self.streamer.locate(&self.client, account, api.token, p)?,
+            "read" => return self.streamer.read(&self.client, account, api.token, p),
             other => {
                 return Err(PluginError::invalid_request(format!(
                     "unknown op `{other}`"
