@@ -3,9 +3,10 @@
 
 use crate::fixtures::{AUDIO_SIZE, V_AGE, V_BOT, V_CIPHER, V_GEO, V_GONE, V_OK, V_PREM, audio};
 use crate::mock_server::MockYtm;
-use crate::{code, fake_ytdlp, ok, spawn};
+use crate::{GOOD_COOKIE, account, code, fake_ytdlp, ok, spawn};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
+use timbre_provider_sdk::AccountContext;
 
 #[test]
 fn http_locator_prefers_opus_and_honours_variant_pins() -> Result<(), String> {
@@ -86,6 +87,40 @@ fn proxied_reads_are_byte_exact_and_refresh_expired_urls() -> Result<(), String>
     assert!(
         p.read(None, &json!({ "native": t, "offset": AUDIO_SIZE + 1 }))?
             .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_resolved_stream_is_not_shared_with_another_account() -> Result<(), String> {
+    let server = MockYtm::start()?;
+    let mut p = spawn(&server, "proxied", false, &[])?;
+    let t = format!("t.{V_OK}");
+    let range = json!({ "native": t, "offset": 0, "len": 4, "format": "opus_webm_160" });
+    let alice = account(GOOD_COOKIE);
+    let bob = AccountContext {
+        id: "ytm-other".into(),
+        version: 1,
+        credential: "SAPISID=other".into(),
+    };
+    ok(p.read(Some(&alice), &range)?)?;
+    let after_alice = server.stats.player_calls.load(Ordering::Relaxed);
+    ok(p.read(Some(&alice), &range)?)?;
+    assert_eq!(
+        server.stats.player_calls.load(Ordering::Relaxed),
+        after_alice,
+        "same account reuses its resolution"
+    );
+    ok(p.read(Some(&bob), &range)?)?;
+    assert_eq!(
+        server.stats.player_calls.load(Ordering::Relaxed),
+        after_alice + 1,
+        "another account resolves on its own"
+    );
+    ok(p.read(None, &range)?)?;
+    assert_eq!(
+        server.stats.player_calls.load(Ordering::Relaxed),
+        after_alice + 2
     );
     Ok(())
 }

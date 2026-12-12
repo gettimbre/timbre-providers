@@ -30,6 +30,11 @@ pub(crate) fn auth_required(what: &str) -> PluginError {
 }
 
 impl Api<'_> {
+    /// Cache scope: the linked account, `""` when anonymous.
+    pub(crate) fn account_id(&self) -> &str {
+        self.account.as_deref().unwrap_or_default()
+    }
+
     pub(crate) fn post(
         &self,
         endpoint: &str,
@@ -154,7 +159,7 @@ pub(crate) fn search(api: &Api<'_>, pager: &Pager, params: &Value) -> Result<Val
                 Kind::Playlist => "playlist",
             })
     };
-    let key = format!("s|{kind}|{}|{query}", kinds.join(","));
+    let key = format!("s|{}|{kind}|{}|{query}", api.account_id(), kinds.join(","));
     let load = |token: Option<&str>| {
         let mut body = json!({ "query": query });
         if let (Some(f), Some(m)) = (filter, body.as_object_mut()) {

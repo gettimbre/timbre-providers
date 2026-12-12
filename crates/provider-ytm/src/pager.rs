@@ -2,21 +2,28 @@
 //! numeric offset; the token reaching each served offset is remembered so
 //! sequential pages cost one request each.
 
+use crate::cache::Capped;
 use crate::parse::{Item, continuation, items};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use timbre_provider_sdk::PluginError;
 
 const MAX_PAGES_PER_CALL: usize = 60;
-const MAX_CURSORS: usize = 1024;
+const MAX_CURSORS: usize = 512;
 
 /// `(list key, item offset)` -> `(continuation token or first page, skip)`.
-type Cursors = HashMap<(String, usize), (Option<String>, usize)>;
+type Cursors = Capped<(String, usize), (Option<String>, usize)>;
 
-#[derive(Default)]
 pub(crate) struct Pager {
     map: Mutex<Cursors>,
+}
+
+impl Default for Pager {
+    fn default() -> Self {
+        Self {
+            map: Mutex::new(Capped::new(MAX_CURSORS)),
+        }
+    }
 }
 
 pub(crate) struct Page {
@@ -26,7 +33,7 @@ pub(crate) struct Page {
 
 impl Pager {
     fn nearest(&self, key: &str, offset: usize) -> Option<(usize, Option<String>, usize)> {
-        let map = self.map.lock().ok()?;
+        let map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
         map.iter()
             .filter(|((k, o), _)| k == key && *o <= offset)
             .max_by_key(|((_, o), _)| *o)
@@ -34,12 +41,14 @@ impl Pager {
     }
 
     fn remember(&self, key: &str, offset: usize, token: Option<&str>, skip: usize) {
-        if let Ok(mut map) = self.map.lock() {
-            if map.len() >= MAX_CURSORS {
-                map.clear();
-            }
-            map.insert((key.to_owned(), offset), (token.map(str::to_owned), skip));
-        }
+        self.map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                (key.to_owned(), offset),
+                (token.map(str::to_owned), skip),
+                |_| false,
+            );
     }
 
     /// `load(None)` fetches the first page, `load(Some(token))` a continuation.

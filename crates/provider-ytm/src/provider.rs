@@ -135,6 +135,10 @@ impl YtmProvider {
     }
 }
 
+fn account_id(req: &Request) -> &str {
+    req.account.as_ref().map_or("", |a| a.id.as_str())
+}
+
 pub(crate) trait CredentialSink {
     fn publish(
         &self,
@@ -229,8 +233,8 @@ impl ProviderHandler for YtmProvider {
             "collection_items" => {
                 self.with_api(ctx, &req, |a| collection_items(a, &self.pager, p))?
             }
-            "locate" => self.streamer.locate(&self.web, p)?,
-            "read" => return self.streamer.read(&self.web, p),
+            "locate" => self.streamer.locate(&self.web, account_id(&req), p)?,
+            "read" => return self.streamer.read(&self.web, account_id(&req), p),
             other => {
                 return Err(PluginError::invalid_request(format!(
                     "unknown op `{other}`"

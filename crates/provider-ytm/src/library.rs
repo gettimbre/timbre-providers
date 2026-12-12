@@ -1,6 +1,7 @@
 //! Typed library collections (playlists with Liked Music, liked tracks,
 //! saved albums, followed artists) and paged `collection_items`.
 
+use crate::cache::Capped;
 use crate::catalog::{Api, page_args};
 use crate::discovery::album_tracks;
 use crate::model::{LIKED_ID, Native};
@@ -8,29 +9,63 @@ use crate::pager::Pager;
 use crate::parse::{Item, Kind, items};
 use crate::wire::{PRIVATE, PUBLIC, item_to_wire, liked_wire, set};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use timbre_provider_sdk::PluginError;
 
 const SECTION_PAGES: usize = 40;
 const LIBRARY_TTL: Duration = Duration::from_secs(60);
+const MAX_LISTS: usize = 256;
 
-fn section(kind: &str) -> Result<(&'static str, Kind), PluginError> {
+fn section(kind: &str) -> Result<(&'static str, Kind, &'static str), PluginError> {
     match kind {
-        "playlists" => Ok(("FEmusic_liked_playlists", Kind::Playlist)),
-        "saved_albums" => Ok(("FEmusic_liked_albums", Kind::Album)),
-        "followed_artists" => Ok(("FEmusic_library_corpus_artists", Kind::Artist)),
+        "playlists" => Ok(("FEmusic_liked_playlists", Kind::Playlist, "playlists")),
+        "saved_albums" => Ok(("FEmusic_liked_albums", Kind::Album, "saved_albums")),
+        "followed_artists" => Ok((
+            "FEmusic_library_corpus_artists",
+            Kind::Artist,
+            "followed_artists",
+        )),
         other => Err(PluginError::invalid_request(format!(
             "unknown collection kind `{other}`"
         ))),
     }
 }
 
+type Lists = Capped<(String, &'static str), (Instant, Vec<Value>)>;
+
 /// Whole library listing per account, kept briefly so offset pages agree.
-#[derive(Default)]
 pub(crate) struct LibraryCache {
-    lists: Mutex<HashMap<String, (Instant, Vec<Value>)>>,
+    lists: Mutex<Lists>,
+}
+
+impl Default for LibraryCache {
+    fn default() -> Self {
+        Self {
+            lists: Mutex::new(Capped::new(MAX_LISTS)),
+        }
+    }
+}
+
+impl LibraryCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Lists> {
+        self.lists.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&self, account: &str, kind: &'static str) -> Option<Vec<Value>> {
+        self.lock()
+            .get(&(account.to_owned(), kind))
+            .filter(|(at, _)| at.elapsed() < LIBRARY_TTL)
+            .map(|(_, v)| v.clone())
+    }
+
+    fn put(&self, account: &str, kind: &'static str, all: Vec<Value>) {
+        self.lock().insert(
+            (account.to_owned(), kind),
+            (Instant::now(), all),
+            |(at, _)| at.elapsed() >= LIBRARY_TTL,
+        );
+    }
 }
 
 fn walk_section(api: &Api<'_>, browse_id: &str, kind: Kind) -> Result<Vec<Item>, PluginError> {
@@ -51,22 +86,13 @@ fn walk_section(api: &Api<'_>, browse_id: &str, kind: Kind) -> Result<Vec<Item>,
     Ok(out)
 }
 
-fn account_key(api: &Api<'_>) -> String {
-    let fingerprint = api.session.as_ref().map(crate::auth::Session::fingerprint);
-    format!(
-        "{}|{}",
-        api.account.clone().unwrap_or_default(),
-        fingerprint.unwrap_or_default()
-    )
-}
-
 fn liked_tracks(
     api: &Api<'_>,
     pager: &Pager,
     offset: usize,
     limit: usize,
 ) -> Result<Value, PluginError> {
-    let key = format!("pl|{}|{LIKED_ID}", account_key(api));
+    let key = format!("pl|{}|{LIKED_ID}", api.account_id());
     let browse_id = format!("VL{LIKED_ID}");
     let tracks = |i: &Item| i.kind == Kind::Track;
     let page = pager.page(&key, offset, limit, &tracks, &|t| api.browse(&browse_id, t))?;
@@ -97,16 +123,8 @@ pub(crate) fn collections(
     if kind == "liked_tracks" {
         return liked_tracks(api, pager, offset, limit);
     }
-    let (browse_id, item_kind) = section(kind)?;
-    let account = format!("{}|{kind}", account_key(api));
-    let cached = cache
-        .lists
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&account).cloned())
-        .filter(|(at, _)| at.elapsed() < LIBRARY_TTL)
-        .map(|(_, v)| v);
-    let all = if let Some(all) = cached {
+    let (browse_id, item_kind, kind) = section(kind)?;
+    let all = if let Some(all) = cache.get(api.account_id(), kind) {
         all
     } else {
         let mut all = if item_kind == Kind::Playlist {
@@ -117,9 +135,7 @@ pub(crate) fn collections(
         for item in walk_section(api, browse_id, item_kind)? {
             all.push(item_to_wire(&item, PRIVATE, None, api.origin()));
         }
-        if let Ok(mut m) = cache.lists.lock() {
-            m.insert(account, (Instant::now(), all.clone()));
-        }
+        cache.put(api.account_id(), kind, all.clone());
         all
     };
     let total = all.len();
@@ -145,7 +161,7 @@ pub(crate) fn collection_items(
     let native = Native::parse(raw)
         .ok_or_else(|| PluginError::invalid_request(format!("invalid collection `{raw}`")))?;
     let (offset, limit) = page_args(params, 50, 200);
-    let account = api.account.clone().unwrap_or_default();
+    let account = api.account_id();
     let tracks = |i: &Item| i.kind == Kind::Track;
     match native {
         Native::Playlist(id) => {
@@ -200,5 +216,27 @@ pub(crate) fn collection_items(
             }))
         }
         Native::Track(_) => Err(PluginError::invalid_request("a track is not a collection")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_are_scoped_per_account_and_capped() {
+        let cache = LibraryCache::default();
+        cache.put("ytm-a", "playlists", vec![json!("a-private")]);
+        assert_eq!(
+            cache.get("ytm-a", "playlists"),
+            Some(vec![json!("a-private")])
+        );
+        assert_eq!(cache.get("ytm-b", "playlists"), None);
+        assert_eq!(cache.get("", "playlists"), None);
+        assert_eq!(cache.get("ytm-a", "saved_albums"), None);
+        for i in 0..(MAX_LISTS * 3) {
+            cache.put(&format!("ytm-{i}"), "playlists", Vec::new());
+        }
+        assert_eq!(cache.lock().len(), MAX_LISTS);
     }
 }

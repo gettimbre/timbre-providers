@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod auth;
+mod cache;
 mod catalog;
 mod client;
 mod discovery;

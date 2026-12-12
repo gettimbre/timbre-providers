@@ -3,20 +3,24 @@
 //! plugin serves `proxied` bytes itself; otherwise the host gets an `http`
 //! locator pinned to the itag (`variant`).
 
+use crate::cache::Capped;
 use crate::client::{WebClient, media_status};
 use crate::model::Native;
 use crate::player::{Format, Playability, choose, formats, playability, request};
 use crate::ytdlp::YtDlp;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use timbre_provider_sdk::{DataWriter, PluginError, ResponseOutcome};
 
 const CHUNK: usize = 16_384;
 const DEFAULT_TTL_MS: u64 = 5 * 60 * 60 * 1000;
 const REFRESH_MARGIN_MS: u64 = 60_000;
+const MAX_RESOLVED: usize = 256;
+
+/// `(account, video id, format id)`.
+type Key = (String, String, String);
 
 #[derive(Clone)]
 struct Resolved {
@@ -30,7 +34,7 @@ struct Resolved {
 pub(crate) struct Streamer {
     pub(crate) proxied: bool,
     pub(crate) ytdlp: Option<YtDlp>,
-    cache: Mutex<HashMap<(String, String), Resolved>>,
+    cache: Mutex<Capped<Key, Resolved>>,
 }
 
 fn now_ms() -> u64 {
@@ -86,16 +90,20 @@ impl Streamer {
         Self {
             proxied,
             ytdlp,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(Capped::new(MAX_RESOLVED)),
         }
     }
 
-    fn cached(&self, id: &str, format_id: Option<&str>) -> Option<Resolved> {
-        let cache = self.cache.lock().ok()?;
-        cache
+    fn lock(&self) -> MutexGuard<'_, Capped<Key, Resolved>> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cached(&self, account: &str, id: &str, format_id: Option<&str>) -> Option<Resolved> {
+        self.lock()
             .iter()
-            .filter(|((vid, fid), r)| {
-                vid == id
+            .filter(|((acct, vid, fid), r)| {
+                acct == account
+                    && vid == id
                     && format_id.is_none_or(|f| f == fid)
                     && r.expires_at_ms > now_ms() + REFRESH_MARGIN_MS
             })
@@ -103,15 +111,23 @@ impl Streamer {
             .next()
     }
 
-    fn drop_cached(&self, id: &str) {
-        if let Ok(mut c) = self.cache.lock() {
-            c.retain(|(vid, _), _| vid != id);
-        }
+    fn drop_cached(&self, account: &str, id: &str) {
+        self.lock()
+            .retain(|(acct, vid, _), _| acct != account || vid != id);
+    }
+
+    fn remember(&self, account: &str, id: &str, r: &Resolved) {
+        self.lock().insert(
+            (account.to_owned(), id.to_owned(), r.format.format_id()),
+            r.clone(),
+            |r| r.expires_at_ms <= now_ms() + REFRESH_MARGIN_MS,
+        );
     }
 
     fn resolve(
         &self,
         web: &WebClient,
+        account: &str,
         id: &str,
         pin: Option<&str>,
         accept: &[(String, String)],
@@ -161,12 +177,7 @@ impl Streamer {
             size,
             expires_at_ms,
         };
-        if let Ok(mut c) = self.cache.lock() {
-            if c.len() > 256 {
-                c.clear();
-            }
-            c.insert((id.to_owned(), r.format.format_id()), r.clone());
-        }
+        self.remember(account, id, &r);
         Ok(r)
     }
 
@@ -189,10 +200,15 @@ impl Streamer {
         }
     }
 
-    pub(crate) fn locate(&self, web: &WebClient, params: &Value) -> Result<Value, PluginError> {
+    pub(crate) fn locate(
+        &self,
+        web: &WebClient,
+        account: &str,
+        params: &Value,
+    ) -> Result<Value, PluginError> {
         let id = track_id(params)?;
         let pin = params.get("variant").and_then(Value::as_str);
-        let r = self.resolve(web, &id, pin, &accept_prefs(params))?;
+        let r = self.resolve(web, account, &id, pin, &accept_prefs(params))?;
         let f = &r.format;
         let mut m = Map::new();
         m.insert("format".into(), json!(f.format_id()));
@@ -229,14 +245,15 @@ impl Streamer {
     pub(crate) fn read(
         &self,
         web: &WebClient,
+        account: &str,
         params: &Value,
     ) -> Result<ResponseOutcome, PluginError> {
         let id = track_id(params)?;
         let want = params.get("format").and_then(Value::as_str);
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
-        let mut r = match self.cached(&id, want) {
+        let mut r = match self.cached(account, &id, want) {
             Some(r) => r,
-            None => self.resolve_format(web, &id, want)?,
+            None => self.resolve_format(web, account, &id, want)?,
         };
         let size = r.size.ok_or_else(|| {
             PluginError::new("upstream.size_unknown", "stream size unknown", true)
@@ -255,8 +272,8 @@ impl Streamer {
         let end = offset + len - 1;
         let mut resp = web.get_range(&r.url, &r.headers, offset, end)?;
         if matches!(resp.status().as_u16(), 401 | 403 | 410) {
-            self.drop_cached(&id);
-            let fresh = self.resolve_format(web, &id, Some(&r.format.format_id()))?;
+            self.drop_cached(account, &id);
+            let fresh = self.resolve_format(web, account, &id, Some(&r.format.format_id()))?;
             if fresh.size != r.size {
                 return Err(PluginError::new(
                     "format.mismatch",
@@ -281,10 +298,11 @@ impl Streamer {
     fn resolve_format(
         &self,
         web: &WebClient,
+        account: &str,
         id: &str,
         want: Option<&str>,
     ) -> Result<Resolved, PluginError> {
-        let r = self.resolve(web, id, want, &[])?;
+        let r = self.resolve(web, account, id, want, &[])?;
         match want {
             Some(f) if f != r.format.format_id() => Err(PluginError::new(
                 "format.mismatch",
@@ -350,5 +368,51 @@ mod tests {
             Some(1_700_000_000_000)
         );
         assert_eq!(url_expiry_ms("https://media.invalid/v"), None);
+    }
+
+    fn resolved(url: &str, expires_at_ms: u64) -> Resolved {
+        Resolved {
+            format: Format {
+                itag: 251,
+                url: Some(url.to_owned()),
+                container: "webm",
+                codec: "opus",
+                mime: "audio/webm",
+                bitrate_kbps: 160,
+                size: Some(10),
+                duration_ms: None,
+                sample_rate: None,
+                channels: None,
+            },
+            url: url.to_owned(),
+            headers: Vec::new(),
+            size: Some(10),
+            expires_at_ms,
+        }
+    }
+
+    #[test]
+    fn resolved_urls_stay_with_the_account_that_resolved_them() {
+        let s = Streamer::new(true, None);
+        let later = now_ms() + DEFAULT_TTL_MS;
+        s.remember("ytm-a", "vid", &resolved("https://media.invalid/a", later));
+        assert!(s.cached("ytm-a", "vid", Some("opus_webm_160")).is_some());
+        assert!(s.cached("ytm-b", "vid", None).is_none());
+        assert!(s.cached("", "vid", None).is_none());
+        s.remember("ytm-b", "vid", &resolved("https://media.invalid/b", later));
+        s.drop_cached("ytm-b", "vid");
+        assert!(s.cached("ytm-b", "vid", None).is_none());
+        assert_eq!(
+            s.cached("ytm-a", "vid", None).map(|r| r.url),
+            Some("https://media.invalid/a".to_owned())
+        );
+        for i in 0..(MAX_RESOLVED * 2) {
+            s.remember(
+                &format!("u{i}"),
+                "vid",
+                &resolved("https://media.invalid/x", later),
+            );
+        }
+        assert_eq!(s.lock().len(), MAX_RESOLVED);
     }
 }
