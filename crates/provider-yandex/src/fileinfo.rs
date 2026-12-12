@@ -2,6 +2,7 @@
 //! container mapping, and closed `unavailable.*` classification.
 
 use crate::client::{YmHttpClient, decode_result, error_name};
+use crate::codes;
 use crate::crypto::{KEY_LEN, parse_hex_key};
 use crate::sign::FileInfoQuery;
 use serde::Deserialize;
@@ -213,8 +214,12 @@ impl FileInfoResolver {
             .ok_or_else(|| PluginError::config_missing("TIMBRE_YM_SIGN_KEY"))?;
         let codecs: Vec<&str> = match pin {
             Some(p) => vec![codec_spec(p).map(|s| s.codec_id).ok_or_else(|| {
-                PluginError::new("format.mismatch", format!("unknown variant `{p}`"), false)
-                    .with_status(409)
+                PluginError::new(
+                    codes::FORMAT_MISMATCH,
+                    format!("unknown variant `{p}`"),
+                    false,
+                )
+                .with_status(409)
             })?],
             None => ALL_CODECS.to_vec(),
         };
@@ -273,7 +278,7 @@ fn into_resolved(info: WireDownloadInfo, pin: Option<&str>) -> Result<Resolved, 
     }
     let spec = codec_spec(&info.codec).ok_or_else(|| {
         PluginError::new(
-            "unavailable.removed",
+            codes::UNAVAILABLE_REMOVED,
             format!("unsupported codec `{}`", info.codec),
             false,
         )
@@ -283,7 +288,7 @@ fn into_resolved(info: WireDownloadInfo, pin: Option<&str>) -> Result<Resolved, 
         && p != spec.codec_id
     {
         return Err(PluginError::new(
-            "format.mismatch",
+            codes::FORMAT_MISMATCH,
             format!("pinned variant `{p}` gone"),
             false,
         )
@@ -294,20 +299,28 @@ fn into_resolved(info: WireDownloadInfo, pin: Option<&str>) -> Result<Resolved, 
         .filter(|u| !u.is_empty())
         .or_else(|| info.urls.into_iter().find(|u| !u.is_empty()))
         .ok_or_else(|| {
-            PluginError::new("upstream.empty_media_url", "no media URL returned", true)
-                .with_status(502)
+            PluginError::new(
+                codes::UPSTREAM_EMPTY_MEDIA_URL,
+                "no media URL returned",
+                true,
+            )
+            .with_status(502)
         })?;
     let transport = match info.transport.as_str() {
         "raw" => Transport::Raw,
         "encraw" => {
             Transport::Encraw(info.key.as_deref().and_then(parse_hex_key).ok_or_else(|| {
-                PluginError::new("upstream.bad_key", "missing or malformed encraw key", true)
-                    .with_status(502)
+                PluginError::new(
+                    codes::UPSTREAM_BAD_KEY,
+                    "missing or malformed encraw key",
+                    true,
+                )
+                .with_status(502)
             })?)
         }
         other => {
             return Err(PluginError::new(
-                "upstream.transport_unsupported",
+                codes::UPSTREAM_TRANSPORT_UNSUPPORTED,
                 format!("unsupported transport `{other}`"),
                 false,
             )
@@ -326,7 +339,7 @@ fn into_resolved(info: WireDownloadInfo, pin: Option<&str>) -> Result<Resolved, 
 
 fn preview_only() -> PluginError {
     PluginError::new(
-        "unavailable.preview_only",
+        codes::UNAVAILABLE_PREVIEW_ONLY,
         "full track needs an active Yandex Plus subscription on the linked account",
         false,
     )
@@ -335,7 +348,7 @@ fn preview_only() -> PluginError {
 
 pub(crate) fn geo_blocked() -> PluginError {
     PluginError::new(
-        "unavailable.geo",
+        codes::UNAVAILABLE_GEO,
         "track is unavailable from this egress region (set TIMBRE_PROXY_URL to a CIS exit)",
         false,
     )
@@ -343,7 +356,7 @@ pub(crate) fn geo_blocked() -> PluginError {
 }
 
 pub(crate) fn removed(msg: &str) -> PluginError {
-    PluginError::new("unavailable.removed", msg.to_owned(), false).with_status(409)
+    PluginError::new(codes::UNAVAILABLE_REMOVED, msg.to_owned(), false).with_status(409)
 }
 
 pub(crate) fn classify_file_info_error(status: u16, body: &str) -> PluginError {
@@ -353,7 +366,7 @@ pub(crate) fn classify_file_info_error(status: u16, body: &str) -> PluginError {
     }
     if name.contains("sign") {
         return PluginError::new(
-            "upstream.sign_rejected",
+            codes::UPSTREAM_SIGN_REJECTED,
             "get-file-info signature rejected; check TIMBRE_YM_SIGN_KEY / TIMBRE_YM_CLIENT",
             false,
         )

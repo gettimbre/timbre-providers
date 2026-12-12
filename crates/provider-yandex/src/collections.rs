@@ -2,6 +2,7 @@
 //! playlist item paging with order-preserving batch hydration of track stubs.
 
 use crate::client::YmHttpClient;
+use crate::codes;
 use crate::model::YmTrackPosition;
 use crate::model::{
     Native, YmAlbum, YmArtist, YmLikes, YmPlaylist, YmStatus, YmTrack, YmTrackShort,
@@ -16,7 +17,7 @@ const HYDRATE_CHUNK: usize = 100;
 
 pub(crate) fn auth_required(what: &str) -> PluginError {
     PluginError::new(
-        "auth.required",
+        codes::AUTH_REQUIRED,
         format!("link a Yandex Music OAuth token to {what}"),
         false,
     )
@@ -27,7 +28,7 @@ pub(crate) fn account_uid(client: &YmHttpClient, token: &str) -> Result<String, 
     let status: YmStatus = client.get_json("/account/status", &[], Some(token))?;
     status.account.uid.ok_or_else(|| {
         PluginError::new(
-            "auth.unauthorized",
+            codes::AUTH_UNAUTHORIZED,
             "Yandex did not accept the OAuth token",
             false,
         )

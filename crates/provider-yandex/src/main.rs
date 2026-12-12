@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod codes;
 mod collections;
 mod crypto;
 mod discovery;

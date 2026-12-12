@@ -2,6 +2,7 @@
 //! ranged `read` stream that decrypts `encraw` media on the fly.
 
 use crate::client::{YmHttpClient, media_status_err};
+use crate::codes;
 use crate::crypto::EncrawDecryptor;
 use crate::fileinfo::{
     ALL_CODECS, FileInfoResolver, Resolved, Transport, URL_TTL_MS, codec_spec, geo_blocked, now_ms,
@@ -55,7 +56,7 @@ pub(crate) fn check_availability(track: &YmTrack) -> Result<(), PluginError> {
     }
     match (track.available, track.available_for_premium_users) {
         (Some(false), Some(true)) => Err(PluginError::new(
-            "unavailable.preview_only",
+            codes::UNAVAILABLE_PREVIEW_ONLY,
             "track requires a Yandex Plus subscription",
             false,
         )
@@ -115,7 +116,7 @@ impl Streamer {
             }
             Transport::Encraw(_) => {
                 let size = resolved.size.ok_or_else(|| {
-                    PluginError::new("upstream.size_unknown", "media size unknown", true)
+                    PluginError::new(codes::UPSTREAM_SIZE_UNKNOWN, "media size unknown", true)
                         .with_status(502)
                 })?;
                 meta.insert("size".into(), json!(size));
@@ -135,9 +136,9 @@ impl Streamer {
         let want_format = params.get("format").and_then(Value::as_str);
 
         let mut resolved = self.resolve_for_read(account, &track_id, want_format, token)?;
-        let size = resolved
-            .size
-            .ok_or_else(|| PluginError::new("upstream.size_unknown", "media size unknown", true))?;
+        let size = resolved.size.ok_or_else(|| {
+            PluginError::new(codes::UPSTREAM_SIZE_UNKNOWN, "media size unknown", true)
+        })?;
         if offset > size {
             return Err(PluginError::invalid_request("offset exceeds track size"));
         }
@@ -184,7 +185,7 @@ impl Streamer {
             .resolve(&self.client, account, track_id, pin, token, true)?;
         match want_format {
             Some(f) if f != resolved.format_id() => Err(PluginError::new(
-                "format.mismatch",
+                codes::FORMAT_MISMATCH,
                 format!("format `{f}` is no longer offered"),
                 false,
             )
@@ -235,12 +236,12 @@ fn pump(
     writer.finish()
 }
 
-fn body_err(err: &std::io::Error) -> PluginError {
-    PluginError::new("upstream.body", format!("media read error: {err}"), true).with_status(502)
+fn body_err(_err: &std::io::Error) -> PluginError {
+    PluginError::new(codes::UPSTREAM_BODY, "media read failed", true).with_status(502)
 }
 
 fn short_body() -> PluginError {
-    PluginError::new("upstream.short_body", "media body ended early", true).with_status(502)
+    PluginError::new(codes::UPSTREAM_SHORT_BODY, "media body ended early", true).with_status(502)
 }
 
 #[cfg(test)]

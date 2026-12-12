@@ -2,6 +2,7 @@
 //! token-bucket pacing, `429 Retry-After` backoff, `{"result": ...}` envelope
 //! unwrapping, and ranged media requests for `read`.
 
+use crate::codes;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::sync::Mutex;
@@ -262,8 +263,8 @@ impl YmHttpClient {
                 std::thread::sleep(retry_delay(&resp, attempt));
                 continue;
             }
-            let body = resp.body_mut().read_to_string().map_err(|err| {
-                PluginError::new("upstream.body", format!("response read error: {err}"), true)
+            let body = resp.body_mut().read_to_string().map_err(|_| {
+                PluginError::new(codes::UPSTREAM_BODY, "upstream response read failed", true)
                     .with_status(502)
             })?;
             return Ok(RawResponse { status, body });
@@ -302,18 +303,18 @@ fn env_or(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_owned())
 }
 
-fn transport_err(err: &ureq::Error) -> PluginError {
-    PluginError::new("upstream.transport", format!("HTTP error: {err}"), true).with_status(502)
+fn transport_err(_err: &ureq::Error) -> PluginError {
+    PluginError::new(codes::UPSTREAM_TRANSPORT, "upstream request failed", true).with_status(502)
 }
 
 fn rate_limited() -> PluginError {
-    PluginError::new("upstream.rate_limited", "upstream returned 429", true).with_status(429)
+    PluginError::new(codes::UPSTREAM_RATE_LIMITED, "upstream returned 429", true).with_status(429)
 }
 
 pub(crate) fn media_status_err(status: u16) -> PluginError {
     match status {
         401 | 403 | 410 => PluginError::new(
-            "upstream.media_expired",
+            codes::UPSTREAM_MEDIA_EXPIRED,
             format!("media URL rejected with HTTP {status}"),
             true,
         )
@@ -321,7 +322,7 @@ pub(crate) fn media_status_err(status: u16) -> PluginError {
         404 => PluginError::not_found("media object not found"),
         416 => PluginError::invalid_request("requested range not satisfiable"),
         other => PluginError::new(
-            "upstream.http_error",
+            codes::UPSTREAM_HTTP,
             format!("media host returned HTTP {other}"),
             other >= 500,
         )
@@ -356,18 +357,18 @@ pub(crate) fn decode_result<T: DeserializeOwned>(
             error_name(body).unwrap_or_else(|| "upstream rejected request".to_owned()),
         )),
         401 => Err(PluginError::new(
-            "auth.unauthorized",
+            codes::AUTH_UNAUTHORIZED,
             "Yandex rejected the OAuth token",
             false,
         )
         .with_status(401)),
-        403 => {
-            Err(PluginError::new("auth.forbidden", "Yandex denied access", false).with_status(403))
-        }
+        403 => Err(
+            PluginError::new(codes::AUTH_FORBIDDEN, "Yandex denied access", false).with_status(403),
+        ),
         404 => Err(PluginError::not_found("upstream resource was not found")),
         429 => Err(rate_limited()),
         other => Err(PluginError::new(
-            "upstream.http_error",
+            codes::UPSTREAM_HTTP,
             format!("upstream API returned HTTP {other}"),
             other >= 500,
         )
@@ -375,10 +376,10 @@ pub(crate) fn decode_result<T: DeserializeOwned>(
     }
 }
 
-fn invalid_json(err: impl std::fmt::Display) -> PluginError {
+fn invalid_json(_err: impl std::fmt::Display) -> PluginError {
     PluginError::new(
-        "upstream.invalid_json",
-        format!("JSON decode error: {err}"),
+        codes::UPSTREAM_DECODE,
+        "upstream returned malformed JSON",
         false,
     )
     .with_status(502)

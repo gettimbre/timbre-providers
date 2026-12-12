@@ -2,6 +2,7 @@
 //! `collection_items`, `locate`, `read`, BYOC `TokenPrompt` linking, `art.url`.
 
 use crate::client::YmHttpClient;
+use crate::codes;
 use crate::collections::{collection_items, hydrate_tracks, list_collections};
 use crate::fileinfo::FileInfoResolver;
 use crate::locate::Streamer;
@@ -149,7 +150,7 @@ impl YandexProvider {
         let status: YmStatus = self.client.get_json("/account/status", &[], Some(token))?;
         let uid = status.account.uid.clone().ok_or_else(|| {
             PluginError::new(
-                "auth.unauthorized",
+                codes::AUTH_UNAUTHORIZED,
                 "Yandex did not accept the OAuth token",
                 false,
             )

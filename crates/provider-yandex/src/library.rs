@@ -2,6 +2,7 @@
 //! linked account.
 
 use crate::client::YmHttpClient;
+use crate::codes;
 use crate::collections::{account_uid, auth_required, hydrate_tracks};
 use crate::discovery::{target, want_track};
 use crate::model::{Native, YmPlaylist};
@@ -60,7 +61,8 @@ fn edit_playlist(
     };
     if uid != me {
         return Err(
-            PluginError::new("auth.forbidden", "playlist is not yours", false).with_status(403),
+            PluginError::new(codes::AUTH_FORBIDDEN, "playlist is not yours", false)
+                .with_status(403),
         );
     }
     let ids = track_list(params)?;
@@ -68,7 +70,7 @@ fn edit_playlist(
         client.get_json(&format!("/users/{uid}/playlists/{kind}"), &[], Some(token))?;
     let revision = pl
         .revision
-        .ok_or_else(|| PluginError::new("upstream.invalid_json", "no playlist revision", false))?;
+        .ok_or_else(|| PluginError::new(codes::UPSTREAM_DECODE, "no playlist revision", false))?;
     let diff = if add {
         let hydrated = hydrate_tracks(client, &ids, Some(token))?;
         let tracks: Vec<Value> = ids
