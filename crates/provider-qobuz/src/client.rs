@@ -28,6 +28,19 @@ pub(crate) struct Config {
     pub(crate) proxied: bool,
 }
 
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |v: &Option<String>| v.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("Config")
+            .field("api_base", &self.api_base)
+            .field("app_id", &self.app_id)
+            .field("app_secret", &redact(&self.app_secret))
+            .field("proxy", &redact(&self.proxy))
+            .field("proxied", &self.proxied)
+            .finish()
+    }
+}
+
 impl Config {
     pub(crate) fn from_env() -> Self {
         let proxy = env("TIMBRE_PROXY_URL");
@@ -264,5 +277,20 @@ mod tests {
         assert_eq!(status_error(401, None).code, "auth.unauthorized");
         assert!(status_error(429, Some(30)).message.contains("30"));
         assert_eq!(media_status(403).code, "upstream.url_expired");
+    }
+
+    #[test]
+    fn config_debug_redacts_secrets() {
+        let cfg = Config {
+            api_base: "https://www.qobuz.com/api.json/0.2".into(),
+            app_id: Some("123".into()),
+            app_secret: Some("app-secret-value".into()),
+            proxy: Some("socks5://user:proxy-pass@127.0.0.1:1080".into()),
+            proxied: true,
+        };
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains("app-secret-value"), "{shown}");
+        assert!(!shown.contains("proxy-pass"), "{shown}");
+        assert!(shown.contains("[REDACTED]"), "{shown}");
     }
 }

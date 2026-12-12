@@ -19,7 +19,7 @@ const DEFAULT_TTL_MS: u64 = 30 * 60 * 1000;
 const CACHE_CAP: usize = 256;
 const FRESH_MARGIN_MS: u64 = 60_000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Resolved {
     url: String,
     tier: Tier,
@@ -29,6 +29,17 @@ struct Resolved {
     duration_ms: Option<u64>,
     size: Option<u64>,
     expires_at_ms: u64,
+}
+
+impl std::fmt::Debug for Resolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resolved")
+            .field("url", &"[REDACTED]")
+            .field("tier", &self.tier.label)
+            .field("size", &self.size)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 fn now_ms() -> u64 {
@@ -450,6 +461,12 @@ mod tests {
             size: Some(1),
             expires_at_ms,
         }
+    }
+
+    #[test]
+    fn resolved_debug_hides_the_signed_url() {
+        let shown = format!("{:?}", resolved("https://cdn.invalid/f?hmac=sig-value", 1));
+        assert!(!shown.contains("sig-value"), "{shown}");
     }
 
     #[test]
