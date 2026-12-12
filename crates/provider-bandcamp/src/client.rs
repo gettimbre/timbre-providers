@@ -128,6 +128,7 @@ impl BcClient {
         let media = Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_recv_response(Some(Duration::from_secs(20)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
             .proxy(proxy)
             .build()

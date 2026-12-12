@@ -158,10 +158,11 @@ impl WebClient {
             .build()
             .into();
         // A proxied read drains at the host's pace, which can outlast any
-        // wall-clock bound; ureq 3 has no per-read idle timeout.
+        // wall-clock bound; only a stalled upstream read times out.
         let media: Agent = Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_recv_response(Some(api_timeout))
+            .timeout_per_read(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
             .proxy(proxy)
             .build()
