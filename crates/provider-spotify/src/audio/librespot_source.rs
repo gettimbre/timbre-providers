@@ -12,7 +12,7 @@ use librespot_core::{Session, SessionConfig, SpotifyId, SpotifyUri};
 use librespot_metadata::audio::{AudioFileFormat, AudioItem};
 use librespot_metadata::availability::UnavailabilityReason;
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 use timbre_provider_sdk::PluginError;
 use tokio::runtime::Runtime;
@@ -82,7 +82,14 @@ impl LibrespotSource {
             let session = Session::new(cfg, None);
             session.connect(creds, false).await.map(|()| session)
         });
-        let session = session.map_err(|e| classify_error(e.kind, &e.to_string()))?;
+        let session = session.map_err(|e| fail("AP login", &e))?;
+        let attr = |k: &str| session.get_user_attribute(k).unwrap_or_else(|| "-".into());
+        log(&format!(
+            "librespot session: type={} catalogue={} country={}",
+            attr("type"),
+            attr("catalogue"),
+            session.country()
+        ));
         super::probe::run_once(self.rt.handle(), &session);
         Ok(session)
     }
@@ -101,7 +108,14 @@ impl AudioSource for LibrespotSource {
         let handle = self.rt.block_on(async move {
             let item = AudioItem::get_file(&session, SpotifyUri::Track { id })
                 .await
-                .map_err(|e| classify_error(e.kind, &e.to_string()))?;
+                .map_err(|e| fail("track metadata", &e))?;
+            let mut formats: Vec<String> = item.files.keys().map(|f| format!("{f:?}")).collect();
+            formats.sort();
+            log(&format!(
+                "librespot track {track_id}: availability={:?} files=[{}]",
+                item.availability,
+                formats.join(",")
+            ));
             item.availability.map_err(unavailability)?;
             let duration_ms = u64::from(item.duration_ms);
             let Some((format, file_id, kbps)) = VORBIS_PREFERENCE
@@ -121,17 +135,20 @@ impl AudioSource for LibrespotSource {
             let bytes_per_second = usize::try_from(kbps * 125).unwrap_or(40_000);
             let file = AudioFile::open(&session, file_id, bytes_per_second)
                 .await
-                .map_err(|e| classify_error(e.kind, &e.to_string()))?;
+                .map_err(|e| fail("AudioFile::open", &e))?;
             let controller = file
                 .get_stream_loader_controller()
-                .map_err(|e| classify_error(e.kind, &e.to_string()))?;
+                .map_err(|e| fail("stream loader", &e))?;
             controller.set_random_access_mode();
             let size = u64::try_from(controller.len()).unwrap_or(0);
             let key = session
                 .audio_key()
                 .request(id, file_id)
                 .await
-                .map_err(|e| key_error(e.kind, &e.to_string()))?;
+                .map_err(|e| {
+                    log(&format!("librespot audio key failed: {:?}: {e}", e.kind));
+                    key_error(e.kind, &e.to_string())
+                })?;
             Ok(LibrespotHandle {
                 file: Mutex::new(AudioDecrypt::new(Some(key), file)),
                 size,
@@ -202,6 +219,16 @@ impl AudioHandle for LibrespotHandle {
         }
         Ok(filled)
     }
+}
+
+fn log(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// The host hides 4xx reasons, so the raw librespot error goes to stderr.
+fn fail(step: &str, e: &librespot_core::Error) -> PluginError {
+    log(&format!("librespot {step} failed: {:?}: {e}", e.kind));
+    classify_error(e.kind, &e.to_string())
 }
 
 fn unavailable(code: &str, msg: &str, status: u16) -> PluginError {
