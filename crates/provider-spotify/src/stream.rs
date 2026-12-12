@@ -6,6 +6,7 @@ use crate::audio::{AudioSource, SlicedReader};
 use crate::model::{Native, Track};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use timbre_provider_sdk::{PluginError, ResponseOutcome};
@@ -30,6 +31,15 @@ fn track_id(params: &Value) -> Result<String, PluginError> {
             "invalid track id `{raw}`"
         ))),
     }
+}
+
+/// The host reports plugin 5xx failures as a bare `plugin.rpc_error`; stderr
+/// keeps the librespot reason in `plugin.stderr`.
+fn log_upstream(e: PluginError) -> PluginError {
+    if e.status >= 500 {
+        let _ = writeln!(io::stderr(), "audio open failed: {}: {}", e.code, e.message);
+    }
+    e
 }
 
 fn unavailable(code: &str, msg: &str, status: u16) -> PluginError {
@@ -78,10 +88,13 @@ impl Streamer {
         }
         let token = api.token(false)?;
         let handle = match self.source.open(&api.acct.id, &token, id) {
-            Err(e) if e.status == 401 => self.source.open(&api.acct.id, &api.token(true)?, id)?,
-            other => other?,
+            Err(e) if e.status == 401 => self
+                .source
+                .open(&api.acct.id, &api.token(true)?, id)
+                .map_err(log_upstream)?,
+            other => other.map_err(log_upstream)?,
         };
-        let reader = Arc::new(SlicedReader::new(handle)?);
+        let reader = Arc::new(SlicedReader::new(handle).map_err(log_upstream)?);
         let mut open = self.lock();
         if open.len() >= OPEN_FILES {
             open.pop_front();
