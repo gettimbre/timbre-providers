@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use timbre_provider_sdk::PluginError;
 
 const POLL: Duration = Duration::from_millis(50);
+const DEFAULT_SELECTOR: &str = "251/250/249/140/bestaudio";
+const STDOUT_CAP: u64 = 4 * 1024 * 1024;
+const STDERR_CAP: u64 = 64 * 1024;
 const PROXY_VARS: [&str; 6] = [
     "HTTPS_PROXY",
     "HTTP_PROXY",
@@ -84,7 +87,10 @@ impl YtDlp {
     }
 
     fn args(&self, video_id: &str, pin: Option<&str>) -> Vec<String> {
-        let selector = pin.map_or_else(|| "251/250/249/140/bestaudio".to_owned(), str::to_owned);
+        let selector = pin
+            .and_then(pinned_itag)
+            .unwrap_or(DEFAULT_SELECTOR)
+            .to_owned();
         let mut args: Vec<String> = [
             "-J",
             "--no-warnings",
@@ -146,21 +152,42 @@ impl YtDlp {
     }
 }
 
+/// A `variant` itag or one of our own format ids, as a `-f` itag. Anything
+/// else is not handed to yt-dlp's selector syntax.
+fn pinned_itag(pin: &str) -> Option<&str> {
+    if !pin.is_empty() && pin.len() <= 4 && pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(pin);
+    }
+    match pin {
+        "opus_webm_160" => Some("251"),
+        "opus_webm_70" => Some("250"),
+        "opus_webm_50" => Some("249"),
+        "aac_m4a_256" => Some("141"),
+        "aac_m4a_128" => Some("140"),
+        "aac_m4a_48" => Some("139"),
+        _ => None,
+    }
+}
+
+/// Keeps the first `cap` bytes and discards the rest so the child never
+/// blocks on a full pipe.
+fn drain_bounded(mut r: impl Read, cap: u64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = (&mut r).take(cap).read_to_end(&mut buf);
+    let _ = std::io::copy(&mut r, &mut std::io::sink());
+    buf
+}
+
 fn run(cmd: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>, String), PluginError> {
     let spawn_err = |e: std::io::Error| {
         PluginError::new("upstream.ytdlp", format!("cannot start yt-dlp: {e}"), true)
             .with_status(502)
     };
     let mut child = timbre_provider_sdk::spawn(cmd).map_err(spawn_err)?;
-    let drain = |mut r: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = r.read_to_end(&mut buf);
-            buf
-        })
-    };
-    let out = child.stdout.take().map(|s| drain(Box::new(s)));
-    let err = child.stderr.take().map(|s| drain(Box::new(s)));
+    let drain =
+        |r: Box<dyn Read + Send>, cap: u64| std::thread::spawn(move || drain_bounded(r, cap));
+    let out = child.stdout.take().map(|s| drain(Box::new(s), STDOUT_CAP));
+    let err = child.stderr.take().map(|s| drain(Box::new(s), STDERR_CAP));
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -169,6 +196,9 @@ fn run(cmd: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>, String), 
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                for h in [out, err].into_iter().flatten() {
+                    let _ = h.join();
+                }
                 return Err(
                     PluginError::new("upstream.ytdlp_timeout", "yt-dlp timed out", true)
                         .with_status(504),
@@ -333,6 +363,48 @@ mod tests {
             Some("https://music.invalid/watch?v=-AAAAAAAAAA")
         );
         assert!(pos("--") < Some(a.len() - 1));
+    }
+
+    #[test]
+    fn pins_reach_the_selector_only_as_itags() {
+        let y = ytdlp();
+        let selector = |pin: Option<&str>| {
+            let a = y.args("vid", pin);
+            a.iter()
+                .position(|x| x == "-f")
+                .and_then(|i| a.get(i + 1))
+                .cloned()
+        };
+        assert_eq!(selector(Some("opus_webm_160")).as_deref(), Some("251"));
+        assert_eq!(selector(Some("aac_m4a_128")).as_deref(), Some("140"));
+        assert_eq!(selector(Some("140")).as_deref(), Some("140"));
+        for bad in [
+            "bestvideo+bestaudio",
+            "251/best",
+            "opus_webm_999",
+            "",
+            "12345",
+            "--exec=x",
+        ] {
+            assert_eq!(
+                selector(Some(bad)).as_deref(),
+                Some(DEFAULT_SELECTOR),
+                "{bad}"
+            );
+        }
+        assert_eq!(selector(None).as_deref(), Some(DEFAULT_SELECTOR));
+    }
+
+    #[test]
+    fn drains_keep_a_bounded_prefix_and_consume_the_rest() {
+        let mut src = std::io::Cursor::new(vec![7_u8; 10_000]);
+        let kept = drain_bounded(&mut src, 4096);
+        assert_eq!(kept.len(), 4096);
+        assert_eq!(src.position(), 10_000);
+        assert_eq!(
+            drain_bounded(std::io::Cursor::new(b"ok".to_vec()), 4096),
+            b"ok"
+        );
     }
 
     #[test]
