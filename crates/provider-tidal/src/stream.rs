@@ -287,7 +287,7 @@ impl Streamer {
         if len == 0 {
             return Ok(ResponseOutcome::stream(None, DataWriter::finish));
         }
-        let agent = api.client.agent();
+        let agent = api.client.media_agent();
         let mut ranges = plan(&r, offset, len);
         let (url, start, end) = ranges
             .first()

@@ -164,29 +164,57 @@ fn form(pairs: &[(&str, &str)]) -> String {
         .finish()
 }
 
+pub(crate) struct Timeouts {
+    api_global: Duration,
+    media_connect: Duration,
+    media_response: Duration,
+    media_idle: Duration,
+}
+
+const TIMEOUTS: Timeouts = Timeouts {
+    api_global: Duration::from_secs(25),
+    media_connect: Duration::from_secs(10),
+    media_response: Duration::from_secs(20),
+    media_idle: Duration::from_secs(30),
+};
+
 pub(crate) struct TidalClient {
     agent: Agent,
+    media: Agent,
     pub(crate) cfg: Config,
 }
 
 impl TidalClient {
     pub(crate) fn new(cfg: Config) -> Result<Self, String> {
-        let mut builder = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(25)))
-            .http_status_as_error(false);
-        if let Some(p) = cfg.proxy.as_deref() {
-            let proxy =
-                ureq::Proxy::new(p).map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}"))?;
-            builder = builder.proxy(Some(proxy));
-        }
-        Ok(Self {
-            agent: builder.build().into(),
-            cfg,
-        })
+        Self::with_timeouts(cfg, &TIMEOUTS)
     }
 
-    pub(crate) fn agent(&self) -> Agent {
-        self.agent.clone()
+    fn with_timeouts(cfg: Config, t: &Timeouts) -> Result<Self, String> {
+        let proxy = cfg
+            .proxy
+            .as_deref()
+            .map(|p| ureq::Proxy::new(p).map_err(|e| format!("invalid TIMBRE_PROXY_URL: {e}")))
+            .transpose()?;
+        let agent = Agent::config_builder()
+            .timeout_global(Some(t.api_global))
+            .http_status_as_error(false)
+            .proxy(proxy.clone())
+            .build()
+            .into();
+        // A media body drains at the host's pace, so only stalls are bounded.
+        let media = Agent::config_builder()
+            .timeout_connect(Some(t.media_connect))
+            .timeout_recv_response(Some(t.media_response))
+            .timeout_per_read(Some(t.media_idle))
+            .http_status_as_error(false)
+            .proxy(proxy)
+            .build()
+            .into();
+        Ok(Self { agent, media, cfg })
+    }
+
+    pub(crate) fn media_agent(&self) -> Agent {
+        self.media.clone()
     }
 
     pub(crate) fn client_id(&self) -> Result<&str, PluginError> {
@@ -333,7 +361,7 @@ impl TidalClient {
         start: u64,
         end: u64,
     ) -> Result<Response<Body>, PluginError> {
-        range(&self.agent, url, start, end)
+        range(&self.media, url, start, end)
     }
 
     /// Exact size from `Content-Range: bytes 0-0/<total>`.
@@ -389,6 +417,53 @@ mod tests {
             proxy: None,
             proxied: true,
         }
+    }
+
+    fn trickle_server(conns: usize) -> Result<String, String> {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(conns).flatten() {
+                std::thread::spawn(move || {
+                    let mut s = stream;
+                    let mut head = [0_u8; 1024];
+                    let _ = s.read(&mut head);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 206 Partial\r\nContent-Length: 1000\r\nContent-Range: bytes 0-999/1000\r\nConnection: close\r\n\r\n",
+                    );
+                    for _ in 0..10 {
+                        std::thread::sleep(Duration::from_millis(150));
+                        if s.write_all(&[7_u8; 100]).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Ok(format!("http://{addr}/media"))
+    }
+
+    #[test]
+    fn media_body_outlives_the_api_timeout() -> Result<(), String> {
+        let fast = Timeouts {
+            api_global: Duration::from_secs(1),
+            media_connect: Duration::from_secs(10),
+            media_response: Duration::from_secs(10),
+            media_idle: Duration::from_secs(5),
+        };
+        let c = TidalClient::with_timeouts(config("http://127.0.0.1:1/v1"), &fast)?;
+        let url = trickle_server(2)?;
+        let resp = c.get_range(&url, 0, 999).map_err(|e| e.message)?;
+        let body = resp.into_body().read_to_vec().map_err(|e| e.to_string())?;
+        assert_eq!(body.len(), 1000);
+        let api = c
+            .agent
+            .get(&url)
+            .call()
+            .and_then(|r| r.into_body().read_to_vec());
+        assert!(api.is_err(), "the API agent keeps its global bound");
+        Ok(())
     }
 
     #[test]
