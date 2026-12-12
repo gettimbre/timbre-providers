@@ -326,6 +326,11 @@ fn second_account_does_not_reuse_first_accounts_resolution() -> Result<(), Strin
         server.stats.file_info_hits.load(Ordering::Relaxed),
         after_a + 3
     );
+    let lyrics = plugin
+        .rpc("lyrics", Some(&a), &json!({ "native": "t.101" }))
+        .and_then(ok)?;
+    assert!(lyrics.pointer("/lyrics/0/lines").is_some(), "{lyrics}");
+    assert_eq!(server.stats.leaked_auth.load(Ordering::Relaxed), 0);
     Ok(())
 }
 

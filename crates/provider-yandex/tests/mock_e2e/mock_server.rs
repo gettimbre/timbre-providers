@@ -30,6 +30,8 @@ pub(crate) struct MockStats {
     pub(crate) media_hits: AtomicUsize,
     pub(crate) rate_limit_hits: AtomicUsize,
     pub(crate) search_pages: AtomicUsize,
+    /// Media or lyrics fetches (URLs taken from upstream JSON) that carried auth.
+    pub(crate) leaked_auth: AtomicUsize,
     pub(crate) fail_extra_lists: AtomicBool,
     pub(crate) hits: Mutex<Vec<Hit>>,
 }
@@ -213,6 +215,11 @@ pub(crate) fn authed(req: &Req) -> bool {
 }
 
 fn route(req: &Req, base: &str, stats: &MockStats, media: &[u8]) -> Reply {
+    if (req.path.starts_with("/media/") || req.path.starts_with("/lyrics/"))
+        && req.headers.contains_key("authorization")
+    {
+        stats.leaked_auth.fetch_add(1, Ordering::Relaxed);
+    }
     if let Some(reply) = crate::discovery_mock::route(req, base, stats) {
         return reply;
     }

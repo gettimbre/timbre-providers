@@ -6,6 +6,7 @@ use crate::crypto::{KEY_LEN, parse_hex_key};
 use crate::sign::FileInfoQuery;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::Hash;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,7 +25,7 @@ const CACHE_TTL: Duration = Duration::from_secs(240);
 const CACHE_CAP: usize = 256;
 pub(crate) const URL_TTL_MS: u64 = 300_000;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireDownloadInfo {
     #[serde(default)]
@@ -78,13 +79,22 @@ pub(crate) fn codec_spec(codec: &str) -> Option<CodecSpec> {
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum Transport {
     Raw,
     Encraw([u8; KEY_LEN]),
 }
 
-#[derive(Clone, Debug)]
+impl fmt::Debug for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Raw => f.write_str("Raw"),
+            Self::Encraw(_) => f.write_str("Encraw([REDACTED])"),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Resolved {
     pub(crate) url: String,
     pub(crate) spec: CodecSpec,
@@ -92,6 +102,19 @@ pub(crate) struct Resolved {
     pub(crate) lossless: bool,
     pub(crate) transport: Transport,
     pub(crate) size: Option<u64>,
+}
+
+impl fmt::Debug for Resolved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Resolved")
+            .field("url", &"[REDACTED]")
+            .field("spec", &self.spec)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("lossless", &self.lossless)
+            .field("transport", &self.transport)
+            .field("size", &self.size)
+            .finish()
+    }
 }
 
 impl Resolved {
@@ -381,6 +404,13 @@ mod tests {
         assert_eq!(r.format_id(), "flac_lossless");
         assert_eq!(r.spec.container, "flac");
         assert!(matches!(r.transport, Transport::Encraw(k) if &k == b"0123456789abcdef"));
+        let shown = format!("{r:?}");
+        assert!(!shown.contains("strm.example"), "{shown}");
+        assert!(
+            !shown.contains("48, 49, 50") && !shown.contains("0123"),
+            "{shown}"
+        );
+        assert!(shown.contains("[REDACTED]"));
         Ok(())
     }
 
