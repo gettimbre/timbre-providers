@@ -16,6 +16,7 @@ mod pkce;
 mod provider;
 mod setup;
 mod stream;
+mod tls;
 mod token;
 mod typed;
 mod wire;
@@ -26,6 +27,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    tls::install_crypto_provider();
     let pipes = match timbre_provider_sdk::init() {
         Ok(pipes) => pipes,
         Err(err) => {
