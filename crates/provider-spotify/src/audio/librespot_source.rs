@@ -6,6 +6,7 @@
 
 use super::{AudioHandle, AudioSource};
 use crate::bounded::{MAX_ACCOUNTS, make_room};
+use crate::codes;
 use librespot_audio::{AudioDecrypt, AudioFile};
 use librespot_core::authentication::Credentials;
 use librespot_core::error::ErrorKind;
@@ -99,7 +100,7 @@ impl LibrespotSource {
             .map_err(|_| {
                 log(&format!("librespot {step} timed out"));
                 PluginError::new(
-                    "upstream.timeout",
+                    codes::UPSTREAM_TIMEOUT,
                     "Spotify access point did not answer in time",
                     true,
                 )
@@ -141,10 +142,10 @@ impl AudioSource for LibrespotSource {
                     formats.join(",")
                 ));
                 return Err(if item.files.is_empty() {
-                    unavailable("unavailable.removed", "track has no audio files", 409)
+                    unavailable(codes::UNAVAILABLE_REMOVED, "track has no audio files", 409)
                 } else {
                     unavailable(
-                        "unavailable.drm",
+                        codes::UNAVAILABLE_DRM,
                         "only non-Vorbis protected formats are offered",
                         409,
                     )
@@ -205,7 +206,7 @@ impl AudioSource for LibrespotSource {
         let user = session.username();
         if user.is_empty() {
             return Err(PluginError::new(
-                "upstream.librespot",
+                codes::UPSTREAM_LIBRESPOT,
                 "access point returned no username",
                 true,
             )
@@ -235,7 +236,7 @@ impl AudioHandle for LibrespotHandle {
 
     fn read_at(&self, pos: u64, buf: &mut [u8]) -> Result<usize, PluginError> {
         let io_err = |e: std::io::Error| {
-            PluginError::new("upstream.audio_io", format!("audio read: {e}"), true).with_status(502)
+            codes::upstream(codes::UPSTREAM_AUDIO_IO, "audio read failed", e, true)
         };
         let mut file = self
             .file
@@ -284,12 +285,12 @@ fn unavailable(code: &str, msg: &str, status: u16) -> PluginError {
 fn unavailability(reason: UnavailabilityReason) -> PluginError {
     match reason {
         UnavailabilityReason::Blacklisted | UnavailabilityReason::NotWhitelisted => unavailable(
-            "unavailable.geo",
+            codes::UNAVAILABLE_GEO,
             "track is not licensed in the account's country",
             451,
         ),
         UnavailabilityReason::Embargo | UnavailabilityReason::NoData => unavailable(
-            "unavailable.removed",
+            codes::UNAVAILABLE_REMOVED,
             "track is not released or has no data",
             409,
         ),
@@ -301,7 +302,7 @@ fn unavailability(reason: UnavailabilityReason) -> PluginError {
 pub(crate) fn key_error(kind: ErrorKind, msg: &str) -> PluginError {
     if kind == ErrorKind::Unavailable {
         return unavailable(
-            "unavailable.preview_only",
+            codes::UNAVAILABLE_PREVIEW_ONLY,
             "access point refused the audio key for this account",
             409,
         );
@@ -313,41 +314,51 @@ pub(crate) fn classify_error(kind: ErrorKind, msg: &str) -> PluginError {
     let m = msg.to_ascii_lowercase();
     if m.contains("premium account required") {
         return unavailable(
-            "unavailable.preview_only",
+            codes::UNAVAILABLE_PREVIEW_ONLY,
             "Spotify Premium is required for librespot playback",
             409,
         );
     }
     if m.contains("travel restriction") {
         return unavailable(
-            "unavailable.geo",
+            codes::UNAVAILABLE_GEO,
             "Spotify travel restriction on this account",
             451,
         );
     }
     if m.contains("bad credentials") || m.contains("could not validate credentials") {
         return unavailable(
-            "auth.unauthorized",
+            codes::AUTH_UNAUTHORIZED,
             "access point rejected the token (needs the `streaming` scope)",
             401,
         );
     }
     if m.contains("application banned") || m.contains("invalid app key") {
         return unavailable(
-            "auth.forbidden",
+            codes::AUTH_FORBIDDEN,
             "Spotify refused this client id for playback",
             403,
         );
     }
     match kind {
-        ErrorKind::NotFound => unavailable("unavailable.removed", "track not found", 409),
-        ErrorKind::PermissionDenied | ErrorKind::Unauthenticated => {
-            unavailable("auth.unauthorized", "Spotify session not authorized", 401)
-        }
-        ErrorKind::ResourceExhausted => {
-            PluginError::new("upstream.rate_limited", msg.to_owned(), true).with_status(429)
-        }
-        _ => PluginError::new("upstream.librespot", msg.to_owned(), true).with_status(502),
+        ErrorKind::NotFound => unavailable(codes::UNAVAILABLE_REMOVED, "track not found", 409),
+        ErrorKind::PermissionDenied | ErrorKind::Unauthenticated => unavailable(
+            codes::AUTH_UNAUTHORIZED,
+            "Spotify session not authorized",
+            401,
+        ),
+        ErrorKind::ResourceExhausted => PluginError::new(
+            codes::UPSTREAM_RATE_LIMITED,
+            "Spotify access point rate limit",
+            true,
+        )
+        .with_status(429),
+        _ => PluginError::new(
+            codes::UPSTREAM_LIBRESPOT,
+            "Spotify access point request failed",
+            true,
+        )
+        .with_status(502),
     }
 }
 

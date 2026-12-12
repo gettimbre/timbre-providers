@@ -1,5 +1,6 @@
 //! Loopback redirect URIs and the code a user pastes after signing in.
 
+use crate::codes;
 use timbre_provider_sdk::PluginError;
 
 /// Port 4533 belongs to the server, so the desktop client listens here.
@@ -59,7 +60,7 @@ impl Pasted {
         }
         if let Some(e) = error {
             return Err(PluginError::new(
-                "auth.denied",
+                codes::AUTH_DENIED,
                 format!("Spotify returned `{e}` instead of a code"),
                 false,
             )

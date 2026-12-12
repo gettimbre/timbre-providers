@@ -3,6 +3,7 @@
 
 use crate::bounded::{MAX_ACCOUNTS, make_room};
 use crate::client::TokenResponse;
+use crate::codes;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -42,7 +43,7 @@ impl Credential {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 PluginError::new(
-                    "upstream.no_refresh_token",
+                    codes::UPSTREAM_NO_REFRESH_TOKEN,
                     "grant had no refresh token",
                     false,
                 )
@@ -59,7 +60,7 @@ impl Credential {
     pub(crate) fn parse(blob: &str) -> Result<Self, PluginError> {
         serde_json::from_str(blob).map_err(|_| {
             PluginError::new(
-                "auth.unauthorized",
+                codes::AUTH_UNAUTHORIZED,
                 "stored Spotify credential is unreadable",
                 false,
             )

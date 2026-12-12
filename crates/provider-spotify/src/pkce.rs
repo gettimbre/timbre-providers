@@ -2,6 +2,7 @@
 //! pending-link table that keeps verifiers in plugin memory between
 //! `account.begin_link` and `account.complete_link`.
 
+use crate::codes;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
@@ -73,7 +74,7 @@ impl PendingLinks {
         match self.lock().remove(state) {
             Some(p) if p.at.elapsed() < PENDING_TTL => Ok((p.verifier, p.redirect_uri)),
             _ => Err(PluginError::new(
-                "link.state_unknown",
+                codes::LINK_STATE_UNKNOWN,
                 "link state expired or unknown; start linking again",
                 false,
             )

@@ -10,6 +10,7 @@ mod callback;
 mod catalog;
 mod catalog_auth;
 mod client;
+mod codes;
 mod discovery;
 mod library;
 mod meta;

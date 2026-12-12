@@ -2,6 +2,7 @@
 //! through [`TokenManager`] and retries once with a forced refresh on `401`.
 
 use crate::client::{Method, TokenResponse, WebClient};
+use crate::codes;
 use crate::token::{CredentialSink, Refresher, TokenManager};
 use serde::de::DeserializeOwned;
 use std::io::Write;
@@ -19,7 +20,7 @@ impl Refresher for WebClient {
 }
 
 pub(crate) fn auth_required() -> PluginError {
-    PluginError::new("auth.required", "link a Spotify account first", false).with_status(401)
+    PluginError::new(codes::AUTH_REQUIRED, "link a Spotify account first", false).with_status(401)
 }
 
 pub(crate) struct Authed<'a> {

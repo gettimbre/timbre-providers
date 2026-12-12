@@ -3,6 +3,7 @@
 //! mock end-to-end suite in place of a librespot session.
 
 use super::{AudioHandle, AudioSource};
+use crate::codes;
 use std::io::Read;
 use std::sync::Arc;
 use timbre_provider_sdk::PluginError;
@@ -31,29 +32,33 @@ pub(crate) fn status_to_error(status: u16) -> PluginError {
         PluginError::new(code, msg.to_owned(), false).with_status(http)
     };
     match status {
-        401 => unavailable("auth.unauthorized", "audio session rejected the token", 401),
+        401 => unavailable(
+            codes::AUTH_UNAUTHORIZED,
+            "audio session rejected the token",
+            401,
+        ),
         402 => unavailable(
-            "unavailable.preview_only",
+            codes::UNAVAILABLE_PREVIEW_ONLY,
             "Spotify Premium is required for full-length playback",
             409,
         ),
         404 | 410 => unavailable(
-            "unavailable.removed",
+            codes::UNAVAILABLE_REMOVED,
             "track has no playable audio file",
             409,
         ),
         415 => unavailable(
-            "unavailable.drm",
+            codes::UNAVAILABLE_DRM,
             "only non-Vorbis (DRM) formats are offered",
             409,
         ),
         451 => unavailable(
-            "unavailable.geo",
+            codes::UNAVAILABLE_GEO,
             "track is not available in this region",
             451,
         ),
         other => PluginError::new(
-            "upstream.http_error",
+            codes::UPSTREAM_HTTP,
             format!("audio host returned HTTP {other}"),
             other >= 500,
         )
@@ -74,8 +79,12 @@ impl HttpHandle {
             .header("Range", &format!("bytes={start}-{end}"))
             .call()
             .map_err(|e| {
-                PluginError::new("upstream.transport", format!("audio fetch: {e}"), true)
-                    .with_status(502)
+                codes::upstream(
+                    codes::UPSTREAM_TRANSPORT,
+                    "audio host did not answer",
+                    e,
+                    true,
+                )
             })?;
         Ok((resp.status().as_u16(), resp))
     }
@@ -105,7 +114,7 @@ impl AudioSource for HttpSource {
             .and_then(|s| s.rsplit('/').next())
             .and_then(|s| s.trim().parse().ok())
             .ok_or_else(|| {
-                PluginError::new("upstream.size_unknown", "no Content-Range total", true)
+                PluginError::new(codes::UPSTREAM_SIZE_UNKNOWN, "no Content-Range total", true)
                     .with_status(502)
             })?;
         Ok(Arc::new(handle))
@@ -123,15 +132,24 @@ impl AudioSource for HttpSource {
             .header("Authorization", &format!("Bearer {access_token}"))
             .call()
             .map_err(|e| {
-                PluginError::new("upstream.transport", format!("HTTP error: {e}"), true)
-                    .with_status(502)
+                codes::upstream(
+                    codes::UPSTREAM_TRANSPORT,
+                    "audio host did not answer",
+                    e,
+                    true,
+                )
             })?;
         let status = resp.status().as_u16();
         if status != 200 {
             return Err(status_to_error(status));
         }
         resp.body_mut().read_json().map_err(|e| {
-            PluginError::new("upstream.invalid_json", format!("meta: {e}"), false).with_status(502)
+            codes::upstream(
+                codes::UPSTREAM_DECODE,
+                "audio host sent unreadable metadata",
+                e,
+                false,
+            )
         })
     }
 
@@ -142,8 +160,12 @@ impl AudioSource for HttpSource {
             .header("Authorization", &format!("Bearer {access_token}"))
             .call()
             .map_err(|e| {
-                PluginError::new("upstream.transport", format!("HTTP error: {e}"), true)
-                    .with_status(502)
+                codes::upstream(
+                    codes::UPSTREAM_TRANSPORT,
+                    "audio host did not answer",
+                    e,
+                    true,
+                )
             })?;
         let status = resp.status().as_u16();
         if status != 200 {
@@ -188,7 +210,7 @@ impl AudioHandle for HttpHandle {
         while filled < want {
             let slot = buf.get_mut(filled..want).unwrap_or_default();
             let n = reader.read(slot).map_err(|e| {
-                PluginError::new("upstream.body", format!("audio read: {e}"), true).with_status(502)
+                codes::upstream(codes::UPSTREAM_BODY, "audio body was cut off", e, true)
             })?;
             if n == 0 {
                 break;

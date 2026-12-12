@@ -2,6 +2,7 @@
 //! `TIMBRE_PROXY_URL` egress, token-bucket pacing, and `429 Retry-After`
 //! handling (short waits are slept, long bans are surfaced without sleeping).
 
+use crate::codes;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::sync::Mutex;
@@ -234,7 +235,7 @@ impl WebClient {
         })?;
         if status == 400 || status == 401 {
             return Err(PluginError::new(
-                "auth.unauthorized",
+                codes::AUTH_UNAUTHORIZED,
                 "Spotify rejected the authorization grant (revoked or expired); link the account again",
                 false,
             )
@@ -251,8 +252,7 @@ impl WebClient {
         loop {
             self.pace();
             let mut resp = send().map_err(|e| {
-                PluginError::new("upstream.transport", format!("HTTP error: {e}"), true)
-                    .with_status(502)
+                codes::upstream(codes::UPSTREAM_TRANSPORT, "Spotify did not answer", e, true)
             })?;
             let status = resp.status().as_u16();
             let retry_after = resp
@@ -275,7 +275,12 @@ impl WebClient {
                 }
             }
             let body = resp.body_mut().read_to_string().map_err(|e| {
-                PluginError::new("upstream.body", format!("read error: {e}"), true).with_status(502)
+                codes::upstream(
+                    codes::UPSTREAM_BODY,
+                    "Spotify response was cut off",
+                    e,
+                    true,
+                )
             })?;
             return Ok((status, retry_after, body));
         }
@@ -320,12 +325,12 @@ pub(crate) fn decode<T: DeserializeOwned>(
     match status {
         200..=299 => {
             serde_json::from_str(if body.is_empty() { "null" } else { body }).map_err(|e| {
-                PluginError::new(
-                    "upstream.invalid_json",
-                    format!("JSON decode error: {e}"),
+                codes::upstream(
+                    codes::UPSTREAM_DECODE,
+                    "Spotify sent an unreadable response",
+                    e,
                     false,
                 )
-                .with_status(502)
             })
         }
         _ => Err(status_error(status, retry_after)),
@@ -335,17 +340,21 @@ pub(crate) fn decode<T: DeserializeOwned>(
 pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
     match status {
         400 => PluginError::invalid_request("Spotify rejected the request"),
-        401 => PluginError::new("auth.unauthorized", "Spotify access token rejected", false)
-            .with_status(401),
+        401 => PluginError::new(
+            codes::AUTH_UNAUTHORIZED,
+            "Spotify access token rejected",
+            false,
+        )
+        .with_status(401),
         403 => PluginError::new(
-            "auth.forbidden",
+            codes::AUTH_FORBIDDEN,
             "Spotify denied this endpoint for the app (Development Mode limits or missing scope)",
             false,
         )
         .with_status(403),
         404 => PluginError::not_found("Spotify resource not found"),
         429 => PluginError::new(
-            "upstream.rate_limited",
+            codes::UPSTREAM_RATE_LIMITED,
             match retry_after {
                 Some(secs) => format!("Spotify rate limit, retry after {secs}s"),
                 None => "Spotify rate limit".to_owned(),
@@ -354,7 +363,7 @@ pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError
         )
         .with_status(429),
         other => PluginError::new(
-            "upstream.http_error",
+            codes::UPSTREAM_HTTP,
             format!("Spotify returned HTTP {other}"),
             other >= 500,
         )

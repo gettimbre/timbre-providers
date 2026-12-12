@@ -4,6 +4,7 @@
 use crate::api::Authed;
 use crate::audio::{AudioSource, SlicedReader};
 use crate::bounded::{MAX_ACCOUNTS, make_room};
+use crate::codes;
 use crate::model::{Native, Track};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -18,7 +19,7 @@ const OPEN_TTL: Duration = Duration::from_mins(15);
 /// point withholds every audio key), so one refusal answers the next tracks
 /// too until the token changes or this passes.
 const REFUSAL_TTL: Duration = Duration::from_mins(10);
-const REFUSED: &str = "unavailable.preview_only";
+const REFUSED: &str = codes::UNAVAILABLE_PREVIEW_ONLY;
 
 struct Refusal {
     token: String,
@@ -69,17 +70,17 @@ pub(crate) fn check_playable(t: &Track) -> Result<(), PluginError> {
     }
     match t.restrictions.as_ref().and_then(|r| r.reason.as_deref()) {
         Some("market") => Err(unavailable(
-            "unavailable.geo",
+            codes::UNAVAILABLE_GEO,
             "track is not available in the account's market",
             451,
         )),
         Some("product") => Err(unavailable(
-            "unavailable.preview_only",
+            codes::UNAVAILABLE_PREVIEW_ONLY,
             "track needs Spotify Premium on the linked account",
             409,
         )),
         _ => Err(unavailable(
-            "unavailable.removed",
+            codes::UNAVAILABLE_REMOVED,
             "track is not playable",
             409,
         )),
@@ -192,7 +193,11 @@ impl Streamer {
                 Some(track)
             }
             Err(e) if e.status == 404 => {
-                return Err(unavailable("unavailable.removed", "track not found", 409));
+                return Err(unavailable(
+                    codes::UNAVAILABLE_REMOVED,
+                    "track not found",
+                    409,
+                ));
             }
             // The shared client id is often rate limited on the Web API;
             // librespot checks availability on its own.
@@ -236,7 +241,7 @@ impl Streamer {
             && fmt != reader.handle().format_id()
         {
             return Err(unavailable(
-                "format.mismatch",
+                codes::FORMAT_MISMATCH,
                 "pinned format is no longer offered",
                 409,
             ));

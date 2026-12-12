@@ -3,15 +3,17 @@
 //! their own rate limit instead of the shared librespot client id's.
 
 use crate::client::{Config, TokenResponse, WebClient};
+use crate::codes;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
+use std::io::Write;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use timbre_provider_sdk::PluginError;
 
 const EARLY_REFRESH: Duration = Duration::from_mins(1);
-pub(crate) const AUTH_FAILED: &str = "upstream.catalog_auth";
+pub(crate) const AUTH_FAILED: &str = codes::UPSTREAM_CATALOG_AUTH;
 
 pub(crate) struct CatalogAuth {
     basic: String,
@@ -85,12 +87,11 @@ fn describe(status: u16, body: &str) -> String {
 }
 
 fn failed(detail: &str) -> PluginError {
-    PluginError::new(
-        AUTH_FAILED,
-        format!("catalog client credentials refused: {detail}"),
-        true,
-    )
-    .with_status(502)
+    let _ = writeln!(
+        std::io::stderr(),
+        "catalog client credentials refused: {detail}"
+    );
+    PluginError::new(AUTH_FAILED, "catalog client credentials refused", true).with_status(502)
 }
 
 #[cfg(test)]

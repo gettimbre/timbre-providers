@@ -10,6 +10,7 @@ mod librespot_meta;
 #[cfg(feature = "librespot")]
 pub(crate) mod librespot_source;
 
+use crate::codes;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use timbre_provider_sdk::PluginError;
@@ -103,7 +104,7 @@ impl SlicedReader {
                 .get(from..upto.min(chunk.len()))
                 .filter(|p| !p.is_empty())
                 .ok_or_else(|| {
-                    PluginError::new("upstream.short_body", "audio ended early", true)
+                    PluginError::new(codes::UPSTREAM_SHORT_BODY, "audio ended early", true)
                         .with_status(502)
                 })?;
             sink(piece)?;
@@ -143,7 +144,7 @@ impl SlicedReader {
 }
 
 fn bad_container(msg: &str) -> PluginError {
-    PluginError::new("upstream.bad_container", msg.to_owned(), false).with_status(502)
+    PluginError::new(codes::UPSTREAM_BAD_CONTAINER, msg.to_owned(), false).with_status(502)
 }
 
 #[cfg(test)]
