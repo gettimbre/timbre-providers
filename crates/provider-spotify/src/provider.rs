@@ -73,8 +73,7 @@ impl SpotifyProvider {
         let redirect = params
             .get("redirect_uri")
             .and_then(Value::as_str)
-            .filter(|u| crate::callback::is_loopback(u))
-            .or(self.web.cfg.redirect_uri.as_deref())
+            .filter(|u| crate::callback::is_login_redirect(u))
             .unwrap_or(crate::callback::DEFAULT_REDIRECT_URI);
         let (state, challenge) = self.links.begin(redirect)?;
         let mut url = url::Url::parse(&format!("{}/authorize", self.web.cfg.accounts_base))
@@ -127,7 +126,7 @@ impl SpotifyProvider {
 impl ProviderHandler for SpotifyProvider {
     fn hello(&self) -> PluginHello {
         PluginHello {
-            config_fields: crate::setup::config_fields(),
+            config_fields: Vec::new(),
             auth_hints: crate::setup::auth_hints(),
             protocol: PROTOCOL_VERSION,
             provider_id: PROVIDER_ID.to_owned(),

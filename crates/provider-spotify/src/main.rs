@@ -1,5 +1,5 @@
-//! Out-of-process `timbre-provider-v1` plugin for Spotify: bring-your-own
-//! client id (OAuth PKCE), Web API metadata, librespot Ogg Vorbis playback.
+//! Out-of-process `timbre-provider-v1` plugin for Spotify: OAuth PKCE under
+//! librespot's client id, Web API metadata, librespot Ogg Vorbis playback.
 
 #![forbid(unsafe_code)]
 

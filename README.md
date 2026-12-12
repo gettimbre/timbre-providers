@@ -16,7 +16,10 @@ from the Timbre server core.
     egress support.
 
 - `provider-spotify` (`crates/provider-spotify`):
-  - BYOC OAuth 2.0 PKCE (S256) with your own Spotify app: no bundled client id.
+  - OAuth 2.0 PKCE (S256) under librespot's own desktop client id, read from
+    `librespot-core` at runtime: no Spotify app to register. login5 and
+    spclient reject AP credentials from a Developer Dashboard app, so a BYOC
+    client id cannot play audio. Redirect `http://127.0.0.1:<port>/login`.
     Refresh is transparent and published as `CREDENTIALS_UPDATED`; the host CAS
     answer decides whether the new generation is cached.
   - Development Mode (February 2026) aware: search `limit <= 10`, batch
@@ -31,10 +34,11 @@ from the Timbre server core.
   - Audio through `librespot` (Ogg Vorbis up to 320 kbps, Premium required),
     exposed as `proxied` with the 167-byte Spotify header sliced off and
     256 KiB chunked random access. No YouTube or other cross-provider fallback.
-  - Configuration: `TIMBRE_SPOTIFY_CLIENT_ID`, `TIMBRE_SPOTIFY_REDIRECT_URI`,
-    optional `TIMBRE_PROXY_URL`; `TIMBRE_SPOTIFY_API_BASE`,
+  - Configuration: none required. Optional `TIMBRE_PROXY_URL`;
+    `TIMBRE_SPOTIFY_OAUTH_CLIENT_ID`, `TIMBRE_SPOTIFY_API_BASE`,
     `TIMBRE_SPOTIFY_ACCOUNTS_BASE` and `TIMBRE_SPOTIFY_AUDIO_BASE` exist for
-    mocks.
+    mocks. `TIMBRE_SPOTIFY_CLIENT_ID` and `TIMBRE_SPOTIFY_REDIRECT_URI` are
+    ignored.
 - `provider-yandex` (`crates/provider-yandex`):
   - Search (tracks, albums, artists), batch `fetch` via `POST /tracks`, and
     `avatars.yandex.net` covers at `1000x1000`.

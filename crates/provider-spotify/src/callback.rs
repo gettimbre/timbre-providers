@@ -3,7 +3,14 @@
 use timbre_provider_sdk::PluginError;
 
 /// Port 4533 belongs to the server, so the desktop client listens here.
-pub(crate) const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:43821/callback";
+/// librespot's client id accepts any loopback port, but only on `/login`.
+pub(crate) const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:43821/login";
+pub(crate) const REDIRECT_PATH: &str = "/login";
+
+pub(crate) fn is_login_redirect(uri: &str) -> bool {
+    is_loopback(uri)
+        && url::Url::parse(uri).is_ok_and(|u| u.path() == REDIRECT_PATH && u.query().is_none())
+}
 
 pub(crate) fn is_loopback(uri: &str) -> bool {
     let Ok(u) = url::Url::parse(uri) else {
@@ -83,6 +90,15 @@ mod tests {
         ] {
             assert!(!is_loopback(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_login_path_is_a_usable_redirect() {
+        assert!(is_login_redirect("http://127.0.0.1:43821/login"));
+        assert!(is_login_redirect("http://127.0.0.1:50123/login"));
+        assert!(!is_login_redirect("http://127.0.0.1:43821/callback"));
+        assert!(!is_login_redirect("http://127.0.0.1:43821/login?x=1"));
+        assert!(!is_login_redirect("https://127.0.0.1:43821/login"));
     }
 
     #[test]

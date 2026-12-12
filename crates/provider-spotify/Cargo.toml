@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Out-of-process timbre-provider-v1 Spotify plugin (BYOC client id, librespot Ogg Vorbis)"
+description = "Out-of-process timbre-provider-v1 Spotify plugin (librespot OAuth and Ogg Vorbis)"
 
 [lints]
 workspace = true

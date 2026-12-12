@@ -18,12 +18,7 @@ impl Refresher for WebClient {
 }
 
 pub(crate) fn auth_required() -> PluginError {
-    PluginError::new(
-        "auth.required",
-        "link a Spotify account (your own app client id + OAuth PKCE) first",
-        false,
-    )
-    .with_status(401)
+    PluginError::new("auth.required", "link a Spotify account first", false).with_status(401)
 }
 
 pub(crate) struct Authed<'a> {

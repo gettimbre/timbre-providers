@@ -18,16 +18,12 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use timbre_provider_sdk::AccountContext;
 
-pub(crate) const CLIENT_ID: &str = "byoc-test-client";
+pub(crate) const CLIENT_ID: &str = "oauth-test-client";
 
 pub(crate) fn env_for(server: &MockSpotify) -> Vec<(String, String)> {
     let base = server.base();
     vec![
-        ("TIMBRE_SPOTIFY_CLIENT_ID".into(), CLIENT_ID.into()),
-        (
-            "TIMBRE_SPOTIFY_REDIRECT_URI".into(),
-            "http://127.0.0.1:8898/callback".into(),
-        ),
+        ("TIMBRE_SPOTIFY_OAUTH_CLIENT_ID".into(), CLIENT_ID.into()),
         ("TIMBRE_SPOTIFY_API_BASE".into(), format!("{base}/v1")),
         ("TIMBRE_SPOTIFY_ACCOUNTS_BASE".into(), base.clone()),
         ("TIMBRE_SPOTIFY_AUDIO_BASE".into(), format!("{base}/audio")),
@@ -90,7 +86,7 @@ pub(crate) fn s<'a>(v: Option<&'a Value>, k: &str) -> Option<&'a str> {
 }
 
 #[test]
-fn pkce_link_flow_is_one_shot_and_byoc() -> Result<(), String> {
+fn pkce_link_flow_is_one_shot() -> Result<(), String> {
     let server = MockSpotify::start()?;
     let mut p = spawn(&server)?;
     assert_eq!(p.hello.provider_id, "spotify");
@@ -144,10 +140,8 @@ fn pkce_link_flow_is_one_shot_and_byoc() -> Result<(), String> {
     assert_eq!(code(replay), Some("link.state_unknown".into()));
 
     let mut bare = PluginHarness::spawn(&[("TIMBRE_SPOTIFY_AUDIO_BASE", "http://127.0.0.1:9")])?;
-    assert_eq!(
-        code(bare.rpc("account.begin_link", None, &json!({}))?),
-        Some("config_missing".into())
-    );
+    let bare_begin = ok(bare.rpc("account.begin_link", None, &json!({}))?)?;
+    assert_eq!(s(Some(&bare_begin), "kind"), Some("oauth_url"));
     assert_eq!(
         code(bare.rpc("search", None, &json!({ "query": "x" }))?),
         Some("auth.required".into())

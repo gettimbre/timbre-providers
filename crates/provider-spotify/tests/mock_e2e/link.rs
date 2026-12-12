@@ -23,7 +23,7 @@ fn begin(
 fn host_loopback_redirect_is_reused_in_the_token_exchange() -> Result<(), String> {
     let server = MockSpotify::start()?;
     let mut p = spawn(&server)?;
-    let host_uri = "http://127.0.0.1:43821/callback";
+    let host_uri = "http://127.0.0.1:50123/login";
     let (redirect, state, challenge) = begin(
         &mut p,
         &json!({ "method": "oauth_loopback", "redirect_uri": host_uri }),
@@ -43,11 +43,13 @@ fn host_loopback_redirect_is_reused_in_the_token_exchange() -> Result<(), String
     )?)?;
     assert_eq!(s(Some(&done), "account_id"), Some("sp-mockuser"));
 
-    let (fallback, _, _) = begin(
-        &mut p,
-        &json!({ "redirect_uri": "https://evil.invalid/callback" }),
-    )?;
-    assert_eq!(fallback, "http://127.0.0.1:8898/callback");
+    for rejected in [
+        "https://evil.invalid/login",
+        "http://127.0.0.1:43821/callback",
+    ] {
+        let (fallback, _, _) = begin(&mut p, &json!({ "redirect_uri": rejected }))?;
+        assert_eq!(fallback, "http://127.0.0.1:43821/login");
+    }
     let seen = server
         .stats
         .redirects
@@ -55,5 +57,26 @@ fn host_loopback_redirect_is_reused_in_the_token_exchange() -> Result<(), String
         .map_err(|e| e.to_string())?
         .clone();
     assert_eq!(seen, [host_uri]);
+    Ok(())
+}
+
+#[test]
+fn librespot_client_id_is_used_without_settings() -> Result<(), String> {
+    let server = MockSpotify::start()?;
+    let mut p = crate::ipc::PluginHarness::spawn(&[
+        ("TIMBRE_SPOTIFY_CLIENT_ID", "stale-dashboard-app"),
+        ("TIMBRE_SPOTIFY_ACCOUNTS_BASE", &server.base()),
+    ])?;
+    assert_eq!(p.hello.config_fields.len(), 0);
+    let begin = ok(p.rpc("account.begin_link", None, &json!({}))?)?;
+    let url =
+        url::Url::parse(s(Some(&begin), "url").ok_or("no url")?).map_err(|e| e.to_string())?;
+    let q: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    let id = q.get("client_id").cloned().unwrap_or_default();
+    assert_eq!(id, librespot_core::SessionConfig::default().client_id);
+    assert_eq!(
+        q.get("redirect_uri").map(String::as_str),
+        Some("http://127.0.0.1:43821/login")
+    );
     Ok(())
 }

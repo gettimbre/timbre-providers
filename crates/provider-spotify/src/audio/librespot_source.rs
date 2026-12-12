@@ -1,4 +1,4 @@
-//! librespot-backed audio: one AP session per linked account (BYOC client id,
+//! librespot-backed audio: one AP session per linked account (librespot client id,
 //! OAuth access token with the `streaming` scope), Ogg Vorbis file selection
 //! (320 > 160 > 96 kbps), and AES-CTR decrypted random access through
 //! `AudioDecrypt<AudioFile>`. Downloads are spooled by librespot into temp

@@ -318,7 +318,7 @@ fn route_search(req: &Req, stats: &Stats) -> Reply {
 fn route_token(req: &Req, stats: &Stats) -> Reply {
     let f = |k: &str| req.form.get(k).map_or("", String::as_str);
     let bad = || json_reply(400, &json!({ "error": "invalid_grant" }));
-    if f("client_id") != "byoc-test-client" {
+    if f("client_id") != "oauth-test-client" {
         return json_reply(400, &json!({ "error": "invalid_client" }));
     }
     match f("grant_type") {

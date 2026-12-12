@@ -38,13 +38,11 @@ plugin announces.
 
 ## spotify
 
-- Register an app in the Spotify developer dashboard, add the redirect URI
-  `http://127.0.0.1:43821/callback` and your account as a user.
-- `TIMBRE_SPOTIFY_CLIENT_ID`. PKCE, no secret. `TIMBRE_SPOTIFY_REDIRECT_URI`
-  only when you registered another loopback URI; a loopback URI from the
-  desktop client wins over both. Pasting the whole callback URL also works.
-- Account required. Accounts linked before the library scopes were added
-  need one relink.
+- Nothing to configure: sign in from the Sources wizard. OAuth uses
+  librespot's own client id with `http://127.0.0.1:<port>/login`; pasting the
+  whole `/login?code=...` URL also works.
+- Account and Premium required. Accounts linked with a Developer Dashboard
+  client id need one relink.
 
 ## ytm
 
