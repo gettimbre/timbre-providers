@@ -38,8 +38,8 @@ impl Config {
         };
         Self {
             client_id: opt("TIMBRE_SPOTIFY_OAUTH_CLIENT_ID").or_else(builtin_client_id),
-            catalog_id: opt("TIMBRE_SPOTIFY_CLIENT_ID"),
-            catalog_secret: opt("TIMBRE_SPOTIFY_CLIENT_SECRET"),
+            catalog_id: credential("TIMBRE_SPOTIFY_CLIENT_ID"),
+            catalog_secret: credential("TIMBRE_SPOTIFY_CLIENT_SECRET"),
             api_base: opt("TIMBRE_SPOTIFY_API_BASE").unwrap_or_else(|| DEFAULT_API_BASE.into()),
             accounts_base: opt("TIMBRE_SPOTIFY_ACCOUNTS_BASE")
                 .unwrap_or_else(|| DEFAULT_ACCOUNTS_BASE.into()),
@@ -53,6 +53,14 @@ impl Config {
             .as_deref()
             .ok_or_else(|| PluginError::config_missing("TIMBRE_SPOTIFY_OAUTH_CLIENT_ID"))
     }
+}
+
+/// Trimmed, but `/` stays: unlike the base URLs a secret may end in one.
+fn credential(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// login5 and spclient only accept AP credentials minted under librespot's

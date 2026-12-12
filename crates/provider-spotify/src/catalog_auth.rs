@@ -2,9 +2,10 @@
 //! with a Developer Dashboard id and secret, search and catalog pages get
 //! their own rate limit instead of the shared librespot client id's.
 
-use crate::client::{Config, TokenResponse, WebClient, decode};
+use crate::client::{Config, TokenResponse, WebClient};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use serde::Deserialize;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use timbre_provider_sdk::PluginError;
@@ -46,12 +47,38 @@ impl CatalogAuth {
             .map_err(|e| failed(&format!("token request: {e}")))?;
         let status = resp.status().as_u16();
         let body = resp.body_mut().read_to_string().unwrap_or_default();
-        let grant: TokenResponse = decode(status, None, &body)
-            .map_err(|e| failed(&format!("HTTP {status}: {}", e.code)))?;
+        if !(200..300).contains(&status) {
+            return Err(failed(&describe(status, &body)));
+        }
+        let grant: TokenResponse = serde_json::from_str(&body)
+            .map_err(|e| failed(&format!("HTTP {status}: unreadable grant: {e}")))?;
         let ttl = Duration::from_secs(grant.expires_in.unwrap_or(3600));
         let until = Instant::now() + ttl.saturating_sub(EARLY_REFRESH);
         *cached = Some((grant.access_token.clone(), until));
         Ok(grant.access_token)
+    }
+}
+
+/// Spotify's own `error` / `error_description`; the body never echoes the
+/// secret.
+fn describe(status: u16, body: &str) -> String {
+    #[derive(Deserialize)]
+    struct OauthError {
+        error: Option<String>,
+        error_description: Option<String>,
+    }
+    match serde_json::from_str::<OauthError>(body) {
+        Ok(e) => {
+            let what = e.error.unwrap_or_else(|| "-".into());
+            let why: String = e
+                .error_description
+                .unwrap_or_else(|| "-".into())
+                .chars()
+                .take(200)
+                .collect();
+            format!("HTTP {status}: {what}: {why}")
+        }
+        Err(_) => format!("HTTP {status}: non-JSON body ({} bytes)", body.len()),
     }
 }
 
@@ -62,4 +89,21 @@ fn failed(detail: &str) -> PluginError {
         true,
     )
     .with_status(502)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::describe;
+
+    #[test]
+    fn spotify_oauth_errors_are_spelled_out() {
+        assert_eq!(
+            describe(
+                400,
+                r#"{"error":"invalid_client","error_description":"Invalid client secret"}"#
+            ),
+            "HTTP 400: invalid_client: Invalid client secret"
+        );
+        assert_eq!(describe(400, "<html>"), "HTTP 400: non-JSON body (6 bytes)");
+    }
 }
