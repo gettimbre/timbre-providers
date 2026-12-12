@@ -105,21 +105,33 @@ impl Streamer {
 
     pub(crate) fn locate(&self, api: &Authed<'_>, params: &Value) -> Result<Value, PluginError> {
         let id = track_id(params)?;
-        let track: Track = api
-            .get(
-                &format!("/tracks/{id}"),
-                &[("market", "from_token".to_owned())],
-            )
-            .map_err(|e| {
-                if e.status == 404 {
-                    unavailable("unavailable.removed", "track not found", 409)
-                } else {
-                    e
-                }
-            })?;
-        check_playable(&track)?;
+        let track = match api.get::<Track>(
+            &format!("/tracks/{id}"),
+            &[("market", "from_token".to_owned())],
+        ) {
+            Ok(track) => {
+                check_playable(&track)?;
+                Some(track)
+            }
+            Err(e) if e.status == 404 => {
+                return Err(unavailable("unavailable.removed", "track not found", 409));
+            }
+            // The shared client id is often rate limited on the Web API;
+            // librespot checks availability on its own.
+            Err(e) if e.status == 429 || e.status >= 500 => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "locate: Web API track lookup skipped: {}: {}",
+                    e.code,
+                    e.message
+                );
+                None
+            }
+            Err(e) => return Err(e),
+        };
         let reader = self.reader(api, &id)?;
         let h = reader.handle();
+        let duration_ms = track.and_then(|t| t.duration_ms).or(h.duration_ms());
         Ok(json!({
             "proxied": {
                 "size": reader.logical_size(),
@@ -130,7 +142,7 @@ impl Streamer {
                 "bitrate_kbps": h.bitrate_kbps(),
                 "sample_rate": 44_100,
                 "channels": 2,
-                "duration_ms": track.duration_ms
+                "duration_ms": duration_ms
             }
         }))
     }

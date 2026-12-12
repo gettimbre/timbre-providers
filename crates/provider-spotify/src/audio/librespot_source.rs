@@ -35,6 +35,7 @@ struct LibrespotHandle {
     size: u64,
     format: &'static str,
     kbps: u32,
+    duration_ms: u64,
 }
 
 impl LibrespotSource {
@@ -81,7 +82,9 @@ impl LibrespotSource {
             let session = Session::new(cfg, None);
             session.connect(creds, false).await.map(|()| session)
         });
-        session.map_err(|e| classify_error(e.kind, &e.to_string()))
+        let session = session.map_err(|e| classify_error(e.kind, &e.to_string()))?;
+        super::probe::run_once(self.rt.handle(), &session);
+        Ok(session)
     }
 }
 
@@ -100,6 +103,7 @@ impl AudioSource for LibrespotSource {
                 .await
                 .map_err(|e| classify_error(e.kind, &e.to_string()))?;
             item.availability.map_err(unavailability)?;
+            let duration_ms = u64::from(item.duration_ms);
             let Some((format, file_id, kbps)) = VORBIS_PREFERENCE
                 .iter()
                 .find_map(|(f, name, kbps)| item.files.get(f).map(|id| ((*name), *id, *kbps)))
@@ -133,6 +137,7 @@ impl AudioSource for LibrespotSource {
                 size,
                 format,
                 kbps,
+                duration_ms,
             })
         })?;
         Ok(Arc::new(handle))
@@ -170,6 +175,10 @@ impl AudioHandle for LibrespotHandle {
 
     fn bitrate_kbps(&self) -> u32 {
         self.kbps
+    }
+
+    fn duration_ms(&self) -> Option<u64> {
+        (self.duration_ms > 0).then_some(self.duration_ms)
     }
 
     fn read_at(&self, pos: u64, buf: &mut [u8]) -> Result<usize, PluginError> {

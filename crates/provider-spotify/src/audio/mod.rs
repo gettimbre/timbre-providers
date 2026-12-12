@@ -7,6 +7,8 @@
 pub(crate) mod http_source;
 #[cfg(feature = "librespot")]
 pub(crate) mod librespot_source;
+#[cfg(feature = "librespot")]
+mod probe;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -21,6 +23,9 @@ pub(crate) trait AudioHandle: Send + Sync {
     fn file_size(&self) -> u64;
     fn format_id(&self) -> &'static str;
     fn bitrate_kbps(&self) -> u32;
+    fn duration_ms(&self) -> Option<u64> {
+        None
+    }
     /// Fill `buf` from `pos`; short only at end of file.
     fn read_at(&self, pos: u64, buf: &mut [u8]) -> Result<usize, PluginError>;
 }

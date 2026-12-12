@@ -38,6 +38,13 @@ pub(crate) fn extra(req: &Req, stats: &Stats) -> Option<Reply> {
                 b"{\"error\":{\"status\":429}}".to_vec(),
             )
         }
+        ["", "tracks", _]
+            if stats
+                .tracks_rate_limited
+                .load(std::sync::atomic::Ordering::Relaxed) =>
+        {
+            Reply(429, vec!["Retry-After: 30".into()], Vec::new())
+        }
         ["", "audio", "username"] => Reply(200, Vec::new(), b"mockuser".to_vec()),
         ["", "artists", AR, "top-tracks"] => {
             json_reply(200, &json!({ "tracks": [track(T_OK), track(T_GEO)] }))

@@ -96,3 +96,26 @@ fn locate_proxied_ogg_and_byte_exact_reads_across_chunks() -> Result<(), String>
     }
     Ok(())
 }
+
+#[test]
+fn locate_survives_a_rate_limited_web_api() -> Result<(), String> {
+    let server = MockSpotify::start()?;
+    server
+        .stats
+        .tracks_rate_limited
+        .store(true, Ordering::Relaxed);
+    let mut p = spawn(&server)?;
+    let loc = ok(p.rpc(
+        "locate",
+        Some(&live()),
+        &json!({ "native": format!("t.{T_OK}") }),
+    )?)?;
+    let px = loc
+        .get("proxied")
+        .ok_or_else(|| format!("expected proxied: {loc}"))?;
+    assert_eq!(
+        px.get("size").and_then(Value::as_u64),
+        Some(u64::try_from(AUDIO_SIZE - 167).unwrap_or(0))
+    );
+    Ok(())
+}
