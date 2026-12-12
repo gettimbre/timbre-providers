@@ -2,6 +2,7 @@
 //! over `track/get`, `album/get`, `artist/get` and `playlist/get`.
 
 use crate::client::QobuzClient;
+use crate::codes;
 use crate::model::Native;
 use crate::wire::{self, Art, PUBLIC, favorites_wire, playlist_scope};
 use serde_json::{Value, json};
@@ -33,7 +34,7 @@ impl Api<'_> {
     pub(crate) fn token(&self) -> Result<&str, PluginError> {
         self.token.ok_or_else(|| {
             PluginError::new(
-                "auth.required",
+                codes::AUTH_REQUIRED,
                 "link a Qobuz account for your library",
                 false,
             )

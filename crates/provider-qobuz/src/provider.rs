@@ -3,6 +3,7 @@
 
 use crate::catalog::{Api, fetch, search};
 use crate::client::{Config, QobuzClient};
+use crate::codes;
 use crate::discovery;
 use crate::library::{collection_items, collections, library_write};
 use crate::model::{PROVIDER_ID, art_url, id_of, text};
@@ -70,7 +71,8 @@ impl QobuzProvider {
         )?;
         let user = resp.get("user").unwrap_or(&resp);
         let id = id_of(user).ok_or_else(|| {
-            PluginError::new("upstream.decode", "Qobuz returned no user id", true).with_status(502)
+            PluginError::new(codes::UPSTREAM_DECODE, "Qobuz returned no user id", true)
+                .with_status(502)
         })?;
         let display = text(user, "/display_name")
             .or_else(|| text(user, "/login"))

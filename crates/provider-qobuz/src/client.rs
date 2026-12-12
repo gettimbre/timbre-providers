@@ -2,6 +2,7 @@
 //! `request_sig` signing, `429 Retry-After` backoff, closed status mapping
 //! and ranged media reads through the same egress proxy.
 
+use crate::codes;
 use md5::{Digest, Md5};
 use serde_json::Value;
 use std::fmt::Write as _;
@@ -63,29 +64,39 @@ impl Config {
 pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
     match status {
         401 => PluginError::new(
-            "auth.unauthorized",
+            codes::AUTH_UNAUTHORIZED,
             "Qobuz rejected the user token; link the account again",
             false,
         )
         .with_status(401),
-        403 => {
-            PluginError::new("auth.forbidden", "Qobuz refused this request", false).with_status(403)
+        403 => PluginError::new(codes::AUTH_FORBIDDEN, "Qobuz refused this request", false)
+            .with_status(403),
+        404 => {
+            PluginError::new(codes::NOT_FOUND, "Qobuz has no such entity", false).with_status(404)
         }
-        404 => PluginError::new("not_found", "Qobuz has no such entity", false).with_status(404),
         429 => PluginError::new(
-            "upstream.rate_limited",
+            codes::UPSTREAM_RATE_LIMITED,
             format!("rate limited; retry after {}s", retry_after.unwrap_or(60)),
             true,
         )
         .with_status(429),
         400 => PluginError::invalid_request("Qobuz rejected the request").with_status(400),
-        s => PluginError::new("upstream.http", format!("Qobuz returned {s}"), s >= 500)
-            .with_status(502),
+        s => PluginError::new(
+            codes::UPSTREAM_HTTP,
+            format!("Qobuz returned {s}"),
+            s >= 500,
+        )
+        .with_status(502),
     }
 }
 
-pub(crate) fn transport(err: &ureq::Error) -> PluginError {
-    PluginError::new("upstream.transport", format!("HTTP error: {err}"), true).with_status(502)
+pub(crate) fn transport() -> PluginError {
+    PluginError::new(
+        codes::UPSTREAM_TRANSPORT,
+        "Qobuz could not be reached",
+        true,
+    )
+    .with_status(502)
 }
 
 fn retry_after(resp: &Response<Body>) -> Option<u64> {
@@ -199,7 +210,7 @@ impl QobuzClient {
                 }
                 req.call()
             }
-            .map_err(|e| transport(&e))?;
+            .map_err(|_| transport())?;
             let status = resp.status().as_u16();
             if status == 429 {
                 let wait = retry_after(&resp);
@@ -212,12 +223,9 @@ impl QobuzClient {
             if !(200..300).contains(&status) {
                 return Err(status_error(status, None));
             }
-            let text = resp
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| transport(&e))?;
+            let text = resp.body_mut().read_to_string().map_err(|_| transport())?;
             return serde_json::from_str(&text).map_err(|_| {
-                PluginError::new("upstream.decode", "Qobuz returned non-JSON", true)
+                PluginError::new(codes::UPSTREAM_DECODE, "Qobuz returned non-JSON", true)
                     .with_status(502)
             });
         }
@@ -244,7 +252,7 @@ impl QobuzClient {
             .header("User-Agent", UA)
             .header("Range", &format!("bytes={start}-{end}"))
             .call()
-            .map_err(|e| transport(&e))
+            .map_err(|_| transport())
     }
 
     /// Exact size from `Content-Range: bytes 0-0/<total>`.
@@ -265,12 +273,21 @@ impl QobuzClient {
 pub(crate) fn media_status(status: u16) -> PluginError {
     match status {
         401 | 403 | 410 => {
-            PluginError::new("upstream.url_expired", "stream URL expired", true).with_status(410)
+            PluginError::new(codes::UPSTREAM_URL_EXPIRED, "stream URL expired", true)
+                .with_status(410)
         }
-        451 => PluginError::new("unavailable.geo", "stream blocked in this region", false)
-            .with_status(451),
-        s => PluginError::new("upstream.media", format!("media host returned {s}"), true)
-            .with_status(502),
+        451 => PluginError::new(
+            codes::UNAVAILABLE_GEO,
+            "stream blocked in this region",
+            false,
+        )
+        .with_status(451),
+        s => PluginError::new(
+            codes::UPSTREAM_MEDIA,
+            format!("media host returned {s}"),
+            true,
+        )
+        .with_status(502),
     }
 }
 

@@ -2,6 +2,7 @@
 //! discography, similar artists) pages.
 
 use crate::catalog::Api;
+use crate::codes;
 use crate::model::{Native, target};
 use crate::wire::{self, PUBLIC};
 use serde_json::{Value, json};
@@ -85,7 +86,7 @@ pub(crate) fn album(api: &Api<'_>, params: &Value) -> Result<Value, PluginError>
     };
     let raw = album_with_tracks(api, &id, 0, TRACK_PAGE * MAX_TRACK_PAGES)?;
     let item = wire::album(&raw, PUBLIC, &api.art).ok_or_else(|| {
-        PluginError::new("upstream.decode", "album without id or title", true).with_status(502)
+        PluginError::new(codes::UPSTREAM_DECODE, "album without id or title", true).with_status(502)
     })?;
     Ok(json!({ "album": item, "tracks": album_tracks(api, &raw, PUBLIC) }))
 }
@@ -103,7 +104,7 @@ pub(crate) fn artist(api: &Api<'_>, params: &Value) -> Result<Value, PluginError
         ],
     )?;
     let artist = wire::artist(&raw, PUBLIC, &api.art).ok_or_else(|| {
-        PluginError::new("upstream.decode", "artist without id or name", true).with_status(502)
+        PluginError::new(codes::UPSTREAM_DECODE, "artist without id or name", true).with_status(502)
     })?;
     let mut top = items(&raw, "/tracks/items");
     if top.is_empty() {

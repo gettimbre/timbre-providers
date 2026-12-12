@@ -4,6 +4,7 @@
 //! bytes when the stream URL is bound to the plugin's egress.
 
 use crate::client::{QobuzClient, file_url_sig, media_status};
+use crate::codes;
 use crate::model::{
     LADDER, MP3, Native, Tier, float, khz_to_hz, num, target, text, tier_by_id, tier_by_label,
 };
@@ -77,7 +78,7 @@ fn check_playable(resp: &Value, has_token: bool) -> Result<(), PluginError> {
         .any(|c| c.contains("country") || c.contains("geo") || c.contains("region"))
     {
         return Err(closed(
-            "unavailable.geo",
+            codes::UNAVAILABLE_GEO,
             "Qobuz does not offer this track in your region",
             451,
         ));
@@ -87,7 +88,7 @@ fn check_playable(resp: &Value, has_token: bool) -> Result<(), PluginError> {
         .any(|c| c.contains("rightholders") || c.contains("removed") || c.contains("notavailable"))
     {
         return Err(closed(
-            "unavailable.removed",
+            codes::UNAVAILABLE_REMOVED,
             "the rights holder withdrew this track",
             409,
         ));
@@ -95,21 +96,21 @@ fn check_playable(resp: &Value, has_token: bool) -> Result<(), PluginError> {
     let sample = resp.get("sample").and_then(Value::as_bool).unwrap_or(false);
     if sample && !has_token {
         return Err(closed(
-            "auth.required",
+            codes::AUTH_REQUIRED,
             "link a Qobuz account to stream full tracks",
             401,
         ));
     }
     if sample {
         return Err(closed(
-            "unavailable.preview_only",
+            codes::UNAVAILABLE_PREVIEW_ONLY,
             "only a 30 s sample is offered for this account",
             409,
         ));
     }
     if text(resp, "/url").is_none() {
         return Err(closed(
-            "unavailable.removed",
+            codes::UNAVAILABLE_REMOVED,
             "Qobuz returned no stream for this track",
             409,
         ));
@@ -228,7 +229,7 @@ impl Streamer {
             .unwrap_or(tier);
         if exact && got.id != tier.id {
             return Err(closed(
-                "format.mismatch",
+                codes::FORMAT_MISMATCH,
                 &format!("format {} is no longer offered", tier.id),
                 409,
             ));
@@ -274,7 +275,11 @@ impl Streamer {
         let r = match pin {
             Some(p) => {
                 let tier = tier_by_label(p).ok_or_else(|| {
-                    closed("format.mismatch", &format!("unknown variant `{p}`"), 409)
+                    closed(
+                        codes::FORMAT_MISMATCH,
+                        &format!("unknown variant `{p}`"),
+                        409,
+                    )
                 })?;
                 self.resolve(c, account, token, &id, tier, true)?
             }
@@ -296,7 +301,7 @@ impl Streamer {
         if self.proxied {
             if r.size.is_none() {
                 return Err(PluginError::new(
-                    "upstream.size_unknown",
+                    codes::UPSTREAM_SIZE_UNKNOWN,
                     "stream size unknown",
                     true,
                 ));
@@ -327,8 +332,13 @@ impl Streamer {
         let id = track_of(params)?;
         let want = params.get("format").and_then(Value::as_str);
         let tier = match want {
-            Some(f) => tier_by_label(f)
-                .ok_or_else(|| closed("format.mismatch", &format!("unknown format `{f}`"), 409))?,
+            Some(f) => tier_by_label(f).ok_or_else(|| {
+                closed(
+                    codes::FORMAT_MISMATCH,
+                    &format!("unknown format `{f}`"),
+                    409,
+                )
+            })?,
             None => wanted_tier(params),
         };
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
@@ -337,7 +347,7 @@ impl Streamer {
             None => self.resolve(c, account, token, &id, tier, want.is_some())?,
         };
         let size = r.size.ok_or_else(|| {
-            PluginError::new("upstream.size_unknown", "stream size unknown", true)
+            PluginError::new(codes::UPSTREAM_SIZE_UNKNOWN, "stream size unknown", true)
         })?;
         if offset > size {
             return Err(PluginError::invalid_request("offset exceeds track size"));
@@ -356,7 +366,7 @@ impl Streamer {
             let fresh = self.resolve(c, account, token, &id, r.tier, true)?;
             if fresh.size != r.size {
                 return Err(closed(
-                    "format.mismatch",
+                    codes::FORMAT_MISMATCH,
                     "stream changed size on refresh",
                     409,
                 ));
@@ -381,15 +391,16 @@ fn pump(
     len: u64,
     mut writer: DataWriter,
 ) -> Result<(), PluginError> {
-    let body_err = |e: &std::io::Error| {
-        PluginError::new("upstream.body", format!("media read error: {e}"), true).with_status(502)
+    let body_err =
+        || PluginError::new(codes::UPSTREAM_BODY, "media read failed", true).with_status(502);
+    let short = || {
+        PluginError::new(codes::UPSTREAM_SHORT_BODY, "media body ended early", true)
+            .with_status(502)
     };
-    let short =
-        || PluginError::new("upstream.short_body", "media body ended early", true).with_status(502);
     let mut reader = resp.into_body().into_reader();
     if skip > 0
         && std::io::copy(&mut (&mut reader).take(skip), &mut std::io::sink())
-            .map_err(|e| body_err(&e))?
+            .map_err(|_| body_err())?
             < skip
     {
         return Err(short());
@@ -404,7 +415,7 @@ fn pump(
         let slot = buf
             .get_mut(..want)
             .ok_or_else(|| PluginError::internal("chunk bounds"))?;
-        let n = reader.read(slot).map_err(|e| body_err(&e))?;
+        let n = reader.read(slot).map_err(|_| body_err())?;
         if n == 0 {
             return Err(short());
         }
