@@ -104,6 +104,10 @@ param([switch]$PrintToml)
 
         $installed = @()
         foreach ($exe in Get-ChildItem -LiteralPath $unpacked -Filter 'provider-*.exe' -File) {
+            # The id becomes a TOML table name below.
+            if (($exe.BaseName -replace '^provider-', '') -cnotmatch '^[a-z][a-z0-9_]*$') {
+                throw "timbre-providers install: unexpected file in the archive: $($exe.Name)"
+            }
             $dest = Join-Path $dir $exe.Name
             try {
                 Copy-Item -Force -LiteralPath $exe.FullName -Destination $dest
@@ -119,6 +123,9 @@ param([switch]$PrintToml)
     }
 
     if ($PrintToml -or $env:TIMBRE_PRINT_TOML -in @('1', 'true', 'yes')) {
+        if ($dir -match '[\x00-\x1f\x7f]') {
+            throw 'timbre-providers install: the plugins directory name has a control character; it cannot go into timbre.toml'
+        }
         foreach ($path in $installed) {
             $id = [IO.Path]::GetFileNameWithoutExtension($path) -replace '^provider-', ''
             # Forward slashes need no escaping in a TOML string and Windows accepts them.

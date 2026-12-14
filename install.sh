@@ -119,6 +119,10 @@ ids=
 for bin in "$tmp"/unpacked/provider-*; do
     [ -f "$bin" ] || continue
     name=${bin##*/}
+    # The id becomes a TOML table name below.
+    case "${name#provider-}" in
+        "" | [!a-z]* | *[!a-z0-9_]*) fail "unexpected file in the archive: $name" ;;
+    esac
     # Copy next to the target, then rename: a running plugin keeps its old inode.
     cp "$bin" "$dir/.$name.new"
     chmod 755 "$dir/.$name.new"
@@ -134,6 +138,10 @@ toml_str() {
 }
 
 if [ "$print_toml" = 1 ]; then
+    case "$dir" in
+        *[[:cntrl:]]*) fail "the plugins directory name has a control character; it cannot go into timbre.toml" ;;
+    esac
+    # Each id matched [a-z][a-z0-9_]* above, so splitting $ids is safe.
     for id in $ids; do
         bin="$dir/provider-$id"
         printf '[providers.plugins.%s]\nbinary = %s\nsha256 = "%s"\n\n' "$id" "$(toml_str "$bin")" "$(sha256 "$bin")"
