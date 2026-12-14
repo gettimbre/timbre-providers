@@ -4,11 +4,6 @@ use timbre_provider_sdk::{AuthHint, CaptureKind, ConfigFieldSpec};
 
 pub(crate) fn config_fields() -> Vec<ConfigFieldSpec> {
     vec![
-        ConfigFieldSpec {
-            placeholder: Some("yt-dlp".into()),
-            ..ConfigFieldSpec::new("TIMBRE_YTDLP_BIN", "yt-dlp path")
-                .help("Optional path to yt-dlp if it is not on PATH. Download: https://github.com/yt-dlp/yt-dlp")
-        },
         ConfigFieldSpec::new("TIMBRE_YTM_PO_TOKEN", "PO Token")
             .secret()
             .help("Optional proof-of-origin token if YouTube asks for it. How to get one: https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide"),
@@ -65,6 +60,22 @@ mod tests {
             if let Some(help) = field.help_text {
                 assert!(help.contains("https://"), "{}: {help}", field.key);
             }
+        }
+    }
+
+    /// The host lets users set these fields over its API, so none of them may
+    /// name a program for the plugin to run. `TIMBRE_YTDLP_BIN` stays an
+    /// operator setting in the server config.
+    #[test]
+    fn no_setup_field_names_an_executable() {
+        for field in super::config_fields() {
+            assert!(
+                !["_BIN", "_PATH", "_CMD", "_EXEC"]
+                    .iter()
+                    .any(|s| field.key.ends_with(s)),
+                "{}",
+                field.key
+            );
         }
     }
 

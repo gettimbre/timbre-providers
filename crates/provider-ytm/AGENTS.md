@@ -11,9 +11,10 @@ library, optional `yt-dlp` fallback for audio.
   fallback. Stream URLs are bound to the egress IP that resolved them, so
   under `TIMBRE_PROXY_URL` or `TIMBRE_YTM_DELIVERY=proxied` the plugin serves
   `proxied` bytes itself; otherwise `http` pinned by itag (`variant`).
-- yt-dlp: found via `TIMBRE_YTDLP_BIN` or `PATH`, off with
-  `TIMBRE_YTM_YTDLP=off`, started through the SDK spawner. Only numeric itags
-  reach `-f` (`pinned_itag`); the proxy and PO token go through env, never
-  argv. Output is size-capped and bounded by `TIMBRE_YTDLP_TIMEOUT_SECS`.
+- yt-dlp: found via `TIMBRE_YTDLP_BIN` (local paths only, not a setup
+  field) or `PATH`, off with `TIMBRE_YTM_YTDLP=off`, started through the SDK
+  spawner. Only numeric itags reach `-f` (`pinned_itag`); the proxy goes
+  through env and the PO token through stdin (`--config-locations -`),
+  never argv. A PO token with characters outside base64 is dropped. Output is size-capped and bounded by `TIMBRE_YTDLP_TIMEOUT_SECS`.
 - Bot checks and cipher failures have their own codes (`upstream.bot_check`,
   `upstream.cipher`) so the host can tell them from a removed video.

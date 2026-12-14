@@ -25,11 +25,7 @@ impl QobuzProvider {
     pub(crate) fn from_env() -> Result<Self, String> {
         let cfg = Config::from_env();
         let proxied = cfg.proxied;
-        let art_base = std::env::var("TIMBRE_QOBUZ_ART_BASE")
-            .ok()
-            .map(|s| s.trim().trim_end_matches('/').to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "https://static.qobuz.com/images".to_owned());
+        let art_base = cfg.art_base.clone();
         Ok(Self {
             client: QobuzClient::new(cfg)?,
             streamer: Streamer::new(proxied),

@@ -78,9 +78,7 @@ impl ScHttpClient {
             builder = builder.proxy(Some(proxy));
         }
         let agent: Agent = builder.build().into();
-        let api_base = env_or("TIMBRE_SC_API_BASE", DEFAULT_API_BASE);
-        let web_base = env_or("TIMBRE_SC_WEB_BASE", DEFAULT_WEB_BASE);
-        let art_base = env_or("TIMBRE_SC_ART_BASE", DEFAULT_ART_BASE);
+        let [api_base, web_base, art_base] = bases(&|k| std::env::var(k).ok());
         let configured_client_id = std::env::var("TIMBRE_SC_CLIENT_ID")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -306,12 +304,23 @@ impl ScHttpClient {
     }
 }
 
-fn env_or(key: &str, default: &str) -> String {
-    std::env::var(key)
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default.to_owned())
+type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// API, web and art bases. The overrides exist for the mock suite; without
+/// `mock-endpoints` the OAuth token only ever goes to the real hosts.
+fn bases(get: Lookup<'_>) -> [String; 3] {
+    let pick = |key: &str, default: &str| {
+        get(key)
+            .filter(|_| cfg!(feature = "mock-endpoints"))
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default.to_owned())
+    };
+    [
+        pick("TIMBRE_SC_API_BASE", DEFAULT_API_BASE),
+        pick("TIMBRE_SC_WEB_BASE", DEFAULT_WEB_BASE),
+        pick("TIMBRE_SC_ART_BASE", DEFAULT_ART_BASE),
+    ]
 }
 
 fn attach_client_id(raw_url: &str, client_id: &str) -> Result<String, PluginError> {
@@ -375,18 +384,28 @@ pub(crate) fn extract_asset_scripts(html: &str, web_base: &str) -> Vec<String> {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
             && (candidate.contains("/assets/") || candidate.contains("a-v2.sndcdn.com"))
+            && let Some(ref b) = base
+            && let Ok(resolved) = b.join(candidate)
+            && script_origin_ok(&resolved, b)
         {
-            if candidate.starts_with("http://") || candidate.starts_with("https://") {
-                out.push(candidate.to_owned());
-            } else if let Some(ref b) = base
-                && let Ok(resolved) = b.join(candidate)
-            {
-                out.push(resolved.into());
-            }
+            out.push(resolved.into());
         }
         rest = after.get(end + 1..).unwrap_or("");
     }
     out
+}
+
+/// The page itself or the `SoundCloud` CDN over https; a `src` pointing
+/// anywhere else is not fetched.
+fn script_origin_ok(script: &Url, page: &Url) -> bool {
+    if script.origin() == page.origin() {
+        return true;
+    }
+    script.scheme() == "https"
+        && script.port().is_none()
+        && script
+            .host_str()
+            .is_some_and(|h| h == "sndcdn.com" || h.ends_with(".sndcdn.com"))
 }
 
 pub(crate) fn scan_js_for_client_id(js: &str) -> Option<String> {
@@ -440,6 +459,37 @@ mod tests {
                 Some(codes::FOREIGN_URL.to_owned()),
                 "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn asset_scripts_come_from_the_page_or_the_cdn() {
+        let html = concat!(
+            r#"<script src="https://a-v2.sndcdn.com/assets/0-abc.js"></script>"#,
+            r#"<script src="http://a-v2.sndcdn.com/assets/1-abc.js"></script>"#,
+            r#"<script src="https://evil.example/assets/2-abc.js"></script>"#,
+            r#"<script src="https://a-v2.sndcdn.com.evil.example/assets/3-abc.js"></script>"#,
+            r#"<script src="//evil.example/assets/4-abc.js"></script>"#,
+            r#"<script src="https://a-v2.sndcdn.com:8443/assets/5-abc.js"></script>"#,
+            r#"<script src="/assets/6-abc.js"></script>"#,
+        );
+        assert_eq!(
+            extract_asset_scripts(html, "https://soundcloud.com"),
+            [
+                "https://a-v2.sndcdn.com/assets/0-abc.js",
+                "https://soundcloud.com/assets/6-abc.js",
+            ]
+        );
+    }
+
+    #[test]
+    fn base_overrides_need_the_mock_feature() {
+        let mock = "http://127.0.0.1:9";
+        let got = bases(&|k: &str| k.starts_with("TIMBRE_SC_").then(|| mock.to_owned()));
+        if cfg!(feature = "mock-endpoints") {
+            assert_eq!(got, [mock, mock, mock]);
+        } else {
+            assert_eq!(got, [DEFAULT_API_BASE, DEFAULT_WEB_BASE, DEFAULT_ART_BASE]);
         }
     }
 }

@@ -8,7 +8,9 @@ sdk_rev := `sed -n 's/^timbre-provider-sdk = .*rev = "\([0-9a-f]*\)".*/\1/p' Car
 ci: conformance
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+    cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo deny --locked check
+    cargo test --workspace --bins --locked
     cargo test --workspace --all-features --locked
 
 # Install timbre-plugin-conformance from the SDK rev pinned in Cargo.toml into

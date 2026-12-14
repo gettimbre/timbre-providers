@@ -6,7 +6,7 @@
 use crate::codes;
 use crate::player::{Format, unavailable};
 use serde_json::Value;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -52,6 +52,20 @@ pub(crate) struct Resolved {
     pub(crate) headers: Vec<(String, String)>,
 }
 
+/// `TIMBRE_YTDLP_BIN` as a local path. A UNC or device path would make
+/// Windows open, and so authenticate to, a remote share before the file is
+/// even checked.
+fn local_bin(raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    let sep = |c: char| c == '/' || c == '\\';
+    let mut chars = raw.chars();
+    let double_sep = chars.next().is_some_and(sep) && chars.next().is_some_and(sep);
+    if raw.is_empty() || double_sep || raw.starts_with(r"\??\") {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
 fn on_path(name: &str) -> Option<PathBuf> {
     let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(&std::env::var_os("PATH")?)
@@ -71,7 +85,7 @@ impl YtDlp {
         }
         let bin = std::env::var("TIMBRE_YTDLP_BIN")
             .ok()
-            .map(|s| PathBuf::from(s.trim()))
+            .and_then(|s| local_bin(&s))
             .filter(|p| p.is_file())
             .or_else(|| on_path("yt-dlp"))?;
         let timeout = std::env::var("TIMBRE_YTDLP_TIMEOUT_SECS")
@@ -103,22 +117,32 @@ impl YtDlp {
         .map(|s| (*s).to_owned())
         .collect();
         args.push(selector);
-        if let Some(t) = self.po_token.as_deref() {
-            args.extend([
-                "--extractor-args".to_owned(),
-                format!("youtube:po_token=web_music.gvs+{t}"),
-            ]);
+        if self.po_token.is_some() {
+            args.extend(["--config-locations".to_owned(), "-".to_owned()]);
         }
         args.extend(["--".to_owned(), format!("{}{video_id}", self.watch_base)]);
         args
+    }
+
+    /// Options read from stdin (`--config-locations -`). The PO token goes
+    /// there: argv is visible to every local user.
+    fn stdin_config(&self) -> Option<String> {
+        self.po_token
+            .as_deref()
+            .map(|t| format!("--extractor-args \"youtube:po_token=web_music.gvs+{t}\"\n"))
     }
 
     /// The proxy goes through the child's environment: argv is visible to
     /// every local user and the URL may carry credentials.
     fn command(&self, video_id: &str, pin: Option<&str>) -> Command {
         let mut cmd = Command::new(&self.bin);
+        let stdin = if self.po_token.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
         cmd.args(self.args(video_id, pin))
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(p) = self.proxy.as_deref() {
@@ -136,7 +160,8 @@ impl YtDlp {
         pin: Option<&str>,
     ) -> Result<Resolved, PluginError> {
         let mut cmd = self.command(video_id, pin);
-        let (status, stdout, stderr) = run(&mut cmd, self.timeout)?;
+        let config = self.stdin_config();
+        let (status, stdout, stderr) = run(&mut cmd, config.as_deref(), self.timeout)?;
         if !status {
             return Err(classify_stderr(&stderr));
         }
@@ -179,11 +204,19 @@ fn drain_bounded(mut r: impl Read, cap: u64) -> Vec<u8> {
     buf
 }
 
-fn run(cmd: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>, String), PluginError> {
+fn run(
+    cmd: &mut Command,
+    stdin: Option<&str>,
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>, String), PluginError> {
     let spawn_err = |_: std::io::Error| {
         PluginError::new(codes::UPSTREAM_YTDLP, "cannot start yt-dlp", true).with_status(502)
     };
     let mut child = timbre_provider_sdk::spawn(cmd).map_err(spawn_err)?;
+    // A few hundred bytes fit in the pipe buffer; dropping the handle is EOF.
+    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), stdin) {
+        let _ = pipe.write_all(text.as_bytes());
+    }
     let drain =
         |r: Box<dyn Read + Send>, cap: u64| std::thread::spawn(move || drain_bounded(r, cap));
     let out = child.stdout.take().map(|s| drain(Box::new(s), STDOUT_CAP));
@@ -358,11 +391,26 @@ mod tests {
     }
 
     #[test]
-    fn argv_carries_po_token_and_ends_options() {
+    fn po_token_rides_stdin_and_argv_ends_options() {
         let y = ytdlp();
         let a = y.args("-AAAAAAAAAA", Some("140"));
         let pos = |s: &str| a.iter().position(|x| x == s);
-        assert!(a.contains(&"youtube:po_token=web_music.gvs+tok".to_owned()));
+        assert!(!a.iter().any(|x| x.contains("tok")), "{a:?}");
+        assert!(pos("--config-locations").is_some_and(|i| a.get(i + 1).is_some_and(|v| v == "-")));
+        assert_eq!(
+            y.stdin_config().as_deref(),
+            Some("--extractor-args \"youtube:po_token=web_music.gvs+tok\"\n")
+        );
+        let plain = YtDlp {
+            po_token: None,
+            ..ytdlp()
+        };
+        assert!(
+            !plain
+                .args("vid", None)
+                .contains(&"--config-locations".to_owned())
+        );
+        assert_eq!(plain.stdin_config(), None);
         assert!(a.contains(&"140".to_owned()));
         assert_eq!(
             a.last().map(String::as_str),
@@ -436,5 +484,31 @@ mod tests {
             Some("opus_webm_160".into())
         );
         assert_eq!(r.as_ref().map(|r| r.headers.len()), Some(1));
+    }
+
+    #[test]
+    fn network_paths_are_not_a_ytdlp_binary() {
+        for bad in [
+            r"\\server\share\yt-dlp.exe",
+            r"\\?\UNC\server\share\yt-dlp.exe",
+            r"\\?\C:\tools\yt-dlp.exe",
+            r"\\.\pipe\x",
+            r"\??\UNC\server\share\yt-dlp.exe",
+            "//server/share/yt-dlp",
+            r"/\server\share\yt-dlp",
+            "  \\\\server\\share\\yt-dlp.exe",
+            "",
+            "   ",
+        ] {
+            assert_eq!(local_bin(bad), None, "{bad:?}");
+        }
+        for good in [
+            r"C:\tools\yt-dlp.exe",
+            "/usr/local/bin/yt-dlp",
+            "yt-dlp",
+            "./yt-dlp",
+        ] {
+            assert_eq!(local_bin(good), Some(PathBuf::from(good)), "{good:?}");
+        }
     }
 }

@@ -55,7 +55,8 @@ plugin announces.
 - Works without an account. Link: paste the `Cookie` request header of a
   logged-in `music.youtube.com` tab (it must contain `SAPISID`).
 - Playback falls back to `yt-dlp`: put it on `PATH` or set
-  `TIMBRE_YTDLP_BIN`; `TIMBRE_YTM_YTDLP=off` disables it.
+  `TIMBRE_YTDLP_BIN` (a local path) in the plugin's section of the server
+  config; `TIMBRE_YTM_YTDLP=off` disables it.
 - Optional when YouTube demands it: `TIMBRE_YTM_PO_TOKEN`,
   `TIMBRE_YTM_VISITOR_DATA`.
 

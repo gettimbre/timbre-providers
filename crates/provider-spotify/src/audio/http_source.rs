@@ -1,6 +1,6 @@
-//! Ranged-HTTP audio source (`TIMBRE_SPOTIFY_AUDIO_BASE`) serving already
-//! decrypted files at `{base}/{track_id}`; used for local development and the
-//! mock end-to-end suite in place of a librespot session.
+//! Ranged-HTTP audio source (`TIMBRE_SPOTIFY_AUDIO_BASE`, read only with the
+//! `mock-endpoints` feature) serving already decrypted files at
+//! `{base}/{track_id}`, in place of a librespot session.
 
 use super::{AudioHandle, AudioSource};
 use crate::codes;

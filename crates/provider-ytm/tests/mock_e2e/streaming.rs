@@ -172,9 +172,16 @@ fn ytdlp_fallback_runs_through_the_sdk_spawner() -> Result<(), String> {
         );
         assert!(http.pointer("/headers/Accept").is_none());
     }
-    let args = std::fs::read_to_string(&log).map_err(|e| e.to_string())?;
+    let logged = std::fs::read_to_string(&log).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&log);
-    assert!(args.contains("youtube:po_token=web_music.gvs+synthetic-po"));
+    let (args, stdin) = logged
+        .split_once("\n--stdin--\n")
+        .ok_or_else(|| format!("unexpected log: {logged}"))?;
+    assert!(!args.contains("synthetic-po"), "{args}");
+    assert!(
+        stdin.contains("youtube:po_token=web_music.gvs+synthetic-po"),
+        "{stdin}"
+    );
     assert!(args.lines().any(|l| l == "--"));
     for v in [V_GEO, V_GONE] {
         let r = p.rpc("locate", None, &json!({ "native": format!("t.{v}") }))?;

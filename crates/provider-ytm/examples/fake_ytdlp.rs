@@ -1,13 +1,18 @@
 //! Test double for `yt-dlp -J`: answers for synthetic ids only, logs its
-//! argv to `FAKE_YTDLP_LOG`, and points media at `FAKE_YTDLP_MEDIA_BASE`.
+//! argv and any `--config-locations -` stdin to `FAKE_YTDLP_LOG`, and points
+//! media at `FAKE_YTDLP_MEDIA_BASE`.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut stdin = String::new();
+    if args.windows(2).any(|w| w == ["--config-locations", "-"]) {
+        let _ = std::io::stdin().read_to_string(&mut stdin);
+    }
     if let Ok(log) = std::env::var("FAKE_YTDLP_LOG") {
-        let _ = std::fs::write(log, args.join("\n"));
+        let _ = std::fs::write(log, format!("{}\n--stdin--\n{stdin}", args.join("\n")));
     }
     let id = args
         .last()

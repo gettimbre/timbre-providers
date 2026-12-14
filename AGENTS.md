@@ -99,11 +99,20 @@ one of these before inventing a new code.
 - A behaviour change comes with a mock e2e or unit test that fails without
   it. Tests never reach the real upstream.
 - Upstream fixtures are trimmed real shapes with fake ids and secrets.
+- Upstream base-URL and origin overrides (`TIMBRE_*_BASE`, `*_ORIGIN`,
+  `*_SITE_TEMPLATE`) are read only with the crate's non-default
+  `mock-endpoints` feature, so a release build never sends a credential
+  to a host from the environment. `mock_e2e` declares
+  `required-features = ["mock-endpoints"]`; `just ci` runs the unit tests
+  with and without it. A new override goes through the same gate and gets
+  a unit test for both builds.
 
 ## Build and checks
 
 - `just ci`: fmt, clippy `-D warnings` with the workspace lint set, cargo
-  deny, tests (installs the conformance tool first). CI runs the same.
+  deny, unit tests with default features, then all tests with all features
+  (installs the conformance tool first). CI runs the same. Release builds
+  use default features only.
 - `just conformance` alone installs `timbre-plugin-conformance` into
   `target/conformance`. `TIMBRE_CONFORMANCE_BIN` overrides the path.
 - Working against an unreleased SDK: see README.md, "Local SDK".

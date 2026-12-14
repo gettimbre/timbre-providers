@@ -51,7 +51,7 @@ fn audio_source(cfg: &Config, web: &WebClient) -> Result<Box<dyn AudioSource>, S
     }
     #[cfg(not(feature = "librespot"))]
     {
-        Err("built without librespot; set TIMBRE_SPOTIFY_AUDIO_BASE".to_owned())
+        Err("built without librespot; use mock-endpoints and TIMBRE_SPOTIFY_AUDIO_BASE".to_owned())
     }
 }
 

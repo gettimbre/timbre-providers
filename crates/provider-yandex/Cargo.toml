@@ -14,6 +14,9 @@ workspace = true
 name = "provider-yandex"
 path = "src/main.rs"
 
+[features]
+mock-endpoints = []
+
 [dependencies]
 aes = "0.8.4"
 base64 = "0.22.1"
@@ -27,3 +30,8 @@ ureq.workspace = true
 
 [dev-dependencies]
 url.workspace = true
+
+[[test]]
+name = "mock_e2e"
+path = "tests/mock_e2e/main.rs"
+required-features = ["mock-endpoints"]

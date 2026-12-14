@@ -14,6 +14,9 @@ workspace = true
 name = "provider-ytm"
 path = "src/main.rs"
 
+[features]
+mock-endpoints = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -21,3 +24,8 @@ sha1 = "0.10.6"
 timbre-provider-sdk.workspace = true
 ureq.workspace = true
 url.workspace = true
+
+[[test]]
+name = "mock_e2e"
+path = "tests/mock_e2e/main.rs"
+required-features = ["mock-endpoints"]

@@ -5,6 +5,7 @@
 use crate::auth::Session;
 use crate::codes;
 use serde_json::{Value, json};
+use std::io::Write as _;
 use std::time::Duration;
 use timbre_provider_sdk::PluginError;
 use ureq::http::Response;
@@ -48,27 +49,64 @@ impl std::fmt::Debug for Config {
     }
 }
 
-fn env(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
+type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn setting(get: Lookup<'_>, key: &str) -> Option<String> {
+    get(key)
         .map(|s| s.trim().trim_end_matches('/').to_owned())
         .filter(|s| !s.is_empty())
 }
 
+/// Base-URL and origin overrides exist for the mock suite. Without
+/// `mock-endpoints` cookies and `SAPISIDHASH` only ever go to the real hosts.
+fn endpoint(get: Lookup<'_>, key: &str) -> Option<String> {
+    if cfg!(feature = "mock-endpoints") {
+        setting(get, key)
+    } else {
+        None
+    }
+}
+
+/// PO tokens are base64. The token ends up in a yt-dlp `--extractor-args`
+/// value, where `;`, `,`, quotes or whitespace would add arguments.
+pub(crate) fn po_token_ok(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 4096
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'+' | b'/' | b'.')
+        })
+}
+
 impl Config {
     pub(crate) fn from_env() -> Self {
+        Self::from_lookup(&|k| std::env::var(k).ok())
+    }
+
+    fn from_lookup(get: Lookup<'_>) -> Self {
+        let po_token = get("TIMBRE_YTM_PO_TOKEN").map(|s| s.trim().to_owned());
+        let po_token = match po_token {
+            Some(t) if po_token_ok(&t) => Some(t),
+            Some(t) if !t.is_empty() => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "provider-ytm: TIMBRE_YTM_PO_TOKEN has characters a PO token never has; ignoring it"
+                );
+                None
+            }
+            _ => None,
+        };
         Self {
-            api_base: env("TIMBRE_YTM_API_BASE")
+            api_base: endpoint(get, "TIMBRE_YTM_API_BASE")
                 .unwrap_or_else(|| "https://music.youtube.com/youtubei/v1".to_owned()),
-            origin: env("TIMBRE_YTM_ORIGIN")
+            origin: endpoint(get, "TIMBRE_YTM_ORIGIN")
                 .unwrap_or_else(|| "https://music.youtube.com".to_owned()),
-            web_version: env("TIMBRE_YTM_CLIENT_VERSION")
+            web_version: setting(get, "TIMBRE_YTM_CLIENT_VERSION")
                 .unwrap_or_else(|| "1.20261201.01.00".to_owned()),
-            vr_version: env("TIMBRE_YTM_PLAYER_CLIENT_VERSION")
+            vr_version: setting(get, "TIMBRE_YTM_PLAYER_CLIENT_VERSION")
                 .unwrap_or_else(|| "1.65.10".to_owned()),
-            visitor_data: env("TIMBRE_YTM_VISITOR_DATA"),
-            po_token: env("TIMBRE_YTM_PO_TOKEN"),
-            proxy: env("TIMBRE_PROXY_URL"),
+            visitor_data: setting(get, "TIMBRE_YTM_VISITOR_DATA"),
+            po_token,
+            proxy: setting(get, "TIMBRE_PROXY_URL"),
         }
     }
 }
@@ -454,5 +492,47 @@ mod tests {
         let dbg = format!("{:?}", config("https://music.youtube.com/youtubei/v1"));
         assert!(!dbg.contains("secret"), "{dbg}");
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn base_overrides_need_the_mock_feature() {
+        let mock = "http://127.0.0.1:9";
+        let cfg = Config::from_lookup(&|k: &str| {
+            matches!(k, "TIMBRE_YTM_API_BASE" | "TIMBRE_YTM_ORIGIN").then(|| mock.to_owned())
+        });
+        let got = (cfg.api_base.as_str(), cfg.origin.as_str());
+        if cfg!(feature = "mock-endpoints") {
+            assert_eq!(got, (mock, mock));
+        } else {
+            assert_eq!(
+                got,
+                (
+                    "https://music.youtube.com/youtubei/v1",
+                    "https://music.youtube.com"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn po_token_with_argument_syntax_is_dropped() {
+        let po = |raw: &'static str| {
+            Config::from_lookup(&move |k: &str| {
+                (k == "TIMBRE_YTM_PO_TOKEN").then(|| raw.to_owned())
+            })
+            .po_token
+        };
+        assert_eq!(po(" MnQ-abc_123+/=. ").as_deref(), Some("MnQ-abc_123+/=."));
+        for bad in [
+            "abc;player_client=web",
+            "abc def",
+            "abc,lang=en",
+            "abc\"x",
+            "abc\ndef",
+            "abc\u{7}",
+            "",
+        ] {
+            assert_eq!(po(bad), None, "{bad:?}");
+        }
     }
 }

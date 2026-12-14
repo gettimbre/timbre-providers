@@ -46,20 +46,33 @@ pub(crate) struct Config {
 
 impl Config {
     pub(crate) fn from_env() -> Self {
+        Self::from_lookup(&|k| std::env::var(k).ok())
+    }
+
+    fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Self {
         let opt = |k: &str| {
-            std::env::var(k)
-                .ok()
+            get(k)
                 .map(|s| s.trim().trim_end_matches('/').to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        // Base-URL overrides exist for the mock suite. Without
+        // `mock-endpoints` tokens only ever go to the real hosts.
+        let endpoint = |k: &str| opt(k).filter(|_| cfg!(feature = "mock-endpoints"));
+        // Trimmed, but `/` stays: unlike the base URLs a secret may end in one.
+        let credential = |k: &str| {
+            get(k)
+                .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
         };
         Self {
             client_id: opt("TIMBRE_SPOTIFY_OAUTH_CLIENT_ID").or_else(builtin_client_id),
             catalog_id: credential("TIMBRE_SPOTIFY_CLIENT_ID"),
             catalog_secret: credential("TIMBRE_SPOTIFY_CLIENT_SECRET"),
-            api_base: opt("TIMBRE_SPOTIFY_API_BASE").unwrap_or_else(|| DEFAULT_API_BASE.into()),
-            accounts_base: opt("TIMBRE_SPOTIFY_ACCOUNTS_BASE")
+            api_base: endpoint("TIMBRE_SPOTIFY_API_BASE")
+                .unwrap_or_else(|| DEFAULT_API_BASE.into()),
+            accounts_base: endpoint("TIMBRE_SPOTIFY_ACCOUNTS_BASE")
                 .unwrap_or_else(|| DEFAULT_ACCOUNTS_BASE.into()),
-            audio_base: opt("TIMBRE_SPOTIFY_AUDIO_BASE"),
+            audio_base: endpoint("TIMBRE_SPOTIFY_AUDIO_BASE"),
             proxy_url: opt("TIMBRE_PROXY_URL"),
         }
     }
@@ -69,14 +82,6 @@ impl Config {
             .as_deref()
             .ok_or_else(|| PluginError::config_missing("TIMBRE_SPOTIFY_OAUTH_CLIENT_ID"))
     }
-}
-
-/// Trimmed, but `/` stays: unlike the base URLs a secret may end in one.
-fn credential(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
 }
 
 /// login5 and spclient only accept AP credentials minted under librespot's
@@ -418,5 +423,29 @@ mod tests {
         let n: Option<u8> = decode(204, None, "")?;
         assert_eq!(n, None);
         Ok(())
+    }
+
+    #[test]
+    fn base_overrides_need_the_mock_feature() {
+        let mock = "http://127.0.0.1:9";
+        let cfg = Config::from_lookup(&|k: &str| {
+            matches!(
+                k,
+                "TIMBRE_SPOTIFY_API_BASE"
+                    | "TIMBRE_SPOTIFY_ACCOUNTS_BASE"
+                    | "TIMBRE_SPOTIFY_AUDIO_BASE"
+            )
+            .then(|| mock.to_owned())
+        });
+        let got = (
+            cfg.api_base.as_str(),
+            cfg.accounts_base.as_str(),
+            cfg.audio_base.as_deref(),
+        );
+        if cfg!(feature = "mock-endpoints") {
+            assert_eq!(got, (mock, mock, Some(mock)));
+        } else {
+            assert_eq!(got, (DEFAULT_API_BASE, DEFAULT_ACCOUNTS_BASE, None));
+        }
     }
 }

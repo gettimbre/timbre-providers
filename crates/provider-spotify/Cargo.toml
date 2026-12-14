@@ -17,6 +17,7 @@ path = "src/main.rs"
 [features]
 default = ["librespot"]
 librespot = ["dep:librespot-core", "dep:librespot-audio", "dep:librespot-metadata", "dep:tokio"]
+mock-endpoints = []
 
 [dependencies]
 base64 = "0.22.1"
@@ -32,3 +33,8 @@ librespot-core = { version = "0.8.0", default-features = false, features = ["rus
 librespot-audio = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 librespot-metadata = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"], optional = true }
+
+[[test]]
+name = "mock_e2e"
+path = "tests/mock_e2e/main.rs"
+required-features = ["mock-endpoints"]

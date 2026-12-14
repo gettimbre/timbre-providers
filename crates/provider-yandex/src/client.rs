@@ -85,13 +85,13 @@ impl YmHttpClient {
             .proxy(proxy)
             .build()
             .into();
-        let api_base = env_or("TIMBRE_YM_API_BASE", DEFAULT_API_BASE);
+        let [api_base, art_base] = bases(&|k| std::env::var(k).ok());
         let is_loopback =
             api_base.starts_with("http://127.0.0.1") || api_base.starts_with("http://localhost");
         Ok(Self {
             api,
             media,
-            art_base: env_or("TIMBRE_YM_ART_BASE", DEFAULT_ART_BASE),
+            art_base,
             client_header: env_or("TIMBRE_YM_CLIENT", DEFAULT_CLIENT_HEADER),
             sign_key: std::env::var("TIMBRE_YM_SIGN_KEY")
                 .ok()
@@ -304,6 +304,22 @@ fn env_or(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_owned())
 }
 
+/// API and art bases. The overrides exist for the mock suite; without
+/// `mock-endpoints` the OAuth token only ever goes to the real hosts.
+fn bases(get: &dyn Fn(&str) -> Option<String>) -> [String; 2] {
+    let pick = |key: &str, default: &str| {
+        get(key)
+            .filter(|_| cfg!(feature = "mock-endpoints"))
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default.to_owned())
+    };
+    [
+        pick("TIMBRE_YM_API_BASE", DEFAULT_API_BASE),
+        pick("TIMBRE_YM_ART_BASE", DEFAULT_ART_BASE),
+    ]
+}
+
 fn transport_err(_err: &ureq::Error) -> PluginError {
     PluginError::new(codes::UPSTREAM_TRANSPORT, "upstream request failed", true).with_status(502)
 }
@@ -384,4 +400,20 @@ fn invalid_json(_err: impl std::fmt::Display) -> PluginError {
         false,
     )
     .with_status(502)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_overrides_need_the_mock_feature() {
+        let mock = "http://127.0.0.1:9";
+        let got = bases(&|k: &str| k.starts_with("TIMBRE_YM_").then(|| mock.to_owned()));
+        if cfg!(feature = "mock-endpoints") {
+            assert_eq!(got, [mock, mock]);
+        } else {
+            assert_eq!(got, [DEFAULT_API_BASE, DEFAULT_ART_BASE]);
+        }
+    }
 }

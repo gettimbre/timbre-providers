@@ -15,11 +15,22 @@ use ureq::{Agent, Body};
 const MAX_RETRY_SLEEP_SECS: u64 = 5;
 const UA: &str = "timbre-provider-bandcamp";
 
-fn env(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
+type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn setting(get: Lookup<'_>, key: &str) -> Option<String> {
+    get(key)
         .map(|s| s.trim().trim_end_matches('/').to_owned())
         .filter(|s| !s.is_empty())
+}
+
+/// Base-URL overrides exist for the mock suite. Without `mock-endpoints`
+/// the cookie only ever goes to the real hosts.
+fn endpoint(get: Lookup<'_>, key: &str) -> Option<String> {
+    if cfg!(feature = "mock-endpoints") {
+        setting(get, key)
+    } else {
+        None
+    }
 }
 
 pub(crate) struct Config {
@@ -31,14 +42,19 @@ pub(crate) struct Config {
 
 impl Config {
     pub(crate) fn from_env() -> Self {
-        let proxy = env("TIMBRE_PROXY_URL");
-        let proxied = match env("TIMBRE_BANDCAMP_DELIVERY").as_deref() {
+        Self::from_lookup(&|k| std::env::var(k).ok())
+    }
+
+    fn from_lookup(get: Lookup<'_>) -> Self {
+        let proxy = setting(get, "TIMBRE_PROXY_URL");
+        let proxied = match setting(get, "TIMBRE_BANDCAMP_DELIVERY").as_deref() {
             Some("proxied") => true,
             Some("http") => false,
             _ => proxy.is_some(),
         };
-        let base = env("TIMBRE_BANDCAMP_BASE").unwrap_or_else(|| "https://bandcamp.com".to_owned());
-        let site_template = env("TIMBRE_BANDCAMP_SITE_TEMPLATE")
+        let base = endpoint(get, "TIMBRE_BANDCAMP_BASE")
+            .unwrap_or_else(|| "https://bandcamp.com".to_owned());
+        let site_template = endpoint(get, "TIMBRE_BANDCAMP_SITE_TEMPLATE")
             .unwrap_or_else(|| "https://{sub}.bandcamp.com".to_owned())
             .replace("{base}", &base);
         Self {
@@ -296,5 +312,21 @@ mod tests {
             (UPSTREAM_HTTP, 502, true)
         );
         assert_eq!(status_error(403, None).code, AUTH_UNAUTHORIZED);
+    }
+
+    #[test]
+    fn base_overrides_need_the_mock_feature() {
+        let mock = "http://127.0.0.1:9";
+        let get = |k: &str| {
+            matches!(k, "TIMBRE_BANDCAMP_BASE" | "TIMBRE_BANDCAMP_SITE_TEMPLATE")
+                .then(|| mock.to_owned())
+        };
+        let cfg = Config::from_lookup(&get);
+        let expected = if cfg!(feature = "mock-endpoints") {
+            (mock, mock)
+        } else {
+            ("https://bandcamp.com", "https://{sub}.bandcamp.com")
+        };
+        assert_eq!((cfg.base.as_str(), cfg.site_template.as_str()), expected);
     }
 }

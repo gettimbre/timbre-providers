@@ -14,6 +14,9 @@ workspace = true
 name = "provider-qobuz"
 path = "src/main.rs"
 
+[features]
+mock-endpoints = []
+
 [dependencies]
 md-5 = "0.10.6"
 serde.workspace = true
@@ -21,3 +24,8 @@ serde_json.workspace = true
 timbre-provider-sdk.workspace = true
 ureq.workspace = true
 url.workspace = true
+
+[[test]]
+name = "mock_e2e"
+path = "tests/mock_e2e/main.rs"
+required-features = ["mock-endpoints"]

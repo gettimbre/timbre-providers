@@ -71,10 +71,8 @@ directory. Settings and accounts each plugin needs are in
     limit; the shared librespot client id is usually rate limited on the Web
     API. Without them, track `fetch` falls back to librespot metadata on 429
     or 5xx, and `locate` skips the Web API playability check. Optional
-    `TIMBRE_PROXY_URL`; `TIMBRE_SPOTIFY_OAUTH_CLIENT_ID`,
-    `TIMBRE_SPOTIFY_API_BASE`, `TIMBRE_SPOTIFY_ACCOUNTS_BASE` and
-    `TIMBRE_SPOTIFY_AUDIO_BASE` exist for mocks. `TIMBRE_SPOTIFY_REDIRECT_URI`
-    is ignored.
+    `TIMBRE_PROXY_URL` and `TIMBRE_SPOTIFY_OAUTH_CLIENT_ID`.
+    `TIMBRE_SPOTIFY_REDIRECT_URI` is ignored.
 - `provider-yandex` (`crates/provider-yandex`):
   - Search (tracks, albums, artists), batch `fetch` via `POST /tracks`, and
     `avatars.yandex.net` covers at `1000x1000`.
@@ -87,7 +85,7 @@ directory. Settings and accounts each plugin needs are in
     backoff, and `TIMBRE_PROXY_URL` egress for CIS-only catalog regions.
   - Configuration: `TIMBRE_YM_SIGN_KEY` (required for playback, never bundled),
     optional `TIMBRE_YM_QUALITY` (`lossless`/`hq`/`nq`), `TIMBRE_YM_TRANSPORT`
-    (`encraw`/`raw`), `TIMBRE_YM_CLIENT`, `TIMBRE_YM_API_BASE`, `TIMBRE_YM_ART_BASE`.
+    (`encraw`/`raw`), `TIMBRE_YM_CLIENT`.
 
 - `provider-ytm` (`crates/provider-ytm`):
   - InnerTube `WEB_REMIX` search (songs, albums, artists, playlists with
@@ -102,7 +100,9 @@ directory. Settings and accounts each plugin needs are in
     binds stream URLs to the plugin's egress.
   - Optional `yt-dlp` fallback (`TIMBRE_YTDLP_BIN` or `PATH`, disabled with
     `TIMBRE_YTM_YTDLP=off`) started via the SDK spawner, passing
-    `TIMBRE_PROXY_URL` and `TIMBRE_YTM_PO_TOKEN`.
+    `TIMBRE_PROXY_URL` through env and `TIMBRE_YTM_PO_TOKEN` through stdin.
+    `TIMBRE_YTDLP_BIN` is a server config setting only, never offered in the
+    setup wizard, and must be a local path.
   - Closed `unavailable.{geo,removed,preview_only}` / 401 mapping for
     region-locked, removed, Premium-only, age- and sign-in-gated videos.
 

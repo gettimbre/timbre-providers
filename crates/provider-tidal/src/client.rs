@@ -14,11 +14,22 @@ const MAX_RETRY_SLEEP_SECS: u64 = 5;
 pub(crate) const UA: &str = "timbre-provider-tidal";
 pub(crate) const SCOPE: &str = "r_usr w_usr w_sub";
 
-fn env(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
+type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn setting(get: Lookup<'_>, key: &str) -> Option<String> {
+    get(key)
         .map(|s| s.trim().trim_end_matches('/').to_owned())
         .filter(|s| !s.is_empty())
+}
+
+/// Base-URL overrides exist for the mock suite. Without `mock-endpoints`
+/// tokens only ever go to the real hosts.
+fn endpoint(get: Lookup<'_>, key: &str) -> Option<String> {
+    if cfg!(feature = "mock-endpoints") {
+        setting(get, key)
+    } else {
+        None
+    }
 }
 
 pub(crate) struct Config {
@@ -34,22 +45,26 @@ pub(crate) struct Config {
 
 impl Config {
     pub(crate) fn from_env() -> Self {
-        let proxy = env("TIMBRE_PROXY_URL");
-        let proxied = match env("TIMBRE_TIDAL_DELIVERY").as_deref() {
+        Self::from_lookup(&|k| std::env::var(k).ok())
+    }
+
+    fn from_lookup(get: Lookup<'_>) -> Self {
+        let proxy = setting(get, "TIMBRE_PROXY_URL");
+        let proxied = match setting(get, "TIMBRE_TIDAL_DELIVERY").as_deref() {
             Some("proxied") => true,
             Some("http") => false,
             _ => proxy.is_some(),
         };
         Self {
-            auth_base: env("TIMBRE_TIDAL_AUTH_BASE")
+            auth_base: endpoint(get, "TIMBRE_TIDAL_AUTH_BASE")
                 .unwrap_or_else(|| "https://auth.tidal.com/v1/oauth2".to_owned()),
-            api_base: env("TIMBRE_TIDAL_API_BASE")
+            api_base: endpoint(get, "TIMBRE_TIDAL_API_BASE")
                 .unwrap_or_else(|| "https://api.tidal.com/v1".to_owned()),
-            art_base: env("TIMBRE_TIDAL_ART_BASE")
+            art_base: endpoint(get, "TIMBRE_TIDAL_ART_BASE")
                 .unwrap_or_else(|| "https://resources.tidal.com/images".to_owned()),
-            client_id: env("TIMBRE_TIDAL_CLIENT_ID"),
-            client_secret: env("TIMBRE_TIDAL_CLIENT_SECRET"),
-            country: env("TIMBRE_TIDAL_COUNTRY")
+            client_id: setting(get, "TIMBRE_TIDAL_CLIENT_ID"),
+            client_secret: setting(get, "TIMBRE_TIDAL_CLIENT_SECRET"),
+            country: setting(get, "TIMBRE_TIDAL_COUNTRY")
                 .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()))
                 .map_or_else(|| "US".to_owned(), |c| c.to_ascii_uppercase()),
             proxy,
@@ -486,5 +501,30 @@ mod tests {
             assert_eq!(err.err().map(|e| e.code), Some("internal".to_owned()));
         }
         Ok(())
+    }
+
+    #[test]
+    fn base_overrides_need_the_mock_feature() {
+        let mock = "http://127.0.0.1:9";
+        let cfg = Config::from_lookup(&|k: &str| {
+            matches!(
+                k,
+                "TIMBRE_TIDAL_AUTH_BASE" | "TIMBRE_TIDAL_API_BASE" | "TIMBRE_TIDAL_ART_BASE"
+            )
+            .then(|| mock.to_owned())
+        });
+        let got = [cfg.auth_base, cfg.api_base, cfg.art_base];
+        if cfg!(feature = "mock-endpoints") {
+            assert_eq!(got, [mock, mock, mock]);
+        } else {
+            assert_eq!(
+                got,
+                [
+                    "https://auth.tidal.com/v1/oauth2",
+                    "https://api.tidal.com/v1",
+                    "https://resources.tidal.com/images",
+                ]
+            );
+        }
     }
 }
