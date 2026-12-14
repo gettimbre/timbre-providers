@@ -1,0 +1,71 @@
+{
+  "contents": {
+    "elementRenderer": {
+      "newElement": {
+        "type": {
+          "componentType": {
+            "model": {
+              "timedLyricsModel": {
+                "lyricsData": {
+                  "timedLyricsData": [
+                    {
+                      "lyricLine": "\u266a",
+                      "cueRange": {
+                        "startTimeMilliseconds": "0",
+                        "endTimeMilliseconds": "36038",
+                        "metadata": {
+                          "id": "0"
+                        }
+                      }
+                    },
+                    {
+                      "lyricLine": "Synthetic line 1",
+                      "cueRange": {
+                        "startTimeMilliseconds": "36038",
+                        "endTimeMilliseconds": "38758",
+                        "metadata": {
+                          "id": "1"
+                        }
+                      }
+                    },
+                    {
+                      "lyricLine": "\u266a",
+                      "cueRange": {
+                        "startTimeMilliseconds": "38758",
+                        "endTimeMilliseconds": "49868",
+                        "metadata": {
+                          "id": "2"
+                        }
+                      }
+                    },
+                    {
+                      "lyricLine": "Synthetic line 3",
+                      "cueRange": {
+                        "startTimeMilliseconds": "49868",
+                        "endTimeMilliseconds": "52698",
+                        "metadata": {
+                          "id": "3"
+                        }
+                      }
+                    },
+                    {
+                      "lyricLine": "Synthetic line 4",
+                      "cueRange": {
+                        "startTimeMilliseconds": "52698",
+                        "endTimeMilliseconds": "55388",
+                        "metadata": {
+                          "id": "4"
+                        }
+                      }
+                    }
+                  ],
+                  "sourceMessage": "Source: Synthetic Lyrics"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

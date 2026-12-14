@@ -2,10 +2,12 @@
 //! anonymous: discovery needs no linked account.
 
 use crate::fixtures::{ALBUM, ARTIST, SIMILAR, V_GEO, V_OK, V_TWO};
-use crate::fixtures_discovery::LYRICS_TEXT;
+use crate::fixtures_discovery::{LYRICS_TEXT, TIMED_VISITOR, V_FLAKY, V_SYNC};
+use crate::ipc::PluginHarness;
 use crate::mock_server::MockYtm;
 use crate::{GOOD_COOKIE, account, code, item, natives, ok, spawn};
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 
 fn target(native: &str) -> Value {
     json!({ "id": format!("ytm~{native}"), "native": native })
@@ -35,6 +37,85 @@ fn lyrics_come_from_the_watch_page_tab() -> Result<(), String> {
     let has = |n: &str| item(&fetched, n).and_then(|i| i.get("has_lyrics")).cloned();
     assert_eq!(has(&format!("t.{V_OK}")), Some(json!(true)));
     assert_eq!(has(&format!("t.{V_TWO}")), Some(json!(false)));
+    Ok(())
+}
+
+fn timed_lines(got: &Value) -> Vec<(Option<u64>, Option<&str>)> {
+    got.pointer("/lyrics/0/lines")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |lines| {
+            lines
+                .iter()
+                .map(|l| {
+                    let start = l.get("start_ms").and_then(Value::as_u64);
+                    (start, l.get("text").and_then(Value::as_str))
+                })
+                .collect()
+        })
+}
+
+#[test]
+fn synced_lyrics_carry_line_starts_and_unsynced_fall_back_to_text() -> Result<(), String> {
+    let server = MockYtm::start()?;
+    let mut p = spawn(&server, "http", false, &[])?;
+    let acct = account(GOOD_COOKIE);
+    let lyrics = |p: &mut PluginHarness, video: &str| {
+        ok(p.rpc("lyrics", Some(&acct), &target(&format!("t.{video}")))?)
+    };
+
+    // The first new visitor gets a static layout, the second one cues.
+    let got = lyrics(&mut p, V_SYNC)?;
+    assert_eq!(
+        timed_lines(&got),
+        [
+            (Some(0), Some("\u{266a}")),
+            (Some(36_038), Some("Synthetic line 1")),
+            (Some(38_758), Some("\u{266a}")),
+            (Some(49_868), Some("Synthetic line 3")),
+            (Some(52_698), Some("Synthetic line 4")),
+        ]
+    );
+    assert_eq!(
+        got.pointer("/lyrics/0/description"),
+        Some(&json!("Source: Synthetic Lyrics"))
+    );
+    assert_eq!(
+        got.pointer("/lyrics/0/text")
+            .and_then(Value::as_str)
+            .map(|t| t.lines().count()),
+        Some(5)
+    );
+    assert_eq!(timed_lines(&lyrics(&mut p, V_SYNC)?).len(), 5);
+
+    // A static layout for the known visitor and a failed browse keep the web text.
+    for video in [V_OK, V_FLAKY] {
+        let plain = lyrics(&mut p, video)?;
+        assert_eq!(
+            plain.pointer("/lyrics/0/text"),
+            Some(&json!(LYRICS_TEXT)),
+            "{video}"
+        );
+        assert_eq!(plain.pointer("/lyrics/0/lines"), None, "{video}");
+    }
+
+    assert_eq!(server.stats.music_app_lyrics.load(Ordering::Relaxed), 5);
+    let as_known = server
+        .stats
+        .bodies
+        .lock()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .filter(|b| {
+            b.pointer("/context/client/clientName") == Some(&json!("ANDROID_MUSIC"))
+                && b.pointer("/context/client/visitorData") == Some(&json!(TIMED_VISITOR))
+        })
+        .count();
+    assert_eq!(as_known, 3, "later calls reuse the visitor that got cues");
+    assert_eq!(
+        server.stats.music_app_cookies.load(Ordering::Relaxed),
+        0,
+        "the linked session never goes to the music app client"
+    );
     Ok(())
 }
 

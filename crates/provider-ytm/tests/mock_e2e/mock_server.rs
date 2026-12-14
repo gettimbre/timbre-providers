@@ -6,7 +6,9 @@ use crate::fixtures::{
     artist_page, artist_row, audio, grid, logged_out, player, playlist_card, playlist_page,
     search_page, song_row,
 };
-use crate::fixtures_discovery::{lyrics_page, next_page, related_page};
+use crate::fixtures_discovery::{
+    TIMED_VISITOR, lyrics_page, music_app_lyrics, next_page, related_page,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -23,6 +25,9 @@ pub(crate) struct Stats {
     pub(crate) rate_limited: AtomicUsize,
     pub(crate) expire_next_media: AtomicBool,
     pub(crate) bad_signatures: AtomicUsize,
+    pub(crate) music_app_lyrics: AtomicUsize,
+    pub(crate) music_app_cookies: AtomicUsize,
+    pub(crate) new_visitors: AtomicUsize,
     pub(crate) bodies: Mutex<Vec<Value>>,
 }
 
@@ -168,6 +173,13 @@ fn signed_in(req: &Req, stats: &Stats) -> Option<bool> {
     Some(cookie.contains("SAPISID=good") && well_formed)
 }
 
+fn client_name(req: &Req) -> &str {
+    req.body
+        .pointer("/context/client/clientName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
 fn route(req: &Req, stats: &Stats, media: &[u8], base: &str) -> Reply {
     if req.path == "/videoplayback" {
         return route_media(req, stats, media);
@@ -191,6 +203,23 @@ fn route(req: &Req, stats: &Stats, media: &[u8], base: &str) -> Reply {
         "player" => {
             stats.player_calls.fetch_add(1, Ordering::Relaxed);
             ok(&player(s("videoId"), base, 4_102_444_800))
+        }
+        "browse" if s("browseId").starts_with("MPLYt_") && client_name(req) == "ANDROID_MUSIC" => {
+            stats.music_app_lyrics.fetch_add(1, Ordering::Relaxed);
+            if req.headers.contains_key("cookie") || req.headers.contains_key("authorization") {
+                stats.music_app_cookies.fetch_add(1, Ordering::Relaxed);
+            }
+            let visitor = req
+                .body
+                .pointer("/context/client/visitorData")
+                .and_then(Value::as_str);
+            // Upstream gives cues only to some visitors: here the second new one.
+            let timed = match visitor {
+                Some(v) => v == TIMED_VISITOR,
+                None => stats.new_visitors.fetch_add(1, Ordering::Relaxed) == 1,
+            };
+            music_app_lyrics(s("browseId"), timed)
+                .map_or_else(|| Reply(404, Vec::new(), Vec::new()), |page| ok(&page))
         }
         "browse" => {
             if session == Some(false) {

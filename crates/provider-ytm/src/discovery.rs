@@ -73,6 +73,10 @@ pub(crate) fn lyrics(api: &Api<'_>, params: &Value) -> Result<Value, PluginError
     let Some(browse_id) = watch(api, &video)?.lyrics else {
         return Ok(json!({ "lyrics": [] }));
     };
+    let timed = crate::lyrics::timed(api, &browse_id);
+    if let Some(timed) = timed {
+        return Ok(timed);
+    }
     let resp = api.browse(&browse_id, None)?;
     let Some(shelf) = find_key(&resp, "musicDescriptionShelfRenderer", 0) else {
         return Ok(json!({ "lyrics": [] }));

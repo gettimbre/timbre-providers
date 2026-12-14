@@ -18,3 +18,10 @@ library, optional `yt-dlp` fallback for audio.
   never argv. A PO token with characters outside base64 is dropped. Output is size-capped and bounded by `TIMBRE_YTDLP_TIMEOUT_SECS`.
 - Bot checks and cipher failures have their own codes (`upstream.bot_check`,
   `upstream.cipher`) so the host can tell them from a removed video.
+- Lyrics: the lyrics tab browse goes to the `ANDROID_MUSIC` client first,
+  anonymously (never with the linked session). It returns cue times only
+  for some visitor ids, an upstream experiment; a visitor that got cues is
+  kept in memory (`lyrics.rs`), and until one is found each call tries two
+  new ones. `TIMBRE_YTM_VISITOR_DATA` overrides that. Lines go out with
+  `start_ms` only when every line has a cue; anything else falls back to the
+  `WEB_REMIX` description shelf as plain text.

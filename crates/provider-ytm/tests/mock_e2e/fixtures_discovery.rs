@@ -7,6 +7,15 @@ use crate::fixtures::{
 use serde_json::{Value, json};
 
 pub(crate) const LYRICS_TEXT: &str = "First synthetic line\nSecond synthetic line";
+/// Has line cues in the music app for timed visitors; `V_OK` has none.
+pub(crate) const V_SYNC: &str = "TrackSyn001";
+/// Has a lyrics tab, but the music-app lyrics browse fails.
+pub(crate) const V_FLAKY: &str = "TrackFlk001";
+
+/// Recorded music-app lyrics pages, scrubbed: synthetic text, tracking,
+/// logging and artwork fields dropped, nesting and cue fields as recorded.
+const TIMED: &str = include_str!("lyrics_timed.json");
+const STATIC: &str = include_str!("lyrics_static.json");
 
 pub(crate) fn artist_card(id: &str, name: &str) -> Value {
     json!({ "musicTwoRowItemRenderer": {
@@ -54,7 +63,9 @@ pub(crate) fn next_page(video: &str, playlist: &str) -> Value {
     if playlist.starts_with("RDAMVM") {
         return watch_next(&[video, V_GEO, "TrackThr003"], Vec::new());
     }
-    let lyrics = (video == V_OK).then(|| format!("MPLYt_{video}"));
+    let lyrics = [V_OK, V_SYNC, V_FLAKY]
+        .contains(&video)
+        .then(|| format!("MPLYt_{video}"));
     let related = (video != V_TWO).then(|| format!("MPTRt_{video}"));
     watch_next(
         &[video],
@@ -63,6 +74,28 @@ pub(crate) fn next_page(video: &str, playlist: &str) -> Value {
             tab("Related", related, "MUSIC_PAGE_TYPE_TRACK_RELATED"),
         ],
     )
+}
+
+/// The visitor id the mock music app answers with cues.
+pub(crate) const TIMED_VISITOR: &str = "CgtTeW50aFRpbWVk";
+
+/// The `ANDROID_MUSIC` answer for a lyrics browse id: cues only for `V_SYNC`
+/// asked by a `timed` visitor, `None` (a 404) for `V_FLAKY`.
+pub(crate) fn music_app_lyrics(browse_id: &str, timed: bool) -> Option<Value> {
+    let raw = match browse_id.strip_prefix("MPLYt_")? {
+        V_SYNC if timed => TIMED,
+        V_SYNC | V_OK => STATIC,
+        _ => return None,
+    };
+    let mut page: Value = serde_json::from_str(raw).ok()?;
+    let visitor = if timed {
+        TIMED_VISITOR
+    } else {
+        "CgtTeW50aFN0YXRpYw"
+    };
+    page.as_object_mut()?
+        .insert("responseContext".into(), json!({ "visitorData": visitor }));
+    Some(page)
 }
 
 pub(crate) fn lyrics_page() -> Value {

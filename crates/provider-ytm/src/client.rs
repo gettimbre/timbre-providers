@@ -22,6 +22,8 @@ pub(crate) enum Client {
     WebRemix,
     /// Player client that returns plain stream URLs without a JS signature.
     AndroidVr,
+    /// Music app client: the only one whose lyrics browse carries line timings.
+    AndroidMusic,
 }
 
 pub(crate) struct Config {
@@ -29,6 +31,7 @@ pub(crate) struct Config {
     pub(crate) origin: String,
     pub(crate) web_version: String,
     pub(crate) vr_version: String,
+    pub(crate) music_version: String,
     pub(crate) visitor_data: Option<String>,
     pub(crate) po_token: Option<String>,
     pub(crate) proxy: Option<String>,
@@ -42,6 +45,7 @@ impl std::fmt::Debug for Config {
             .field("origin", &self.origin)
             .field("web_version", &self.web_version)
             .field("vr_version", &self.vr_version)
+            .field("music_version", &self.music_version)
             .field("visitor_data", &redact(&self.visitor_data))
             .field("po_token", &redact(&self.po_token))
             .field("proxy", &redact(&self.proxy))
@@ -104,6 +108,8 @@ impl Config {
                 .unwrap_or_else(|| "1.20261201.01.00".to_owned()),
             vr_version: setting(get, "TIMBRE_YTM_PLAYER_CLIENT_VERSION")
                 .unwrap_or_else(|| "1.65.10".to_owned()),
+            music_version: setting(get, "TIMBRE_YTM_LYRICS_CLIENT_VERSION")
+                .unwrap_or_else(|| "7.27.52".to_owned()),
             visitor_data: setting(get, "TIMBRE_YTM_VISITOR_DATA"),
             po_token,
             proxy: setting(get, "TIMBRE_PROXY_URL"),
@@ -115,6 +121,8 @@ pub(crate) struct WebClient {
     api: Agent,
     media: Agent,
     pub(crate) cfg: Config,
+    /// An anonymous visitor id the music app answered with timed lyrics.
+    pub(crate) lyrics_visitor: std::sync::Mutex<Option<String>>,
 }
 
 pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
@@ -205,17 +213,22 @@ impl WebClient {
             .proxy(proxy)
             .build()
             .into();
-        Ok(Self { api, media, cfg })
+        Ok(Self {
+            api,
+            media,
+            cfg,
+            lyrics_visitor: std::sync::Mutex::new(None),
+        })
     }
 
-    fn context(&self, client: Client) -> Value {
+    fn context(&self, client: Client, visitor: Option<&str>) -> Value {
         match client {
             Client::WebRemix => json!({
                 "client": {
                     "clientName": "WEB_REMIX",
                     "clientVersion": self.cfg.web_version,
                     "hl": "en",
-                    "visitorData": self.cfg.visitor_data
+                    "visitorData": visitor
                 },
                 "user": { "lockedSafetyMode": false }
             }),
@@ -229,7 +242,18 @@ impl WebClient {
                     "osName": "Android",
                     "osVersion": "12L",
                     "hl": "en",
-                    "visitorData": self.cfg.visitor_data
+                    "visitorData": visitor
+                }
+            }),
+            Client::AndroidMusic => json!({
+                "client": {
+                    "clientName": "ANDROID_MUSIC",
+                    "clientVersion": self.cfg.music_version,
+                    "androidSdkVersion": 34,
+                    "osName": "Android",
+                    "osVersion": "14",
+                    "hl": "en",
+                    "visitorData": visitor
                 }
             }),
         }
@@ -240,12 +264,26 @@ impl WebClient {
         &self,
         endpoint: &str,
         query: &[(&str, &str)],
-        mut body: Value,
+        body: Value,
         client: Client,
         session: Option<&Session>,
     ) -> Result<Value, PluginError> {
+        let visitor = self.cfg.visitor_data.as_deref();
+        self.post_as(endpoint, query, body, client, session, visitor)
+    }
+
+    /// [`Self::post`] as the anonymous `visitor`, or as a new one when `None`.
+    pub(crate) fn post_as(
+        &self,
+        endpoint: &str,
+        query: &[(&str, &str)],
+        mut body: Value,
+        client: Client,
+        session: Option<&Session>,
+        visitor: Option<&str>,
+    ) -> Result<Value, PluginError> {
         if let Some(map) = body.as_object_mut() {
-            map.insert("context".into(), self.context(client));
+            map.insert("context".into(), self.context(client, visitor));
         }
         let payload = body.to_string();
         let mut url = url::Url::parse(&format!("{}/{endpoint}", self.cfg.api_base))
@@ -277,8 +315,18 @@ impl WebClient {
                 Client::AndroidVr => req
                     .header("User-Agent", VR_UA)
                     .header("X-YouTube-Client-Name", "28"),
+                Client::AndroidMusic => req
+                    .header(
+                        "User-Agent",
+                        &format!(
+                            "com.google.android.apps.youtube.music/{} (Linux; U; Android 14) gzip",
+                            self.cfg.music_version
+                        ),
+                    )
+                    .header("X-YouTube-Client-Name", "21")
+                    .header("X-YouTube-Client-Version", &self.cfg.music_version),
             };
-            if let Some(v) = self.cfg.visitor_data.as_deref() {
+            if let Some(v) = visitor {
                 req = req.header("X-Goog-Visitor-Id", v);
             }
             if let (Client::WebRemix, Some(s)) = (client, session) {
@@ -414,6 +462,7 @@ mod tests {
             origin: "https://music.youtube.com".to_owned(),
             web_version: "1".to_owned(),
             vr_version: "1".to_owned(),
+            music_version: "1".to_owned(),
             visitor_data: Some("visitor-secret".to_owned()),
             po_token: Some("po-secret".to_owned()),
             proxy: Some("http://user:proxy-secret@127.0.0.1:1".to_owned()),

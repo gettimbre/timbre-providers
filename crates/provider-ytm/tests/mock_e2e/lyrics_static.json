@@ -1,0 +1,31 @@
+{
+  "contents": {
+    "elementRenderer": {
+      "newElement": {
+        "type": {
+          "componentType": {
+            "model": {
+              "timedLyricsModel": {
+                "lyricsData": {
+                  "timedLyricsData": [
+                    {
+                      "lyricLine": "Synthetic line 0"
+                    },
+                    {
+                      "lyricLine": "Synthetic line 1"
+                    },
+                    {
+                      "lyricLine": "Synthetic line 2"
+                    }
+                  ],
+                  "sourceMessage": "Source: Synthetic Lyrics",
+                  "staticLayout": true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

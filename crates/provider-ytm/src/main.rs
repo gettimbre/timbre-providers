@@ -12,6 +12,7 @@ mod codes;
 mod discovery;
 mod header;
 mod library;
+mod lyrics;
 mod model;
 mod pager;
 mod parse;
