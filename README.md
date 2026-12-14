@@ -34,6 +34,29 @@ Without it, the plain `... | sh` and `irm ... | iex` forms only install.
 directory. Settings and accounts each plugin needs are in
 [SETUP_PROVIDERS.md](SETUP_PROVIDERS.md).
 
+## Updating
+
+A Timbre server from 0.1.4 on updates the plugins its `timbre.toml` names:
+
+```sh
+timbre providers update --check   # list the plugins that differ from the latest release
+timbre providers update           # swap them in and rewrite their sha256 pins
+```
+
+It downloads this repository's latest release for its platform, checks the
+archive against `SHA256SUMS.txt` before unpacking it, replaces each
+configured `provider-<id>` binary whose file name the archive holds (the old
+one stays as `<name>.old` until the next start) and changes only the `sha256`
+values of those plugins in `timbre.toml`. Plugins the release does not ship
+are left alone; new ones are listed, not installed. Restart the server
+afterwards.
+
+The command relies on the release layout the release workflow produces:
+`timbre-providers-v<version>-<target>.zip` (Windows) or `.tar.gz` (Linux,
+macOS) holding `LICENSE`, `README.md` and one `provider-<id>` binary per
+plugin at the archive root, and a `SHA256SUMS.txt` written by `sha256sum`
+with one `<sha256>  <archive name>` line per archive.
+
 ## Included Providers
 
 - `provider-soundcloud` (`crates/provider-soundcloud`):
