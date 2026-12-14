@@ -1,0 +1,125 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+  # A dispatch is a dry run: the archives and SHA256SUMS.txt become workflow
+  # artifacts and no release is touched.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+  # Same image as the server's own Linux build, so the plugins need no newer
+  # glibc than the server does.
+  LINUX_IMAGE: rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            ext: tar.gz
+            container: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            ext: tar.gz
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the version against the tag
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          echo "workspace version $version"
+          [ -n "$version" ] || { echo "no workspace version in Cargo.toml" >&2; exit 1; }
+          if [ -n "$TAG" ] && [ "$TAG" != "v$version" ]; then
+            echo "tag $TAG does not match workspace version $version" >&2
+            exit 1
+          fi
+      - name: Name the build
+        run: |
+          label=${TAG:-dev-$(git rev-parse --short=7 HEAD)}
+          echo "ARCHIVE=timbre-providers-$label-${{ matrix.target }}.${{ matrix.ext }}" >> "$GITHUB_ENV"
+      - name: Install Rust
+        if: ${{ !matrix.container }}
+        run: rustup toolchain install && rustup target add ${{ matrix.target }}
+      - name: Build
+        run: |
+          build="cargo build --release --locked --workspace --bins --target ${{ matrix.target }}"
+          if [ "${{ matrix.container }}" = true ]; then
+            toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+            docker run --rm -v "$PWD:/src" -w /src -e CARGO_TERM_COLOR \
+              -e RUSTUP_TOOLCHAIN="$toolchain" "$LINUX_IMAGE" $build
+          else
+            $build
+          fi
+      - name: Package
+        run: |
+          mkdir dist
+          exe="${{ runner.os == 'Windows' && '.exe' || '' }}"
+          count=0
+          for dir in crates/provider-*/; do
+            name=$(basename "$dir")
+            cp "target/${{ matrix.target }}/release/$name$exe" dist/
+            count=$((count + 1))
+          done
+          [ "$count" -gt 0 ] || { echo "no provider crates found" >&2; exit 1; }
+          cp LICENSE README.md dist/
+          ls -l dist
+          cd dist
+          if [ "${{ matrix.ext }}" = zip ]; then
+            7z a -tzip "../$ARCHIVE" ./* > /dev/null
+          else
+            COPYFILE_DISABLE=1 tar -czf "../$ARCHIVE" *
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  publish:
+    name: checksums and release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum timbre-providers-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SHA256SUMS.txt
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Create or update the release
+        if: github.ref_type == 'tag'
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" timbre-providers-* SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" timbre-providers-* SHA256SUMS.txt --verify-tag \
+              --title "Timbre providers $TAG" --generate-notes
+          fi

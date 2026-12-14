@@ -10,6 +10,30 @@ Spotify, Yandex Music, YouTube Music, Qobuz, TIDAL or Bandcamp lives here.
 Rules for changing a plugin are in [AGENTS.md](AGENTS.md) and in each crate's
 own AGENTS.md.
 
+## Install
+
+Prebuilt plugins for Windows x64, Linux x86_64 and macOS arm64 are on the
+[Releases](https://github.com/gettimbre/timbre-providers/releases) page: one
+archive per platform with every plugin in it, and `SHA256SUMS.txt`. The
+install scripts take the latest release, check its SHA-256, and put the
+binaries in `~/.local/share/timbre/plugins` (Linux, macOS) or
+`%LOCALAPPDATA%\timbre\plugins` (Windows):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/gettimbre/timbre-providers/main/install.sh | sh -s -- --print-toml
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gettimbre/timbre-providers/main/install.ps1))) -PrintToml
+```
+
+`--print-toml` / `-PrintToml` prints a `[providers.plugins.<id>]` block per
+plugin with its absolute path and SHA-256, ready to append to `timbre.toml`.
+Without it, the plain `... | sh` and `irm ... | iex` forms only install.
+`TIMBRE_PROVIDERS_VERSION` picks a release, `TIMBRE_PLUGINS_DIR` another
+directory. Settings and accounts each plugin needs are in
+[SETUP_PROVIDERS.md](SETUP_PROVIDERS.md).
+
 ## Included Providers
 
 - `provider-soundcloud` (`crates/provider-soundcloud`):
@@ -126,6 +150,11 @@ cargo build --release --locked --workspace            # all of them
 ```
 
 Binaries land in `target/release/provider-<id>[.exe]`.
+
+A `vX.Y.Z` tag equal to the workspace version in `Cargo.toml` runs
+`.github/workflows/release.yml`, which builds the release archives and
+`SHA256SUMS.txt`; running that workflow by hand is a dry run that keeps them
+as workflow artifacts.
 
 ## Checks
 
