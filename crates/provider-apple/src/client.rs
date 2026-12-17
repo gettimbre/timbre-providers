@@ -33,7 +33,8 @@ const TOKEN_ROTATION_COOLDOWN: Duration = Duration::from_mins(10);
 const STOREFRONT_CAP: usize = 256;
 const STOREFRONT_TTL: Duration = Duration::from_mins(30);
 const MAX_WEB_SCRIPTS: usize = 12;
-const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_WEB_REDIRECTS: u8 = 3;
+const MAX_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_API_BODY_BYTES: u64 = 8 * 1024 * 1024;
 
 type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -446,11 +447,10 @@ impl AppleClient {
 
     fn discover_dev_token(&self) -> Result<String, PluginError> {
         let base = self.cfg.web_base.trim_end_matches('/');
-        let browse_url = format!("{base}/us/browse");
-        let html = match self.fetch_web_text(&browse_url) {
-            Ok(text) => text,
-            Err(_) => self.fetch_web_text(&format!("{base}/"))?,
-        };
+        let html = self
+            .fetch_web_text(&format!("{base}/us/new"))
+            .or_else(|_| self.fetch_web_text(&format!("{base}/us/browse")))
+            .or_else(|_| self.fetch_web_text(&format!("{base}/")))?;
         if let Some(jwt) = scan_html_for_jwt(&html) {
             return Ok(jwt);
         }
@@ -471,29 +471,62 @@ impl AppleClient {
     }
 
     fn fetch_web_text(&self, url: &str) -> Result<String, PluginError> {
-        let resp = self
-            .web_agent
-            .get(url)
-            .header("User-Agent", DEFAULT_USER_AGENT)
-            .call()
-            .map_err(|_| {
-                PluginError::new(
-                    codes::UPSTREAM_TRANSPORT,
-                    "Apple Music web page could not be reached",
-                    true,
+        let base_url = Url::parse(&self.cfg.web_base)
+            .map_err(|_| PluginError::internal("invalid Apple Music web base URL"))?;
+        let mut current = Url::parse(url)
+            .map_err(|_| PluginError::internal("invalid Apple Music web asset URL"))?;
+        for _ in 0..=MAX_WEB_REDIRECTS {
+            if !script_origin_ok(&current, &base_url) {
+                return Err(foreign_url_error());
+            }
+            let resp = self
+                .web_agent
+                .get(current.as_str())
+                .header("User-Agent", DEFAULT_USER_AGENT)
+                .call()
+                .map_err(|_| {
+                    PluginError::new(
+                        codes::UPSTREAM_TRANSPORT,
+                        "Apple Music web page could not be reached",
+                        true,
+                    )
+                    .with_status(502)
+                })?;
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let Some(loc) = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(PluginError::new(
+                        codes::UPSTREAM_HTTP,
+                        format!("Apple Music web asset returned HTTP {status} without location"),
+                        true,
+                    )
+                    .with_status(502));
+                };
+                current = current.join(loc).map_err(|_| foreign_url_error())?;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(PluginError::new(
+                    codes::UPSTREAM_HTTP,
+                    format!("Apple Music web asset returned HTTP {status}"),
+                    status >= 500,
                 )
-                .with_status(502)
-            })?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(PluginError::new(
-                codes::UPSTREAM_HTTP,
-                format!("Apple Music web asset returned HTTP {status}"),
-                status >= 500,
-            )
-            .with_status(502));
+                .with_status(502));
+            }
+            return read_bounded_string(resp, MAX_ASSET_BYTES);
         }
-        read_bounded_string(resp, MAX_ASSET_BYTES)
+        Err(PluginError::new(
+            codes::UPSTREAM_HTTP,
+            "Apple Music web asset exceeded redirect limit",
+            true,
+        )
+        .with_status(502))
     }
 }
 
@@ -990,5 +1023,45 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         assert_eq!(guard.len(), STOREFRONT_CAP);
+    }
+
+    #[test]
+    fn web_redirect_to_foreign_origin_is_refused() -> Result<(), String> {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let mut s = reader.into_inner();
+                let _ = s.write_all(
+                    b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s.flush();
+            }
+        });
+        let base = format!("http://{addr}");
+        let cfg = Config {
+            api_base: base.clone(),
+            web_base: base.clone(),
+            art_base: None,
+            dev_token: None,
+            storefront: None,
+            lang: None,
+            proxy: None,
+        };
+        let client = AppleClient::new(cfg)?;
+        let err = client.fetch_web_text(&format!("{base}/us/new")).err();
+        assert_eq!(
+            err.map(|e| e.code),
+            Some(codes::UPSTREAM_FOREIGN_URL.to_owned())
+        );
+        Ok(())
     }
 }

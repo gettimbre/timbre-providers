@@ -114,6 +114,8 @@ fn catalog_artist_page(api: &Api<'_>, id: &str) -> Result<Value, PluginError> {
                     .to_owned(),
             ),
             ("include", "albums".to_owned()),
+            ("include[songs]", "artists,albums".to_owned()),
+            ("extend", "artistBio".to_owned()),
         ],
     )?;
     let raw = resp
@@ -258,7 +260,10 @@ pub(crate) fn related(api: &Api<'_>, params: &Value) -> Result<Value, PluginErro
     let art_base = api.art_base();
     let artist_resp = api.catalog_get(
         &format!("/artists/{artist_id}"),
-        &[("views", "top-songs,similar-artists".to_owned())],
+        &[
+            ("views", "top-songs,similar-artists".to_owned()),
+            ("include[songs]", "artists,albums".to_owned()),
+        ],
     )?;
 
     let mut seen = HashSet::new();
@@ -298,7 +303,10 @@ pub(crate) fn related(api: &Api<'_>, params: &Value) -> Result<Value, PluginErro
         for sim_id in similar_ids {
             if let Ok(sim_resp) = api.catalog_get(
                 &format!("/artists/{sim_id}"),
-                &[("views", "top-songs".to_owned())],
+                &[
+                    ("views", "top-songs".to_owned()),
+                    ("include[songs]", "artists,albums".to_owned()),
+                ],
             ) {
                 absorb_tracks(
                     sim_resp

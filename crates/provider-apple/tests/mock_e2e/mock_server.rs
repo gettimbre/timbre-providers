@@ -161,6 +161,7 @@ fn handle_conn(mut stream: TcpStream, stats: &Stats) -> std::io::Result<()> {
     let resp = route(&req, stats);
     let reason = match resp.status {
         200 => "OK",
+        301 => "Moved Permanently",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
@@ -190,8 +191,12 @@ fn active_jwt(stats: &Stats) -> &'static str {
 }
 
 fn route(req: &Req, stats: &Stats) -> Resp {
-    // Web pages and JS bundle for public developer JWT discovery
-    if req.path == "/us/browse" || req.path == "/" {
+    // Web pages and JS bundle for public developer JWT discovery (emulates real
+    // music.apple.com 301 redirect chain).
+    if req.path == "/us/new" || req.path == "/us/browse" || req.path == "/" {
+        return Resp::text(301, "text/plain", String::new()).with_header("Location", "/us/home");
+    }
+    if req.path == "/us/home" {
         stats.web_html_hits.fetch_add(1, Ordering::Relaxed);
         let html = r#"<!doctype html><html><head><script type="module" src="/assets/index~mock1.js"></script></head><body>Apple Music</body></html>"#;
         return Resp::text(200, "text/html", html.to_owned());

@@ -204,6 +204,7 @@ fn chart_songs(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, PluginEr
     let mut qs = vec![
         ("types", "songs".to_owned()),
         ("limit", limit.min(50).to_string()),
+        ("include[songs]", "artists,albums".to_owned()),
     ];
     if offset > 0 {
         qs.push(("offset", offset.to_string()));

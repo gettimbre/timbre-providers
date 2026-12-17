@@ -200,7 +200,16 @@ pub(crate) fn art_key_from_value(artwork: &Value, art_base: Option<&str>) -> Opt
         return None;
     }
     let parsed = Url::parse(&resolved).ok()?;
-    if parsed.query().is_some() || parsed.fragment().is_some() || !parsed.username().is_empty() {
+    if parsed.fragment().is_some() || !parsed.username().is_empty() {
+        return None;
+    }
+    // Apple Music editorial playlist artwork carries `?l=en-US`; allow only
+    // safe BCP-47 `l` localization params and drop the query from `art_key`.
+    if parsed.query().is_some()
+        && !parsed
+            .query_pairs()
+            .all(|(k, v)| k == "l" && normalize_lang(&v).is_some())
+    {
         return None;
     }
 
@@ -335,6 +344,16 @@ mod tests {
         assert_eq!(
             art_key_from_value(&small, None).as_deref(),
             Some("is2-ssl/image/thumb/a/600x600.jpg")
+        );
+
+        let editorial = json!({
+            "width": 1080,
+            "height": 1080,
+            "url": "https://is1-ssl.mzstatic.com/image/thumb/Features/v4/7c/51/2a/cover.png/{w}x{h}SC.DN02.jpg?l=en-US"
+        });
+        assert_eq!(
+            art_key_from_value(&editorial, None).as_deref(),
+            Some("is1-ssl/image/thumb/Features/v4/7c/51/2a/cover.png/1080x1080SC.DN02.jpg")
         );
 
         for foreign in [

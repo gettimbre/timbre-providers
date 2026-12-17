@@ -67,6 +67,7 @@ pub(crate) fn strip_html(raw: &str) -> String {
 fn editorial_description(attrs: &Value) -> Option<String> {
     let raw = text(attrs, "/editorialNotes/standard")
         .or_else(|| text(attrs, "/editorialNotes/short"))
+        .or_else(|| text(attrs, "/artistBio"))
         .or_else(|| text(attrs, "/description/standard"))
         .or_else(|| text(attrs, "/description/short"))?;
     let cleaned = strip_html(raw);

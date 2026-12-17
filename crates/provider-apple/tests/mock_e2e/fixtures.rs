@@ -203,9 +203,7 @@ pub(crate) fn artist_night_glass(sf: &str, with_views: bool) -> Value {
         "attributes": {
             "name": "Night Glass",
             "genreNames": ["Electronic", "Music"],
-            "editorialNotes": {
-                "standard": "<p>Two synths &amp; a tape machine.</p>"
-            },
+            "artistBio": "<p>Two synths &amp; a tape machine.</p>",
             "url": format!("https://music.apple.com/{sf}/artist/night-glass/201"),
             "artwork": art("Features125/v4/cc/33/ng"),
         }
@@ -254,7 +252,11 @@ pub(crate) fn catalog_playlist(sf: &str) -> Value {
             "name": "Synthwave Essentials",
             "description": { "standard": "Curated analog classics." },
             "url": format!("https://music.apple.com/{sf}/playlist/synthwave/{PLAYLIST_ID}"),
-            "artwork": art("Features125/v4/ee/55/pl"),
+            "artwork": {
+                "width": 1080,
+                "height": 1080,
+                "url": "https://is1-ssl.mzstatic.com/image/thumb/Features125/v4/ee/55/pl.png/{w}x{h}SC.DN02.jpg?l=en-US",
+            },
         }
     })
 }

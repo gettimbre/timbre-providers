@@ -17,6 +17,10 @@ fn public_charts_work_without_account_and_library_requires_auth() -> Result<(), 
     assert_eq!(natives(&charts), vec!["pl.charts", PLAYLIST_ID]);
     assert_eq!(at(&charts, "/items/0/scope"), "public");
     assert_eq!(at(&charts, "/items/1/scope"), "public");
+    assert_eq!(
+        at(&charts, "/items/1/art_url"),
+        "https://is1-ssl.mzstatic.com/image/thumb/Features125/v4/ee/55/pl.png/1080x1080SC.DN02.jpg"
+    );
 
     let top_songs = ok(p.rpc(
         "collection_items",
