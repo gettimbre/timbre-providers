@@ -81,9 +81,15 @@ fn download_info(id: &str) -> Reply {
     }
 }
 
-fn rotor_tracks(req: &Req, station: &str) -> Reply {
+fn rotor_tracks(req: &Req, station: &str, stats: &MockStats) -> Reply {
     if !authed(req) {
         return Reply::err(401, "session-expired");
+    }
+    if stats
+        .use_rotor_session
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Reply::err(404, "not-found");
     }
     let (ids, batch) = match (station, req.query.get("queue").map(String::as_str)) {
         ("user:onyourwave", None) => ([101, 102], "wave-batch-1"),
@@ -99,6 +105,60 @@ fn rotor_tracks(req: &Req, station: &str) -> Reply {
         "id": { "type": station.split(':').next(), "tag": station.split(':').nth(1) },
         "sequence": sequence, "batchId": batch, "pumpkin": false
     }))
+}
+
+fn rotor_feedback_reply(req: &Req, stats: &MockStats) -> Reply {
+    if !authed(req) {
+        return Reply::err(401, "session-expired");
+    }
+    let body: Value = serde_json::from_str(&req.body).unwrap_or_default();
+    let kind = body
+        .get("type")
+        .or_else(|| body.pointer("/event/type"))
+        .and_then(Value::as_str);
+    // Real Yandex Rotor rejects `batch-id` on `radioStarted` with HTTP 400.
+    if kind == Some("radioStarted")
+        && (req.query.contains_key("batch-id") || body.get("batchId").is_some())
+    {
+        return Reply::err(400, "validate");
+    }
+    if stats
+        .empty_feedback_reply
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Reply {
+            status: 200,
+            ctype: "application/json",
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+    }
+    Reply::ok(&json!("ok"))
+}
+
+fn rotor_session_route(req: &Req, tail: &str, stats: &MockStats) -> Reply {
+    if !authed(req) {
+        return Reply::err(401, "session-expired");
+    }
+    match (req.method.as_str(), tail) {
+        ("POST", "new") => Reply::ok(&json!({
+            "radioSessionId": "rs-wave-7",
+            "batchId": "sess-batch-1",
+            "sequence": [
+                { "type": "track", "track": track_json(101) },
+                { "type": "track", "track": track_json(102) }
+            ]
+        })),
+        ("POST", "rs-wave-7/tracks") => Reply::ok(&json!({
+            "radioSessionId": "rs-wave-7",
+            "batchId": "sess-batch-2",
+            "sequence": [
+                { "type": "track", "track": track_json(106) }
+            ]
+        })),
+        ("POST", "rs-wave-7/feedback") => rotor_feedback_reply(req, stats),
+        _ => Reply::err(404, "not-found"),
+    }
 }
 
 fn searched(req: &Req) -> Option<Reply> {
@@ -157,11 +217,13 @@ pub(crate) fn route(req: &Req, base: &str, stats: &MockStats) -> Option<Reply> {
     if let Some(rest) = p.strip_prefix("/rotor/station/") {
         let (station, tail) = rest.split_once('/')?;
         return Some(match (req.method.as_str(), tail) {
-            ("GET", "tracks") => rotor_tracks(req, station),
-            ("POST", "feedback") if authed(req) => Reply::ok(&json!("ok")),
-            ("POST", "feedback") => Reply::err(401, "session-expired"),
+            ("GET", "tracks") => rotor_tracks(req, station, stats),
+            ("POST", "feedback") => rotor_feedback_reply(req, stats),
             _ => Reply::err(404, "not-found"),
         });
+    }
+    if let Some(rest) = p.strip_prefix("/rotor/session/") {
+        return Some(rotor_session_route(req, rest, stats));
     }
     if p == "/feed" || p == "/users/42/likes/playlists" {
         return Some(extra_lists(req, stats));

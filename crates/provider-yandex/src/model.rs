@@ -17,15 +17,24 @@ fn flex_id_opt<'de, D: Deserializer<'de>>(de: D) -> Result<Option<String>, D::Er
     flex_id(de).map(|s| Some(s).filter(|s| !s.is_empty()))
 }
 
+/// Treat JSON `null` identically to a missing field for collections.
+pub(crate) fn null_to_default<'de, D, T>(de: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(de)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct YmArtist {
-    #[serde(deserialize_with = "flex_id")]
+    #[serde(default, deserialize_with = "flex_id")]
     pub(crate) id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) cover: Option<YmCover>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub(crate) genres: Vec<String>,
     #[serde(default, rename = "likesCount")]
     pub(crate) likes_count: Option<u64>,
@@ -50,7 +59,7 @@ pub(crate) struct YmCover {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct YmAlbum {
-    #[serde(deserialize_with = "flex_id")]
+    #[serde(default, deserialize_with = "flex_id")]
     pub(crate) id: String,
     #[serde(default)]
     pub(crate) title: Option<String>,
@@ -58,7 +67,7 @@ pub(crate) struct YmAlbum {
     pub(crate) year: Option<u32>,
     #[serde(default)]
     pub(crate) cover_uri: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub(crate) artists: Vec<YmArtist>,
     #[serde(default)]
     pub(crate) track_count: Option<u64>,
@@ -66,7 +75,7 @@ pub(crate) struct YmAlbum {
     pub(crate) content_warning: Option<String>,
     #[serde(default)]
     pub(crate) genre: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub(crate) labels: Vec<YmLabel>,
     #[serde(default)]
     pub(crate) release_date: Option<String>,
@@ -80,22 +89,26 @@ pub(crate) struct YmAlbum {
     #[serde(default)]
     pub(crate) track_position: Option<YmTrackPosition>,
     /// Present on `/albums/{id}/with-tracks`: discs of tracks.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub(crate) volumes: Vec<Vec<YmTrack>>,
 }
 
-/// Labels come as `{"id", "name"}` objects or bare strings.
+/// Labels come as `{"id", "name"}` objects (sometimes with null/missing name) or bare strings.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum YmLabel {
-    Named { name: String },
+    Named {
+        #[serde(default)]
+        name: Option<String>,
+    },
     Plain(String),
 }
 
 impl YmLabel {
     pub(crate) fn name(&self) -> &str {
         match self {
-            Self::Named { name } | Self::Plain(name) => name,
+            Self::Named { name } => name.as_deref().unwrap_or(""),
+            Self::Plain(name) => name,
         }
     }
 }
@@ -144,9 +157,9 @@ pub(crate) struct YmTrack {
     pub(crate) available_for_premium_users: Option<bool>,
     #[serde(default)]
     pub(crate) error: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub(crate) artists: Vec<YmArtist>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub(crate) albums: Vec<YmAlbum>,
     #[serde(default)]
     pub(crate) cover_uri: Option<String>,
@@ -272,7 +285,7 @@ pub(crate) enum Native {
     Likes,
 }
 
-fn is_id_token(s: &str) -> bool {
+pub(crate) fn is_id_token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 

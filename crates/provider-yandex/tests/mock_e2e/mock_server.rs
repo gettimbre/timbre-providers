@@ -33,6 +33,8 @@ pub(crate) struct MockStats {
     /// Media or lyrics fetches (URLs taken from upstream JSON) that carried auth.
     pub(crate) leaked_auth: AtomicUsize,
     pub(crate) fail_extra_lists: AtomicBool,
+    pub(crate) empty_feedback_reply: AtomicBool,
+    pub(crate) use_rotor_session: AtomicBool,
     pub(crate) hits: Mutex<Vec<Hit>>,
 }
 

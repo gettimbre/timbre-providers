@@ -153,8 +153,36 @@ impl YmHttpClient {
         body: &Value,
         token: Option<&str>,
     ) -> Result<T, PluginError> {
+        let raw = self.post_json_raw(path, query, body, token)?;
+        decode_result(raw.status, &raw.body)
+    }
+
+    /// POST JSON to an upstream endpoint whose 2xx reply may carry an empty
+    /// body, a bare `"ok"`, or an envelope without a `"result"` field (such
+    /// as `/rotor/station/{station}/feedback` and `/rotor/session/{id}/feedback`).
+    pub(crate) fn post_json_ok(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        body: &Value,
+        token: Option<&str>,
+    ) -> Result<(), PluginError> {
+        let raw = self.post_json_raw(path, query, body, token)?;
+        match raw.status {
+            200..=299 => Ok(()),
+            status => Err(status_error(status, &raw.body)),
+        }
+    }
+
+    fn post_json_raw(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        body: &Value,
+        token: Option<&str>,
+    ) -> Result<RawResponse, PluginError> {
         let url = self.api_url(path);
-        let raw = self.with_backoff(|| {
+        self.with_backoff(|| {
             let mut req = self
                 .api
                 .post(&url)
@@ -168,8 +196,7 @@ impl YmHttpClient {
                 req = req.header("Authorization", &format!("OAuth {tok}"));
             }
             req.send_json(body)
-        })?;
-        decode_result(raw.status, &raw.body)
+        })
     }
 
     /// Plain-text body of an absolute upstream URL (lyrics files).
@@ -357,6 +384,31 @@ pub(crate) fn error_name(body: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn status_error(status: u16, body: &str) -> PluginError {
+    match status {
+        400 => PluginError::invalid_request(
+            error_name(body).unwrap_or_else(|| "upstream rejected request".to_owned()),
+        ),
+        401 => PluginError::new(
+            codes::AUTH_UNAUTHORIZED,
+            "Yandex rejected the OAuth token",
+            false,
+        )
+        .with_status(401),
+        403 => {
+            PluginError::new(codes::AUTH_FORBIDDEN, "Yandex denied access", false).with_status(403)
+        }
+        404 => PluginError::not_found("upstream resource was not found"),
+        429 => rate_limited(),
+        other => PluginError::new(
+            codes::UPSTREAM_HTTP,
+            format!("upstream API returned HTTP {other}"),
+            other >= 500,
+        )
+        .with_status(502),
+    }
+}
+
 pub(crate) fn decode_result<T: DeserializeOwned>(
     status: u16,
     body: &str,
@@ -370,26 +422,7 @@ pub(crate) fn decode_result<T: DeserializeOwned>(
                 .ok_or_else(|| invalid_json("missing `result` envelope"))?;
             serde_json::from_value(inner).map_err(invalid_json)
         }
-        400 => Err(PluginError::invalid_request(
-            error_name(body).unwrap_or_else(|| "upstream rejected request".to_owned()),
-        )),
-        401 => Err(PluginError::new(
-            codes::AUTH_UNAUTHORIZED,
-            "Yandex rejected the OAuth token",
-            false,
-        )
-        .with_status(401)),
-        403 => Err(
-            PluginError::new(codes::AUTH_FORBIDDEN, "Yandex denied access", false).with_status(403),
-        ),
-        404 => Err(PluginError::not_found("upstream resource was not found")),
-        429 => Err(rate_limited()),
-        other => Err(PluginError::new(
-            codes::UPSTREAM_HTTP,
-            format!("upstream API returned HTTP {other}"),
-            other >= 500,
-        )
-        .with_status(502)),
+        other => Err(status_error(other, body)),
     }
 }
 

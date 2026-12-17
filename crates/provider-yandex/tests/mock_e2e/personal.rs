@@ -96,13 +96,36 @@ fn typed_collections_list_each_kind_as_account() -> Result<(), String> {
     Ok(())
 }
 
+fn extract_feedback_rows(hits: &[crate::mock_server::Hit]) -> Vec<Value> {
+    hits.iter()
+        .map(|h| {
+            let body: Value = serde_json::from_str(&h.body).unwrap_or_default();
+            let ts = body.get("timestamp").and_then(Value::as_str).unwrap_or("");
+            assert!(
+                ts.ends_with('Z') && ts.contains('T'),
+                "expected ISO-8601 UTC timestamp, got {body}"
+            );
+            json!([
+                body.get("type"),
+                body.get("trackId"),
+                body.get("totalPlayedSeconds"),
+                h.query.get("batch-id")
+            ])
+        })
+        .collect()
+}
+
 #[test]
 fn my_wave_station_reports_feedback() -> Result<(), String> {
     let server = MockYmServer::start()?;
     let mut p = spawn_with(&server, Some(TEST_SIGN_KEY))?;
     let acct = account();
     let start = p
-        .rpc("station", Some(&acct), &json!({ "action": "start" }))
+        .rpc(
+            "station",
+            Some(&acct),
+            &json!({ "action": "start", "seed": null }),
+        )
         .and_then(ok)?;
     assert_eq!(natives(&start), ["t.101", "t.102"]);
     assert_eq!(scopes(&start), ["account", "account"]);
@@ -122,6 +145,11 @@ fn my_wave_station_reports_feedback() -> Result<(), String> {
         .get("session")
         .and_then(Value::as_str)
         .ok_or("session")?;
+    // Verify 200 OK with an empty body on /feedback is accepted cleanly.
+    server
+        .stats
+        .empty_feedback_reply
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     for (event, pos) in [("started", 0_u64), ("skip", 12_000), ("finished", 180_000)] {
         let fb = json!({ "action": "feedback", "session": session, "event": event,
             "track": { "native": "t.106" }, "position_ms": pos });
@@ -142,27 +170,19 @@ fn my_wave_station_reports_feedback() -> Result<(), String> {
             .map(String::as_str),
         Some("102")
     );
-    let feedback: Vec<Value> = server
-        .stats
-        .hits_on("/rotor/station/user:onyourwave/feedback")
-        .iter()
-        .map(|h| {
-            let body: Value = serde_json::from_str(&h.body).unwrap_or_default();
-            json!([
-                body.get("type"),
-                body.get("trackId"),
-                body.get("totalPlayedSeconds"),
-                h.query.get("batch-id")
-            ])
-        })
-        .collect();
+    let feedback = extract_feedback_rows(
+        &server
+            .stats
+            .hits_on("/rotor/station/user:onyourwave/feedback"),
+    );
     assert_eq!(
         feedback,
         [
-            json!(["radioStarted", null, null, "wave-batch-1"]),
+            json!(["radioStarted", null, null, null]),
             json!(["trackStarted", "106", null, "wave-batch-2"]),
             json!(["skip", "106", 12, "wave-batch-2"]),
             json!(["trackFinished", "106", 180, "wave-batch-2"]),
+            json!(["dislike", "106", null, "wave-batch-2"]),
         ]
     );
     let dislikes = server
@@ -186,6 +206,66 @@ fn my_wave_station_reports_feedback() -> Result<(), String> {
         err_code(p.rpc("station", Some(&acct), &forged)?).as_deref(),
         Some("invalid_request")
     );
+    Ok(())
+}
+
+#[test]
+fn my_wave_falls_back_to_rotor_session_api() -> Result<(), String> {
+    let server = MockYmServer::start()?;
+    server
+        .stats
+        .use_rotor_session
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    server
+        .stats
+        .empty_feedback_reply
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut p = spawn_with(&server, Some(TEST_SIGN_KEY))?;
+    let acct = account();
+    let sess_start = p
+        .rpc("station", Some(&acct), &json!({ "action": "start" }))
+        .and_then(ok)?;
+    assert_eq!(natives(&sess_start), ["t.101", "t.102"]);
+    let rs_session = sess_start
+        .get("session")
+        .and_then(Value::as_str)
+        .ok_or("rs session")?;
+    assert!(rs_session.starts_with("s|rs-wave-7|"), "{rs_session}");
+    let sess_next = p
+        .rpc(
+            "station",
+            Some(&acct),
+            &json!({ "action": "next", "session": rs_session }),
+        )
+        .and_then(ok)?;
+    assert_eq!(natives(&sess_next), ["t.106"]);
+    let rs_next_session = sess_next
+        .get("session")
+        .and_then(Value::as_str)
+        .ok_or("rs next session")?;
+    p.rpc(
+        "station",
+        Some(&acct),
+        &json!({
+            "action": "feedback",
+            "session": rs_next_session,
+            "event": "skip",
+            "track": { "native": "t.106" },
+            "position_ms": 9_000
+        }),
+    )
+    .and_then(ok)?;
+    let sess_fb = server.stats.hits_on("/rotor/session/rs-wave-7/feedback");
+    assert_eq!(sess_fb.len(), 2);
+    let first: Value =
+        serde_json::from_str(sess_fb.first().map_or("", |h| h.body.as_str())).unwrap_or_default();
+    assert_eq!(first.pointer("/event/type"), Some(&json!("radioStarted")));
+    assert!(first.get("batchId").is_none());
+    let second: Value =
+        serde_json::from_str(sess_fb.get(1).map_or("", |h| h.body.as_str())).unwrap_or_default();
+    assert_eq!(second.get("batchId"), Some(&json!("sess-batch-2")));
+    assert_eq!(second.pointer("/event/type"), Some(&json!("skip")));
+    assert_eq!(second.pointer("/event/totalPlayedSeconds"), Some(&json!(9)));
     Ok(())
 }
 
