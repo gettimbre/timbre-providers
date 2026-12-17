@@ -44,7 +44,8 @@ fn library_songs(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, Plugin
         &[
             ("limit", limit.to_string()),
             ("offset", offset.to_string()),
-            ("include", "catalog,artists,albums".to_owned()),
+            ("include", "catalog".to_owned()),
+            ("include[songs]", "artists,albums".to_owned()),
         ],
         "browse your Apple Music library songs",
     )?;
@@ -68,7 +69,8 @@ fn library_albums(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, Plugi
         &[
             ("limit", limit.to_string()),
             ("offset", offset.to_string()),
-            ("include", "catalog,artists".to_owned()),
+            ("include", "catalog".to_owned()),
+            ("include[albums]", "artists".to_owned()),
         ],
         "browse your saved Apple Music albums",
     )?;
@@ -273,7 +275,8 @@ pub(crate) fn collection_items(api: &Api<'_>, params: &Value) -> Result<Value, P
         Native::LibraryPlaylist(id) => {
             let mut qs = vec![
                 ("limit", limit.to_string()),
-                ("include", "catalog,artists,albums".to_owned()),
+                ("include", "catalog".to_owned()),
+                ("include[songs]", "artists,albums".to_owned()),
             ];
             if offset > 0 {
                 qs.push(("offset", offset.to_string()));
@@ -315,7 +318,8 @@ pub(crate) fn collection_items(api: &Api<'_>, params: &Value) -> Result<Value, P
         Native::LibraryAlbum(id) => {
             let mut qs = vec![
                 ("limit", limit.to_string()),
-                ("include", "catalog,artists".to_owned()),
+                ("include", "catalog".to_owned()),
+                ("include[songs]", "artists,albums".to_owned()),
             ];
             if offset > 0 {
                 qs.push(("offset", offset.to_string()));

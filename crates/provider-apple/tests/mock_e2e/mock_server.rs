@@ -23,6 +23,7 @@ pub(crate) struct Stats {
     pub(crate) web_js_hits: AtomicUsize,
     pub(crate) storefront_hits: AtomicUsize,
     pub(crate) bad_origin_headers: AtomicUsize,
+    pub(crate) bloated_library_includes: AtomicUsize,
     pub(crate) rate_limited_hits: AtomicUsize,
     pub(crate) busy_attempts: AtomicUsize,
     pub(crate) rotated_jwt: AtomicBool,
@@ -243,6 +244,16 @@ fn route_me(req: &Req, stats: &Stats) -> Resp {
             401,
             &json!({ "errors": [{ "status": "401", "title": "Unauthorized" }] }),
         );
+    }
+    // Guard against recursive library include bloat (e.g. include=catalog,artists,albums)
+    // which blows up real Apple Music library playlist track responses past 8 MiB.
+    if let Some(inc) = req.query.get("include")
+        && (inc.contains("artists") || inc.contains("albums"))
+        && !req.path.starts_with("/v1/me/library/artists/")
+    {
+        stats
+            .bloated_library_includes
+            .fetch_add(1, Ordering::Relaxed);
     }
     let sf = "kz";
     match req.path.as_str() {

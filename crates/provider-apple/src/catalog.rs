@@ -277,13 +277,19 @@ pub(crate) fn fetch(api: &Api<'_>, params: &Value) -> Result<Value, PluginError>
             Native::LibraryTrack(id) => fetch_library_one(
                 api,
                 &format!("/library/songs/{id}"),
-                &[("include", "catalog,artists,albums".to_owned())],
+                &[
+                    ("include", "catalog".to_owned()),
+                    ("include[songs]", "artists,albums".to_owned()),
+                ],
             )?
             .and_then(|v| meta::track(&v, None, PRIVATE, sf, art_base)),
             Native::LibraryAlbum(id) => fetch_library_one(
                 api,
                 &format!("/library/albums/{id}"),
-                &[("include", "catalog,artists".to_owned())],
+                &[
+                    ("include", "catalog".to_owned()),
+                    ("include[albums]", "artists".to_owned()),
+                ],
             )?
             .and_then(|v| meta::album(&v, PRIVATE, sf, art_base)),
             Native::LibraryArtist(id) => fetch_library_one(

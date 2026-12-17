@@ -76,7 +76,12 @@ pub(crate) fn album(api: &Api<'_>, params: &Value) -> Result<Value, PluginError>
             let tok = api.require_user_token("view a library album")?;
             let resp = api.me_get(
                 &format!("/library/albums/{id}"),
-                &[("include", "tracks,artists,catalog".to_owned())],
+                &[
+                    ("include", "tracks,catalog".to_owned()),
+                    ("include[library-songs]", "catalog".to_owned()),
+                    ("include[songs]", "artists,albums".to_owned()),
+                    ("include[albums]", "artists".to_owned()),
+                ],
                 "view a library album",
             )?;
             let raw = resp

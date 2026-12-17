@@ -103,12 +103,18 @@ fn genres_of(attrs: &Value) -> Vec<String> {
 }
 
 /// Prefer linked artist relationships (with real `apple~ar.<id>` ids), falling
-/// back to `attributes.artistName`.
-fn artists_of(item: &Value, fallback_ctx: Option<&Value>) -> Vec<Value> {
+/// back to `secondary` relationships and finally `attributes.artistName`.
+fn artists_of(item: &Value, secondary: Option<&Value>, fallback_ctx: Option<&Value>) -> Vec<Value> {
     let rels = item
         .pointer("/relationships/artists/data")
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
+        .or_else(|| {
+            secondary
+                .and_then(|s| s.pointer("/relationships/artists/data"))
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+        })
         .or_else(|| {
             fallback_ctx
                 .and_then(|c| c.pointer("/relationships/artists/data"))
@@ -262,14 +268,7 @@ pub(crate) fn track(
         .or_else(|| fallback_attrs.get("artwork"))
         .or_else(|| album_attrs.get("artwork"));
 
-    let artists = {
-        let from_primary = artists_of(primary, album_ctx);
-        if from_primary.is_empty() {
-            artists_of(raw, album_ctx)
-        } else {
-            from_primary
-        }
-    };
+    let artists = artists_of(primary, cat.map(|_| raw), album_ctx);
 
     let album_ref = album_ref_of(primary, album_ctx).or_else(|| album_ref_of(raw, album_ctx));
     let album_name = text(attrs, "/albumName")
@@ -351,14 +350,7 @@ pub(crate) fn album(
     let artwork = attrs
         .get("artwork")
         .or_else(|| fallback_attrs.get("artwork"));
-    let artists = {
-        let from_primary = artists_of(primary, None);
-        if from_primary.is_empty() {
-            artists_of(raw, None)
-        } else {
-            from_primary
-        }
-    };
+    let artists = artists_of(primary, cat.map(|_| raw), None);
 
     let v = json!({
         "id": native.wire_id(),

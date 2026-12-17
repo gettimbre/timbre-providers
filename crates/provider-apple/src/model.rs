@@ -11,7 +11,8 @@ pub(crate) const FAVORITES: &str = "favorites";
 pub(crate) const CHARTS: &str = "charts";
 pub(crate) const DEFAULT_STOREFRONT: &str = "us";
 const MAX_ART_DIM: u64 = 1200;
-const MAX_ART_KEY_LEN: usize = 240;
+const MAX_ART_KEY_LEN: usize = 384;
+const GEN_ART_QUERY_KEYS: [&str; 9] = ["c1", "c2", "c3", "c4", "tc", "t", "vkey", "signature", "l"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Native {
@@ -176,6 +177,35 @@ fn valid_art_path(path: &str) -> bool {
         })
 }
 
+fn valid_gen_art_query(query: &str) -> bool {
+    !query.is_empty()
+        && query.len() <= 256
+        && query.split('&').all(|pair| {
+            let Some((k, v)) = pair.split_once('=') else {
+                return false;
+            };
+            GEN_ART_QUERY_KEYS.contains(&k)
+                && !v.is_empty()
+                && v.len() <= 128
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'%'))
+        })
+}
+
+fn valid_art_path_and_query(path_and_query: &str) -> bool {
+    if path_and_query.len() > MAX_ART_KEY_LEN {
+        return false;
+    }
+    match path_and_query.split_once('?') {
+        Some((path, query)) => {
+            path.starts_with("image/thumb/gen/")
+                && valid_art_path(path)
+                && valid_gen_art_query(query)
+        }
+        None => valid_art_path(path_and_query),
+    }
+}
+
 /// Extract a safe, bounded `art_key` (`<subdomain>/<resolved_path>`) from an
 /// Apple Music `artwork` object (`{ url, width, height }`).
 ///
@@ -203,15 +233,35 @@ pub(crate) fn art_key_from_value(artwork: &Value, art_base: Option<&str>) -> Opt
     if parsed.fragment().is_some() || !parsed.username().is_empty() {
         return None;
     }
-    // Apple Music editorial playlist artwork carries `?l=en-US`; allow only
-    // safe BCP-47 `l` localization params and drop the query from `art_key`.
-    if parsed.query().is_some()
-        && !parsed
-            .query_pairs()
-            .all(|(k, v)| k == "l" && normalize_lang(&v).is_some())
-    {
-        return None;
-    }
+
+    let raw_path = parsed.path().trim_start_matches('/');
+    // Editorial playlist artwork carries `?l=en-US` (safe to strip); generated
+    // user playlist covers under `/image/thumb/gen/` carry allowlisted palette
+    // query params that must be preserved verbatim.
+    let kept_query: Option<&str> = match parsed.query() {
+        None => None,
+        Some(_)
+            if parsed
+                .query_pairs()
+                .all(|(k, v)| k == "l" && normalize_lang(&v).is_some()) =>
+        {
+            None
+        }
+        Some(q) if raw_path.starts_with("image/thumb/gen/") && valid_gen_art_query(q) => Some(q),
+        Some(_) => return None,
+    };
+
+    let format_key = |sub: &str, path: &str| -> Option<String> {
+        let suffix = match kept_query {
+            Some(q) => format!("{path}?{q}"),
+            None => path.to_owned(),
+        };
+        if valid_art_sub(sub) && valid_art_path_and_query(&suffix) {
+            Some(format!("{sub}/{suffix}"))
+        } else {
+            None
+        }
+    };
 
     if let Some(base) = art_base
         && cfg!(feature = "mock-endpoints")
@@ -226,10 +276,7 @@ pub(crate) fn art_key_from_value(artwork: &Value, art_base: Option<&str>) -> Opt
             .trim_start_matches('/');
         let (sub, path) = rel.split_once('/')?;
         let sub_lc = sub.to_ascii_lowercase();
-        if valid_art_sub(&sub_lc) && valid_art_path(path) {
-            return Some(format!("{sub_lc}/{path}"));
-        }
-        return None;
+        return format_key(&sub_lc, path);
     }
 
     if parsed.scheme() != "https" || parsed.port().is_some() {
@@ -237,26 +284,24 @@ pub(crate) fn art_key_from_value(artwork: &Value, art_base: Option<&str>) -> Opt
     }
     let host = parsed.host_str()?.to_ascii_lowercase();
     let sub = host.strip_suffix(".mzstatic.com")?;
-    let path = parsed.path().trim_start_matches('/');
-    if valid_art_sub(sub) && valid_art_path(path) {
-        Some(format!("{sub}/{path}"))
-    } else {
-        None
-    }
+    format_key(sub, raw_path)
 }
 
 /// Reconstruct a verified high-resolution `mzstatic.com` URL from `art_key`.
 pub(crate) fn art_url(art_base: Option<&str>, key: &str) -> Option<String> {
-    let (sub, path) = key.split_once('/')?;
-    if !valid_art_sub(sub) || !valid_art_path(path) {
+    let (sub, path_and_query) = key.split_once('/')?;
+    if !valid_art_sub(sub) || !valid_art_path_and_query(path_and_query) {
         return None;
     }
     if let Some(base) = art_base
         && cfg!(feature = "mock-endpoints")
     {
-        return Some(format!("{}/{sub}/{path}", base.trim_end_matches('/')));
+        return Some(format!(
+            "{}/{sub}/{path_and_query}",
+            base.trim_end_matches('/')
+        ));
     }
-    Some(format!("https://{sub}.mzstatic.com/{path}"))
+    Some(format!("https://{sub}.mzstatic.com/{path_and_query}"))
 }
 
 #[cfg(test)]
@@ -354,6 +399,25 @@ mod tests {
         assert_eq!(
             art_key_from_value(&editorial, None).as_deref(),
             Some("is1-ssl/image/thumb/Features/v4/7c/51/2a/cover.png/1080x1080SC.DN02.jpg")
+        );
+
+        let generated = json!({
+            "width": 1200,
+            "height": 1200,
+            "url": "https://is1-ssl.mzstatic.com/image/thumb/gen/{w}x{h}AM.TEST.jpg?c1=AAAAAA&c2=BBBBBB&tc=000000&vkey=1&signature=0123456789abcdef"
+        });
+        let gen_key = art_key_from_value(&generated, None);
+        assert_eq!(
+            gen_key.as_deref(),
+            Some(
+                "is1-ssl/image/thumb/gen/1200x1200AM.TEST.jpg?c1=AAAAAA&c2=BBBBBB&tc=000000&vkey=1&signature=0123456789abcdef"
+            )
+        );
+        assert_eq!(
+            art_url(None, gen_key.as_deref().unwrap_or("")).as_deref(),
+            Some(
+                "https://is1-ssl.mzstatic.com/image/thumb/gen/1200x1200AM.TEST.jpg?c1=AAAAAA&c2=BBBBBB&tc=000000&vkey=1&signature=0123456789abcdef"
+            )
         );
 
         for foreign in [

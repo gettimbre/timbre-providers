@@ -171,6 +171,15 @@ fn linked_library_lists_playlists_songs_albums_artists_and_collection_items() ->
     let lib_alb = ok(p.rpc("album", Some(&acct), &json!({ "native": "lal.l.libal1" }))?)?;
     assert_eq!(at(&lib_alb, "/album/native"), "al.5001");
     assert_eq!(at(&lib_alb, "/tracks/0/native"), "t.1001");
+    assert_eq!(at(&lib_alb, "/tracks/0/artists/0/id"), "apple~ar.201");
     assert_eq!(at(&lib_alb, "/tracks/1/native"), "lt.i.uploaded9");
+    assert_eq!(
+        server
+            .stats
+            .bloated_library_includes
+            .load(Ordering::Relaxed),
+        0,
+        "library endpoints must use include[songs]/include[albums] instead of top-level artists/albums"
+    );
     Ok(())
 }
