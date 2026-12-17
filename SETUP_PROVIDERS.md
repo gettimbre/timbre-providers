@@ -19,6 +19,23 @@ Common options for every block: `proxy_url = "socks5://..."` (becomes
 `TIMBRE_PROXY_URL`), `requires_account = true|false` to override what the
 plugin announces.
 
+## apple
+
+- Works without an account: catalog search (with `ISRC`), album and artist
+  pages, public storefront charts, high-resolution artwork and TTML lyrics.
+- `TIMBRE_APPLE_DEV_TOKEN` is optional; without it the plugin discovers the
+  public web developer JWT from `music.apple.com` automatically.
+- Optional: `TIMBRE_APPLE_STOREFRONT` (two-letter storefront code such as `us`
+  or `kz`; defaults to the linked account storefront or `us`) and
+  `TIMBRE_APPLE_LANG` (BCP-47 tag such as `en-US` or `ru-RU`).
+- Link (optional): sign in at `https://music.apple.com` or paste the
+  `media-user-token` cookie (or full `Cookie` header) to browse your Apple Music
+  library songs, saved albums, library artists and playlists.
+- Zero DRM bypass: `provider-apple` never decrypts FairPlay streams and returns
+  `unavailable.drm` on `locate`; Timbre's Smart Source Resolver matches each
+  track by `ISRC` and metadata to play it from Local, TIDAL, Qobuz, Yandex,
+  SoundCloud or YTM.
+
 ## soundcloud
 
 - Works without an account: search, artist and album pages, free streams.

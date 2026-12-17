@@ -1,0 +1,31 @@
+[package]
+name = "provider-apple"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Out-of-process timbre-provider-v1 Apple Music plugin (catalog, library, TTML synced lyrics, zero DRM bypass)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "provider-apple"
+path = "src/main.rs"
+
+[features]
+mock-endpoints = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10.9"
+timbre-provider-sdk.workspace = true
+ureq.workspace = true
+url.workspace = true
+
+[[test]]
+name = "mock_e2e"
+path = "tests/mock_e2e/main.rs"
+required-features = ["mock-endpoints"]

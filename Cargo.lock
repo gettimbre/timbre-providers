@@ -1653,6 +1653,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "provider-apple"
+version = "0.1.4"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "timbre-provider-sdk",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "provider-bandcamp"
 version = "0.1.4"
 dependencies = [

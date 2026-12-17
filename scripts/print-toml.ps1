@@ -8,7 +8,7 @@ pwsh -File scripts/print-toml.ps1 -Providers yandex,tidal > plugins.toml
 #>
 param(
     [switch]$Build,
-    [string[]]$Providers = @('soundcloud', 'yandex', 'spotify', 'ytm', 'qobuz', 'tidal', 'bandcamp'),
+    [string[]]$Providers = @('apple', 'soundcloud', 'yandex', 'spotify', 'ytm', 'qobuz', 'tidal', 'bandcamp'),
     [string]$TargetDir
 )
 
@@ -21,6 +21,7 @@ if (-not $TargetDir) { $TargetDir = Join-Path $root 'target/release' }
 # Placeholders only; fill them in timbre.toml, never here. A leading `?`
 # marks an optional key, printed commented out.
 $envs = [ordered]@{
+    apple      = [ordered]@{ TIMBRE_APPLE_DEV_TOKEN = '?<developer jwt>'; TIMBRE_APPLE_STOREFRONT = '?us' }
     soundcloud = [ordered]@{ TIMBRE_SC_CLIENT_ID = '?<web client id>' }
     yandex     = [ordered]@{ TIMBRE_YM_SIGN_KEY = '<get-file-info signing key>'; TIMBRE_YM_QUALITY = '?lossless' }
     spotify    = [ordered]@{ TIMBRE_SPOTIFY_CLIENT_ID = '?<dashboard client id>'; TIMBRE_SPOTIFY_CLIENT_SECRET = '?<dashboard client secret>' }

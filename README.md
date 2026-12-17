@@ -4,8 +4,9 @@ Music provider plugins for [Timbre](https://github.com/gettimbre/timbre). Each
 crate builds one standalone binary that a Timbre server launches as a child
 process and talks to over the `timbre-provider-v1` protocol: search, metadata,
 the user's library and audio from one streaming service. The server core stays
-free of any service-specific code; everything that knows about SoundCloud,
-Spotify, Yandex Music, YouTube Music, Qobuz, TIDAL or Bandcamp lives here.
+free of any service-specific code; everything that knows about Apple Music,
+SoundCloud, Spotify, Yandex Music, YouTube Music, Qobuz, TIDAL or Bandcamp lives
+here.
 
 Rules for changing a plugin are in [AGENTS.md](AGENTS.md) and in each crate's
 own AGENTS.md.
@@ -58,6 +59,28 @@ plugin at the archive root, and a `SHA256SUMS.txt` written by `sha256sum`
 with one `<sha256>  <archive name>` line per archive.
 
 ## Included Providers
+
+- `provider-apple` (`crates/provider-apple`):
+  - Public Apple Music Web API (`amp-api.music.apple.com`) catalog search
+    (songs with `ISRC`, albums, artists, playlists), batch `fetch`, multi-page
+    album tracklists, artist pages (bio, top tracks, discography, similar),
+    related tracks, public storefront charts and high-resolution `mzstatic.com`
+    artwork without requiring an account (`account_optional`).
+  - Automatic discovery and rotation of the public web developer JWT from
+    `music.apple.com`, or an explicit `TIMBRE_APPLE_DEV_TOKEN`; storefront
+    selection via `TIMBRE_APPLE_STOREFRONT`, automatic `/v1/me/storefront`
+    detection when linked, or default `us`. Optional `TIMBRE_APPLE_LANG`.
+  - Optional `media-user-token` cookie linking (browser session or paste) for
+    personal library songs, saved albums, library artists and user playlists as
+    `scope: "account"` items (promoting catalog-backed entries to their catalog
+    ids with `ISRC`).
+  - Apple Music TTML lyrics (`/syllable-lyrics` with `/lyrics` fallback):
+    parses word/syllable-synced, line-synced and plain TTML into monotonic
+    synced lines.
+  - Zero DRM bypass: advertises empty `deliveries` and honestly answers
+    `unavailable.drm` (HTTP 409) on `locate` so Timbre's Smart Source Resolver
+    transparently plays every Apple Music track from Local, TIDAL, Qobuz,
+    Yandex, SoundCloud or YTM using `ISRC` and track metadata.
 
 - `provider-soundcloud` (`crates/provider-soundcloud`):
   - Public catalog search, track/playlist fetch, playlist stub hydration, and
