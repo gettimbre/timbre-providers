@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "provider-bandcamp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "provider-qobuz"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "md-5",
  "serde",
@@ -1677,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "provider-soundcloud"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "provider-spotify"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -1707,7 +1707,7 @@ dependencies = [
 
 [[package]]
 name = "provider-tidal"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "provider-yandex"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1734,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "provider-ytm"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
