@@ -47,7 +47,7 @@ pub(crate) fn hydrate_tracks(
         if chunk.is_empty() {
             continue;
         }
-        let batch: Vec<YmTrack> = client.post_form_json(
+        let batch: Vec<YmTrack> = client.post_form_read_json(
             "/tracks",
             &[
                 ("track-ids", chunk.join(",")),

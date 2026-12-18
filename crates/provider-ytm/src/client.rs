@@ -6,12 +6,14 @@ use crate::auth::Session;
 use crate::codes;
 use serde_json::{Value, json};
 use std::io::Write as _;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use timbre_provider_sdk::PluginError;
 use ureq::http::Response;
 use ureq::{Agent, Body};
 
 const MAX_RETRY_SLEEP_SECS: u64 = 5;
+const MAX_RETRIES: u8 = 2;
+const RETRY_BUDGET: Duration = Duration::from_secs(8);
 const API_TIMEOUT: Duration = Duration::from_secs(25);
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
@@ -149,22 +151,96 @@ pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError
         )
         .with_status(429),
         400 => PluginError::invalid_request("InnerTube rejected the request").with_status(400),
+        451 => PluginError::new(
+            codes::UNAVAILABLE_GEO,
+            "YouTube Music resource is unavailable in this region",
+            false,
+        )
+        .with_status(451),
         s => PluginError::new(
             codes::UPSTREAM_HTTP,
-            format!("InnerTube returned {s}"),
-            s >= 500,
+            format!("InnerTube returned HTTP {s}"),
+            s >= 500 || s == 408,
         )
         .with_status(502),
     }
 }
 
-fn transport(_err: &ureq::Error) -> PluginError {
+const fn is_transient_status(status: u16) -> bool {
+    matches!(status, 408 | 500 | 502 | 503 | 504)
+}
+
+fn is_idempotent_endpoint(endpoint: &str) -> bool {
+    matches!(
+        endpoint,
+        "search" | "browse" | "next" | "player" | "music/get_search_suggestions"
+    )
+}
+
+const fn transient_backoff(attempt: u8) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(150),
+        1 => Duration::from_millis(350),
+        _ => Duration::from_millis(750),
+    }
+}
+
+fn transport_reason(err: &ureq::Error) -> &'static str {
+    match err {
+        ureq::Error::Timeout(_) => "timed out",
+        ureq::Error::HostNotFound => "DNS resolution failed",
+        ureq::Error::ConnectionFailed => "connection failed",
+        ureq::Error::Tls(_) => "TLS handshake failed",
+        ureq::Error::Protocol(_) => "HTTP protocol error",
+        ureq::Error::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::TimedOut => "timed out",
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof => "connection reset by peer",
+            std::io::ErrorKind::ConnectionRefused => "connection refused",
+            _ => "network I/O error",
+        },
+        _ => "transport error",
+    }
+}
+
+fn transport(err: &ureq::Error) -> PluginError {
+    let reason = transport_reason(err);
     PluginError::new(
         codes::UPSTREAM_TRANSPORT,
-        "could not reach YouTube Music",
+        format!("YouTube Music API {reason}"),
         true,
     )
     .with_status(502)
+}
+
+fn log_retry(path: &str, attempt: u8, reason: &str, status: Option<u16>) {
+    if let Some(code) = status {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-ytm: level=warn event=api_retry path={path} attempt={attempt} status={code} reason={reason}"
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-ytm: level=warn event=api_retry path={path} attempt={attempt} reason={reason}"
+        );
+    }
+}
+
+fn log_failure(path: &str, attempts: u8, reason: &str, status: Option<u16>) {
+    if let Some(code) = status {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-ytm: level=error event=api_failed path={path} attempts={attempts} status={code} reason={reason}"
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-ytm: level=error event=api_failed path={path} attempts={attempts} reason={reason}"
+        );
+    }
 }
 
 /// Cookies and `SAPISIDHASH` only go to `YouTube` hosts or a loopback mock.
@@ -272,6 +348,51 @@ impl WebClient {
         self.post_as(endpoint, query, body, client, session, visitor)
     }
 
+    fn send_innertube(
+        &self,
+        url: &str,
+        payload: &str,
+        client: Client,
+        session: Option<&Session>,
+        visitor: Option<&str>,
+    ) -> Result<Response<Body>, ureq::Error> {
+        let mut req = self
+            .api
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Origin", &self.cfg.origin)
+            .header("X-Origin", &self.cfg.origin);
+        req = match client {
+            Client::WebRemix => req
+                .header("User-Agent", WEB_UA)
+                .header("X-YouTube-Client-Name", "67")
+                .header("X-YouTube-Client-Version", &self.cfg.web_version),
+            Client::AndroidVr => req
+                .header("User-Agent", VR_UA)
+                .header("X-YouTube-Client-Name", "28"),
+            Client::AndroidMusic => req
+                .header(
+                    "User-Agent",
+                    &format!(
+                        "com.google.android.apps.youtube.music/{} (Linux; U; Android 14) gzip",
+                        self.cfg.music_version
+                    ),
+                )
+                .header("X-YouTube-Client-Name", "21")
+                .header("X-YouTube-Client-Version", &self.cfg.music_version),
+        };
+        if let Some(v) = visitor {
+            req = req.header("X-Goog-Visitor-Id", v);
+        }
+        if let (Client::WebRemix, Some(s)) = (client, session) {
+            req = req
+                .header("Cookie", &s.cookie())
+                .header("Authorization", &s.authorization(&self.cfg.origin))
+                .header("X-Goog-AuthUser", "0");
+        }
+        req.send(payload)
+    }
+
     /// [`Self::post`] as the anonymous `visitor`, or as a new one when `None`.
     pub(crate) fn post_as(
         &self,
@@ -300,42 +421,23 @@ impl WebClient {
             )
             .with_status(502));
         }
-        for attempt in 0..3_u8 {
-            let mut req = self
-                .api
-                .post(url.as_str())
-                .header("Content-Type", "application/json")
-                .header("Origin", &self.cfg.origin)
-                .header("X-Origin", &self.cfg.origin);
-            req = match client {
-                Client::WebRemix => req
-                    .header("User-Agent", WEB_UA)
-                    .header("X-YouTube-Client-Name", "67")
-                    .header("X-YouTube-Client-Version", &self.cfg.web_version),
-                Client::AndroidVr => req
-                    .header("User-Agent", VR_UA)
-                    .header("X-YouTube-Client-Name", "28"),
-                Client::AndroidMusic => req
-                    .header(
-                        "User-Agent",
-                        &format!(
-                            "com.google.android.apps.youtube.music/{} (Linux; U; Android 14) gzip",
-                            self.cfg.music_version
-                        ),
-                    )
-                    .header("X-YouTube-Client-Name", "21")
-                    .header("X-YouTube-Client-Version", &self.cfg.music_version),
-            };
-            if let Some(v) = visitor {
-                req = req.header("X-Goog-Visitor-Id", v);
-            }
-            if let (Client::WebRemix, Some(s)) = (client, session) {
-                req = req
-                    .header("Cookie", &s.cookie())
-                    .header("Authorization", &s.authorization(&self.cfg.origin))
-                    .header("X-Goog-AuthUser", "0");
-            }
-            let mut resp = req.send(payload.as_str()).map_err(|e| transport(&e))?;
+        let idempotent = is_idempotent_endpoint(endpoint);
+        let started = Instant::now();
+        for attempt in 0_u8..=MAX_RETRIES {
+            let mut resp =
+                match self.send_innertube(url.as_str(), &payload, client, session, visitor) {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        let reason = transport_reason(&err);
+                        if idempotent && attempt < MAX_RETRIES && started.elapsed() < RETRY_BUDGET {
+                            log_retry(endpoint, attempt + 1, reason, None);
+                            std::thread::sleep(transient_backoff(attempt));
+                            continue;
+                        }
+                        log_failure(endpoint, attempt + 1, reason, None);
+                        return Err(transport(&err));
+                    }
+                };
             let status = resp.status().as_u16();
             if let (Client::WebRemix, Some(s)) = (client, session) {
                 s.absorb(
@@ -347,19 +449,43 @@ impl WebClient {
             }
             if status == 429 {
                 let wait = retry_after(&resp);
-                if attempt < 2 && wait.is_some_and(|s| s <= MAX_RETRY_SLEEP_SECS) {
-                    std::thread::sleep(Duration::from_secs(wait.unwrap_or(0)));
+                if attempt < MAX_RETRIES
+                    && wait.is_none_or(|s| s <= MAX_RETRY_SLEEP_SECS)
+                    && (wait.is_some() || idempotent)
+                {
+                    let sleep_for =
+                        wait.map_or_else(|| transient_backoff(attempt), Duration::from_secs);
+                    log_retry(endpoint, attempt + 1, "rate_limited", Some(429));
+                    std::thread::sleep(sleep_for);
                     continue;
                 }
                 return Err(status_error(429, wait));
             }
+            if idempotent
+                && is_transient_status(status)
+                && attempt < MAX_RETRIES
+                && started.elapsed() < RETRY_BUDGET
+            {
+                log_retry(endpoint, attempt + 1, "transient_http", Some(status));
+                std::thread::sleep(transient_backoff(attempt));
+                continue;
+            }
             if !(200..300).contains(&status) {
                 return Err(status_error(status, None));
             }
-            let text = resp
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| transport(&e))?;
+            let text = match resp.body_mut().read_to_string() {
+                Ok(text) => text,
+                Err(err) => {
+                    let reason = transport_reason(&err);
+                    if idempotent && attempt < MAX_RETRIES && started.elapsed() < RETRY_BUDGET {
+                        log_retry(endpoint, attempt + 1, "body_read", Some(status));
+                        std::thread::sleep(transient_backoff(attempt));
+                        continue;
+                    }
+                    log_failure(endpoint, attempt + 1, reason, Some(status));
+                    return Err(transport(&err));
+                }
+            };
             return serde_json::from_str(&text).map_err(|_| {
                 PluginError::new(codes::UPSTREAM_DECODE, "InnerTube returned non-JSON", true)
                     .with_status(502)
@@ -376,14 +502,51 @@ impl WebClient {
         start: u64,
         end: u64,
     ) -> Result<Response<Body>, PluginError> {
-        let mut req = self
-            .media
-            .get(url)
-            .header("Range", &format!("bytes={start}-{end}"));
-        for (k, v) in headers {
-            req = req.header(k.as_str(), v.as_str());
+        let started = Instant::now();
+        for attempt in 0_u8..=MAX_RETRIES {
+            let mut req = self
+                .media
+                .get(url)
+                .header("Range", &format!("bytes={start}-{end}"));
+            for (k, v) in headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            let resp = match req.call() {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let reason = transport_reason(&err);
+                    if attempt < MAX_RETRIES && started.elapsed() < RETRY_BUDGET {
+                        log_retry("media/range", attempt + 1, reason, None);
+                        std::thread::sleep(transient_backoff(attempt));
+                        continue;
+                    }
+                    log_failure("media/range", attempt + 1, reason, None);
+                    return Err(transport(&err));
+                }
+            };
+            let status = resp.status().as_u16();
+            if status == 429 && attempt < MAX_RETRIES {
+                let wait = retry_after(&resp);
+                if wait.is_some_and(|s| s > MAX_RETRY_SLEEP_SECS) {
+                    return Ok(resp);
+                }
+                let sleep_for =
+                    wait.map_or_else(|| transient_backoff(attempt), Duration::from_secs);
+                log_retry("media/range", attempt + 1, "rate_limited", Some(429));
+                std::thread::sleep(sleep_for);
+                continue;
+            }
+            if is_transient_status(status)
+                && attempt < MAX_RETRIES
+                && started.elapsed() < RETRY_BUDGET
+            {
+                log_retry("media/range", attempt + 1, "transient_http", Some(status));
+                std::thread::sleep(transient_backoff(attempt));
+                continue;
+            }
+            return Ok(resp);
         }
-        req.call().map_err(|e| transport(&e))
+        Err(status_error(429, None))
     }
 
     /// Exact size from `Content-Range: bytes 0-0/<total>`.
@@ -583,5 +746,86 @@ mod tests {
         ] {
             assert_eq!(po(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn transient_503_and_reset_recover_on_reads_but_not_on_404_or_writes() -> Result<(), String> {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let nf = Arc::new(AtomicUsize::new(0));
+        let (r_srv, w_srv, nf_srv) = (Arc::clone(&reads), Arc::clone(&writes), Arc::clone(&nf));
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(5) {
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let mut s = reader.into_inner();
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                if path.starts_with("/search") {
+                    match r_srv.fetch_add(1, Ordering::SeqCst) {
+                        0 => {}
+                        1 => {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        _ => {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                            );
+                        }
+                    }
+                } else if path.starts_with("/like/like") {
+                    w_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    nf_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                }
+                let _ = s.flush();
+            }
+        });
+
+        let mut cfg = config(&format!("http://{addr}"));
+        cfg.proxy = None;
+        let web = WebClient::new(cfg)?;
+
+        let ok = web
+            .post("search", &[], json!({}), Client::WebRemix, None)
+            .map_err(|e| e.message)?;
+        assert_eq!(ok.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+
+        let err_nf = web
+            .post("browse", &[], json!({}), Client::WebRemix, None)
+            .err()
+            .ok_or("expected 404")?;
+        assert_eq!(err_nf.code, codes::NOT_FOUND);
+        assert_eq!(nf.load(Ordering::SeqCst), 1);
+
+        let err_write = web
+            .post("like/like", &[], json!({}), Client::WebRemix, None)
+            .err()
+            .ok_or("expected 503")?;
+        assert_eq!(err_write.code, codes::UPSTREAM_HTTP);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 }

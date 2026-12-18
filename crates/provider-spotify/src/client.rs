@@ -5,6 +5,7 @@
 use crate::codes;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use std::io::Write as _;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use timbre_provider_sdk::PluginError;
@@ -16,6 +17,7 @@ const DEFAULT_ACCOUNTS_BASE: &str = "https://accounts.spotify.com";
 const USER_AGENT: &str = "timbre-provider-spotify";
 const MAX_RETRIES: u8 = 2;
 const MAX_SLEEP_SECS: u64 = 5;
+const RETRY_BUDGET: Duration = Duration::from_secs(8);
 const BUCKET_CAPACITY: f64 = 8.0;
 const BUCKET_REFILL_PER_SEC: f64 = 4.0;
 
@@ -180,7 +182,7 @@ impl WebClient {
         token: &str,
     ) -> Result<T, PluginError> {
         let url = api_url(&self.cfg.api_base, path)?;
-        let (status, retry_after, body) = self.send_with_backoff(|| {
+        let (status, retry_after, body) = self.send_with_backoff(path, true, || {
             let mut req = self
                 .agent
                 .get(&url)
@@ -205,7 +207,7 @@ impl WebClient {
         token: &str,
     ) -> Result<(), PluginError> {
         let url = api_url(&self.cfg.api_base, path)?;
-        let (status, retry_after, _) = self.send_with_backoff(|| {
+        let (status, retry_after, _) = self.send_with_backoff(path, false, || {
             let mut req = match method {
                 Method::Put => self.agent.put(&url),
                 Method::Post => self.agent.post(&url),
@@ -232,7 +234,7 @@ impl WebClient {
         form: &[(&str, &str)],
     ) -> Result<TokenResponse, PluginError> {
         let url = format!("{}/api/token", self.cfg.accounts_base);
-        let (status, retry_after, body) = self.send_with_backoff(|| {
+        let (status, retry_after, body) = self.send_with_backoff("/api/token", false, || {
             self.agent
                 .post(&url)
                 .header("User-Agent", USER_AGENT)
@@ -249,16 +251,37 @@ impl WebClient {
         decode(status, retry_after, &body)
     }
 
-    fn send_with_backoff<F>(&self, send: F) -> Result<(u16, Option<u64>, String), PluginError>
+    fn send_with_backoff<F>(
+        &self,
+        path: &str,
+        idempotent: bool,
+        send: F,
+    ) -> Result<(u16, Option<u64>, String), PluginError>
     where
         F: Fn() -> Result<Response<Body>, ureq::Error>,
     {
-        let mut attempt = 0_u8;
-        loop {
+        let started = Instant::now();
+        let clean_path = path.split(['?', '#']).next().unwrap_or(path);
+        for attempt in 0_u8..=MAX_RETRIES {
             self.pace();
-            let mut resp = send().map_err(|e| {
-                codes::upstream(codes::UPSTREAM_TRANSPORT, "Spotify did not answer", e, true)
-            })?;
+            let mut resp = match send() {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let reason = transport_reason(&err);
+                    if idempotent && attempt < MAX_RETRIES && started.elapsed() < RETRY_BUDGET {
+                        log_retry(clean_path, attempt + 1, reason, None);
+                        std::thread::sleep(transient_backoff(attempt));
+                        continue;
+                    }
+                    log_failure(clean_path, attempt + 1, reason, None);
+                    return Err(PluginError::new(
+                        codes::UPSTREAM_TRANSPORT,
+                        format!("Spotify API {reason}"),
+                        true,
+                    )
+                    .with_status(502));
+                }
+            };
             let status = resp.status().as_u16();
             let retry_after = resp
                 .headers()
@@ -269,26 +292,44 @@ impl WebClient {
                 match retry_after {
                     Some(secs) if secs > MAX_SLEEP_SECS => {}
                     other => {
-                        let wait = other.map_or_else(
-                            || Duration::from_millis(250_u64 << u32::from(attempt)),
-                            Duration::from_secs,
-                        );
+                        let wait =
+                            other.map_or_else(|| transient_backoff(attempt), Duration::from_secs);
+                        log_retry(clean_path, attempt + 1, "rate_limited", Some(429));
                         std::thread::sleep(wait);
-                        attempt += 1;
                         continue;
                     }
                 }
             }
-            let body = resp.body_mut().read_to_string().map_err(|e| {
-                codes::upstream(
-                    codes::UPSTREAM_BODY,
-                    "Spotify response was cut off",
-                    e,
-                    true,
-                )
-            })?;
+            if idempotent
+                && is_transient_status(status)
+                && attempt < MAX_RETRIES
+                && started.elapsed() < RETRY_BUDGET
+            {
+                log_retry(clean_path, attempt + 1, "transient_http", Some(status));
+                std::thread::sleep(transient_backoff(attempt));
+                continue;
+            }
+            let body = match resp.body_mut().read_to_string() {
+                Ok(body) => body,
+                Err(err) => {
+                    let reason = transport_reason(&err);
+                    if idempotent && attempt < MAX_RETRIES && started.elapsed() < RETRY_BUDGET {
+                        log_retry(clean_path, attempt + 1, "body_read", Some(status));
+                        std::thread::sleep(transient_backoff(attempt));
+                        continue;
+                    }
+                    log_failure(clean_path, attempt + 1, reason, Some(status));
+                    return Err(PluginError::new(
+                        codes::UPSTREAM_BODY,
+                        format!("Spotify response body interrupted ({reason})"),
+                        true,
+                    )
+                    .with_status(502));
+                }
+            };
             return Ok((status, retry_after, body));
         }
+        Err(status_error(429, None))
     }
 
     fn pace(&self) {
@@ -367,12 +408,78 @@ pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError
             true,
         )
         .with_status(429),
+        451 => PluginError::new(
+            codes::UNAVAILABLE_GEO,
+            "Spotify resource is unavailable in this region",
+            false,
+        )
+        .with_status(451),
         other => PluginError::new(
             codes::UPSTREAM_HTTP,
             format!("Spotify returned HTTP {other}"),
-            other >= 500,
+            other >= 500 || other == 408,
         )
         .with_status(502),
+    }
+}
+
+const fn is_transient_status(status: u16) -> bool {
+    matches!(status, 408 | 500 | 502 | 503 | 504)
+}
+
+const fn transient_backoff(attempt: u8) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(150),
+        1 => Duration::from_millis(350),
+        _ => Duration::from_millis(750),
+    }
+}
+
+fn transport_reason(err: &ureq::Error) -> &'static str {
+    match err {
+        ureq::Error::Timeout(_) => "timed out",
+        ureq::Error::HostNotFound => "DNS resolution failed",
+        ureq::Error::ConnectionFailed => "connection failed",
+        ureq::Error::Tls(_) => "TLS handshake failed",
+        ureq::Error::Protocol(_) => "HTTP protocol error",
+        ureq::Error::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::TimedOut => "timed out",
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof => "connection reset by peer",
+            std::io::ErrorKind::ConnectionRefused => "connection refused",
+            _ => "network I/O error",
+        },
+        _ => "transport error",
+    }
+}
+
+fn log_retry(path: &str, attempt: u8, reason: &str, status: Option<u16>) {
+    if let Some(code) = status {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-spotify: level=warn event=api_retry path={path} attempt={attempt} status={code} reason={reason}"
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-spotify: level=warn event=api_retry path={path} attempt={attempt} reason={reason}"
+        );
+    }
+}
+
+fn log_failure(path: &str, attempts: u8, reason: &str, status: Option<u16>) {
+    if let Some(code) = status {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-spotify: level=error event=api_failed path={path} attempts={attempts} status={code} reason={reason}"
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-spotify: level=error event=api_failed path={path} attempts={attempts} reason={reason}"
+        );
     }
 }
 
@@ -447,5 +554,95 @@ mod tests {
         } else {
             assert_eq!(got, (DEFAULT_API_BASE, DEFAULT_ACCOUNTS_BASE, None));
         }
+    }
+
+    #[test]
+    fn transient_503_and_reset_recover_on_get_but_not_on_404_or_write() -> Result<(), String> {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let flaky = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let nf = Arc::new(AtomicUsize::new(0));
+        let (f_srv, w_srv, nf_srv) = (Arc::clone(&flaky), Arc::clone(&writes), Arc::clone(&nf));
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(5) {
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let mut s = reader.into_inner();
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("/");
+                if path.starts_with("/flaky") {
+                    match f_srv.fetch_add(1, Ordering::SeqCst) {
+                        0 => {}
+                        1 => {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        _ => {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                            );
+                        }
+                    }
+                } else if method == "POST" {
+                    w_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    nf_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                }
+                let _ = s.flush();
+            }
+        });
+
+        let cfg = Config {
+            client_id: Some("cid".into()),
+            catalog_id: None,
+            catalog_secret: None,
+            api_base: format!("http://{addr}"),
+            accounts_base: format!("http://{addr}"),
+            audio_base: None,
+            proxy_url: None,
+        };
+        let c = WebClient::new(cfg)?;
+        let ok: serde_json::Value = c.get_json("/flaky", &[], "tok").map_err(|e| e.message)?;
+        assert_eq!(
+            ok.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(flaky.load(Ordering::SeqCst), 3);
+
+        let err_nf = c
+            .get_json::<serde_json::Value>("/missing", &[], "tok")
+            .err()
+            .ok_or("expected 404")?;
+        assert_eq!(err_nf.code, "not_found");
+        assert_eq!(nf.load(Ordering::SeqCst), 1);
+
+        let err_write = c
+            .write(Method::Post, "/write", &[], None, "tok")
+            .err()
+            .ok_or("expected 503")?;
+        assert_eq!(err_write.code, codes::UPSTREAM_HTTP);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 }
