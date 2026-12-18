@@ -64,6 +64,39 @@ fn account_linking_accepts_token_and_cookie_header_and_detects_storefront() -> R
     assert_eq!(at(&done, "/display"), "Apple Music (Kazakhstan)");
     assert_eq!(at(&done, "/credential"), GOOD_USER_TOKEN);
 
+    // WebView2 / manual paste variants (raw, header, JSON object, JSON cookie array, percent-encoded).
+    let encoded_token = GOOD_USER_TOKEN.replace('=', "%3D");
+    let link_variants = [
+        json!({ "secret": GOOD_USER_TOKEN }),
+        json!({ "secret": encoded_token }),
+        json!({ "secret": format!("Media-User-Token: {GOOD_USER_TOKEN}") }),
+        json!({ "secret": format!(r#"{{"media-user-token":"{GOOD_USER_TOKEN}"}}"#) }),
+        json!({
+            "secret": {
+                "cookies": [
+                    { "Name": "geo", "Value": "KZ" },
+                    { "Name": "media-user-token", "Value": encoded_token }
+                ]
+            }
+        }),
+    ];
+    for variant in link_variants {
+        let linked = ok(p.rpc("account.complete_link", None, &variant)?)?;
+        assert_eq!(at(&linked, "/credential"), GOOD_USER_TOKEN, "{variant}");
+        assert_eq!(at(&linked, "/account_id"), acct_id, "{variant}");
+    }
+
+    // Stored credentials in Cookie/JSON form are also normalized on every request.
+    let cookie_acct = account(&format!(
+        "Cookie: media-user-token={GOOD_USER_TOKEN}; geo=KZ"
+    ));
+    let lib_songs = ok(p.rpc(
+        "collections",
+        Some(&cookie_acct),
+        &json!({ "collection_kind": "liked_tracks", "limit": 5, "offset": 0 }),
+    )?)?;
+    assert_eq!(natives(&lib_songs), vec!["t.1001", "lt.i.uploaded9"]);
+
     let rejected = p.rpc(
         "account.complete_link",
         None,
@@ -87,8 +120,9 @@ fn account_linking_accepts_token_and_cookie_header_and_detects_storefront() -> R
     )?)?;
     assert_eq!(at(&r1, "/items/0/ext/storefront"), "kz");
     assert_eq!(at(&r2, "/items/0/ext/storefront"), "kz");
-    // 1 hit during complete_link + 1 hit for cache fill (r2 hit the cache).
-    assert_eq!(server.stats.storefront_hits.load(Ordering::Relaxed), 2);
+    // 6 hits during complete_link + 1 hit for cache fill (cookie_acct normalized
+    // to the same token and populated the storefront cache shared with acct).
+    assert_eq!(server.stats.storefront_hits.load(Ordering::Relaxed), 7);
     Ok(())
 }
 

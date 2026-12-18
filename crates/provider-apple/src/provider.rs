@@ -4,7 +4,7 @@
 //! seamlessly plays matching recordings from another source.
 
 use crate::catalog::{Api, fetch, search};
-use crate::client::{AppleClient, Config};
+use crate::client::{AppleClient, Config, parse_user_token};
 use crate::codes;
 use crate::discovery;
 use crate::library;
@@ -79,11 +79,13 @@ impl ProviderHandler for AppleProvider {
         req: Request,
     ) -> Result<ResponseOutcome, PluginError> {
         let p = &req.params;
-        let user_token = req
+        let normalized_token = req
             .account
             .as_ref()
             .map(|a| a.credential.trim())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(|raw| parse_user_token(raw).unwrap_or_else(|| raw.to_owned()));
+        let user_token = normalized_token.as_deref();
         let account_id = req.account.as_ref().map(|a| a.id.as_str());
         let api = Api::new(&self.client, account_id, user_token);
 

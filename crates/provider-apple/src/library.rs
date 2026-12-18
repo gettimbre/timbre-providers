@@ -3,7 +3,7 @@
 //! `collection_items`).
 
 use crate::catalog::Api;
-use crate::client::{AppleClient, derive_account_id, parse_user_token};
+use crate::client::{AppleClient, derive_account_id, parse_user_token_value};
 use crate::meta::{self, PRIVATE, PUBLIC, liked};
 use crate::model::{Native, page_args, target, text};
 use crate::setup::PASTE_INSTRUCTIONS;
@@ -18,12 +18,14 @@ pub(crate) fn begin_link() -> Value {
 }
 
 pub(crate) fn complete_link(client: &AppleClient, params: &Value) -> Result<Value, PluginError> {
-    let raw = params.get("secret").and_then(Value::as_str).unwrap_or("");
-    let token = parse_user_token(raw).ok_or_else(|| {
-        PluginError::invalid_request(
-            "paste a valid Apple Music media-user-token cookie value (or Cookie header)",
-        )
-    })?;
+    let token = params
+        .get("secret")
+        .and_then(parse_user_token_value)
+        .ok_or_else(|| {
+            PluginError::invalid_request(
+                "paste a valid Apple Music media-user-token (raw value, Cookie/Media-User-Token header, or JSON)",
+            )
+        })?;
     let (storefront, name) = client.me_storefront(&token)?;
     let account_id = derive_account_id(&storefront, &token);
     Ok(json!({

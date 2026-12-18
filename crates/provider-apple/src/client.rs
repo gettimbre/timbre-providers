@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use timbre_provider_sdk::PluginError;
@@ -28,7 +28,8 @@ const API_ORIGIN_HEADER: &str = "https://music.apple.com";
 const API_REFERER_HEADER: &str = "https://music.apple.com/";
 
 const MAX_RETRY_SLEEP_SECS: u64 = 5;
-const MAX_RATE_LIMIT_RETRIES: u8 = 2;
+const MAX_RETRIES: u8 = 2;
+const RETRY_BUDGET: Duration = Duration::from_secs(8);
 const TOKEN_ROTATION_COOLDOWN: Duration = Duration::from_mins(10);
 const STOREFRONT_CAP: usize = 256;
 const STOREFRONT_TTL: Duration = Duration::from_mins(30);
@@ -365,7 +366,9 @@ impl AppleClient {
         dev_token: &str,
         user_token: Option<&str>,
     ) -> Result<(u16, Option<u64>, String), PluginError> {
-        for attempt in 0_u8..=MAX_RATE_LIMIT_RETRIES {
+        let started = Instant::now();
+        let path = url_path_only(url);
+        for attempt in 0_u8..=MAX_RETRIES {
             let mut req = self
                 .agent
                 .get(url)
@@ -377,30 +380,62 @@ impl AppleClient {
             if let Some(mut_tok) = user_token {
                 req = req.header("Media-User-Token", mut_tok);
             }
-            let resp = req.call().map_err(|_| {
-                PluginError::new(
-                    codes::UPSTREAM_TRANSPORT,
-                    "Apple Music API could not be reached",
-                    true,
-                )
-                .with_status(502)
-            })?;
+            let resp = match req.call() {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let reason = transport_reason(&err);
+                    if attempt < MAX_RETRIES && started.elapsed() < RETRY_BUDGET {
+                        log_retry(&path, attempt + 1, reason, None);
+                        std::thread::sleep(transient_backoff(attempt));
+                        continue;
+                    }
+                    log_failure(&path, attempt + 1, reason, None);
+                    return Err(PluginError::new(
+                        codes::UPSTREAM_TRANSPORT,
+                        format!("Apple Music API {reason}"),
+                        true,
+                    )
+                    .with_status(502));
+                }
+            };
             let status = resp.status().as_u16();
             let retry_after = parse_retry_after(&resp);
-            if status == 429 && attempt < MAX_RATE_LIMIT_RETRIES {
+            if status == 429 && attempt < MAX_RETRIES {
                 if let Some(secs) = retry_after {
                     if secs <= MAX_RETRY_SLEEP_SECS {
+                        log_retry(&path, attempt + 1, "rate_limited", Some(429));
                         std::thread::sleep(Duration::from_secs(secs));
                         continue;
                     }
                     return Ok((status, Some(secs), String::new()));
                 }
-                let backoff = Duration::from_millis(250_u64 << u32::from(attempt));
-                std::thread::sleep(backoff);
+                log_retry(&path, attempt + 1, "rate_limited", Some(429));
+                std::thread::sleep(transient_backoff(attempt));
                 continue;
             }
-            let body = read_bounded_string(resp, MAX_API_BODY_BYTES)?;
-            return Ok((status, retry_after, body));
+            if is_transient_status(status)
+                && attempt < MAX_RETRIES
+                && started.elapsed() < RETRY_BUDGET
+            {
+                log_retry(&path, attempt + 1, "transient_http", Some(status));
+                std::thread::sleep(transient_backoff(attempt));
+                continue;
+            }
+            match read_bounded_string(resp, MAX_API_BODY_BYTES) {
+                Ok(body) => return Ok((status, retry_after, body)),
+                Err(err)
+                    if err.retryable
+                        && attempt < MAX_RETRIES
+                        && started.elapsed() < RETRY_BUDGET =>
+                {
+                    log_retry(&path, attempt + 1, "body_read", Some(status));
+                    std::thread::sleep(transient_backoff(attempt));
+                }
+                Err(err) => {
+                    log_failure(&path, attempt + 1, "body_read", Some(status));
+                    return Err(err);
+                }
+            }
         }
         Err(PluginError::new(
             codes::UPSTREAM_RATE_LIMITED,
@@ -475,23 +510,57 @@ impl AppleClient {
             .map_err(|_| PluginError::internal("invalid Apple Music web base URL"))?;
         let mut current = Url::parse(url)
             .map_err(|_| PluginError::internal("invalid Apple Music web asset URL"))?;
+        let started = Instant::now();
         for _ in 0..=MAX_WEB_REDIRECTS {
             if !script_origin_ok(&current, &base_url) {
                 return Err(foreign_url_error());
             }
-            let resp = self
-                .web_agent
-                .get(current.as_str())
-                .header("User-Agent", DEFAULT_USER_AGENT)
-                .call()
-                .map_err(|_| {
-                    PluginError::new(
-                        codes::UPSTREAM_TRANSPORT,
-                        "Apple Music web page could not be reached",
-                        true,
-                    )
-                    .with_status(502)
-                })?;
+            let path = current.path().to_owned();
+            let mut resp = None;
+            for attempt in 0_u8..=MAX_RETRIES {
+                let candidate = match self
+                    .web_agent
+                    .get(current.as_str())
+                    .header("User-Agent", DEFAULT_USER_AGENT)
+                    .call()
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let reason = transport_reason(&err);
+                        if attempt < MAX_RETRIES && started.elapsed() < RETRY_BUDGET {
+                            log_retry(&path, attempt + 1, reason, None);
+                            std::thread::sleep(transient_backoff(attempt));
+                            continue;
+                        }
+                        log_failure(&path, attempt + 1, reason, None);
+                        return Err(PluginError::new(
+                            codes::UPSTREAM_TRANSPORT,
+                            format!("Apple Music web page {reason}"),
+                            true,
+                        )
+                        .with_status(502));
+                    }
+                };
+                let status = candidate.status().as_u16();
+                if (is_transient_status(status) || status == 429)
+                    && attempt < MAX_RETRIES
+                    && started.elapsed() < RETRY_BUDGET
+                {
+                    log_retry(&path, attempt + 1, "transient_http", Some(status));
+                    std::thread::sleep(transient_backoff(attempt));
+                    continue;
+                }
+                resp = Some(candidate);
+                break;
+            }
+            let Some(resp) = resp else {
+                return Err(PluginError::new(
+                    codes::UPSTREAM_HTTP,
+                    "Apple Music web asset request failed",
+                    true,
+                )
+                .with_status(502));
+            };
             let status = resp.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 let Some(loc) = resp
@@ -515,7 +584,7 @@ impl AppleClient {
                 return Err(PluginError::new(
                     codes::UPSTREAM_HTTP,
                     format!("Apple Music web asset returned HTTP {status}"),
-                    status >= 500,
+                    status >= 500 || status == 408 || status == 429,
                 )
                 .with_status(502));
             }
@@ -527,6 +596,70 @@ impl AppleClient {
             true,
         )
         .with_status(502))
+    }
+}
+
+const fn is_transient_status(status: u16) -> bool {
+    matches!(status, 408 | 500 | 502 | 503 | 504)
+}
+
+const fn transient_backoff(attempt: u8) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(150),
+        1 => Duration::from_millis(350),
+        _ => Duration::from_millis(750),
+    }
+}
+
+fn transport_reason(err: &ureq::Error) -> &'static str {
+    match err {
+        ureq::Error::Timeout(_) => "timed out",
+        ureq::Error::HostNotFound => "DNS resolution failed",
+        ureq::Error::ConnectionFailed => "connection failed",
+        ureq::Error::Tls(_) => "TLS handshake failed",
+        ureq::Error::Protocol(_) => "HTTP protocol error",
+        ureq::Error::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::TimedOut => "timed out",
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof => "connection reset by peer",
+            std::io::ErrorKind::ConnectionRefused => "connection refused",
+            _ => "network I/O error",
+        },
+        _ => "transport error",
+    }
+}
+
+fn url_path_only(raw: &str) -> String {
+    Url::parse(raw).map_or_else(|_| "<invalid>".to_owned(), |u| u.path().to_owned())
+}
+
+fn log_retry(path: &str, attempt: u8, reason: &str, status: Option<u16>) {
+    if let Some(code) = status {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-apple: level=warn event=api_retry path={path} attempt={attempt} status={code} reason={reason}"
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-apple: level=warn event=api_retry path={path} attempt={attempt} reason={reason}"
+        );
+    }
+}
+
+fn log_failure(path: &str, attempts: u8, reason: &str, status: Option<u16>) {
+    if let Some(code) = status {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-apple: level=error event=api_failed path={path} attempts={attempts} status={code} reason={reason}"
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-apple: level=error event=api_failed path={path} attempts={attempts} reason={reason}"
+        );
     }
 }
 
@@ -623,36 +756,221 @@ fn decode_api_response(
         other => Err(PluginError::new(
             codes::UPSTREAM_HTTP,
             format!("Apple Music API returned HTTP {other}"),
-            other >= 500,
+            other >= 500 || other == 408,
         )
         .with_status(502)),
     }
 }
 
-/// Extract a valid `media-user-token` from either a raw token, a
-/// `media-user-token=...` pair, or a full browser `Cookie` header.
+const MAX_TOKEN_PARSE_DEPTH: u8 = 8;
+
+/// Extract a valid `media-user-token` from any JSON value accepted by
+/// `account.complete_link` (raw string, `Cookie`/`Media-User-Token` header,
+/// `DevTools` paste, JSON object, or `WebView2` cookie array).
+pub(crate) fn parse_user_token_value(val: &Value) -> Option<String> {
+    extract_from_json_value(val, 0)
+}
+
+/// Extract a valid `media-user-token` from any common paste or `WebView2`
+/// capture format:
+/// - raw value (optionally quoted or percent-encoded)
+/// - `media-user-token=...` pair, `Cookie:` / `Set-Cookie:` header
+/// - `Media-User-Token: ...` / `Music-User-Token: ...` header (single or multi-line)
+/// - `DevTools` tab-separated cookie row (`media-user-token\t<value>\t...`)
+/// - JSON string, object (`{"media-user-token": ...}`, `{"cookie": ...}`,
+///   `{"headers": ...}`, `{"cookies": ...}`), or cookie array
+///   (`[{"Name": "media-user-token", "Value": ...}]`).
 pub(crate) fn parse_user_token(raw: &str) -> Option<String> {
+    parse_user_token_depth(raw, 0)
+}
+
+fn parse_user_token_depth(raw: &str, depth: u8) -> Option<String> {
+    if depth >= MAX_TOKEN_PARSE_DEPTH {
+        return None;
+    }
     let trimmed = raw.trim();
-    let trimmed = trimmed
-        .strip_prefix("Cookie:")
-        .or_else(|| trimmed.strip_prefix("cookie:"))
-        .unwrap_or(trimmed)
-        .trim();
-    let extracted = if let Some(found) = extract_cookie_pair(trimmed, "media-user-token") {
-        found
+    if trimmed.is_empty() {
+        return None;
+    }
+    if matches!(trimmed.as_bytes().first(), Some(b'{' | b'[' | b'"'))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        return extract_from_json_value(&val, depth + 1);
+    }
+    if trimmed.contains(['\n', '\r']) {
+        for line in trimmed.lines() {
+            if let Some(found) = parse_structured_line(line.trim(), depth + 1) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    if let Some(found) = parse_structured_line(trimmed, depth + 1) {
+        return Some(found);
+    }
+    if looks_like_unmatched_structured_input(trimmed) {
+        return None;
+    }
+    normalize_raw_token(trimmed)
+}
+
+fn extract_from_json_value(val: &Value, depth: u8) -> Option<String> {
+    if depth >= MAX_TOKEN_PARSE_DEPTH {
+        return None;
+    }
+    match val {
+        Value::String(s) => parse_user_token_depth(s, depth + 1),
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| extract_from_json_value(item, depth + 1)),
+        Value::Object(map) => {
+            if let Some(name) = map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("name"))
+                .and_then(|(_, v)| v.as_str())
+            {
+                if is_token_key_name(name) {
+                    return map
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("value"))
+                        .and_then(|(_, v)| extract_from_json_value(v, depth + 1));
+                }
+                if map.keys().any(|k| k.eq_ignore_ascii_case("value")) {
+                    return None;
+                }
+            }
+            for (k, v) in map {
+                if is_token_key_name(k)
+                    && let Some(found) = extract_from_json_value(v, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            for (k, v) in map {
+                if is_container_key_name(k)
+                    && let Some(found) = extract_from_json_value(v, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_structured_line(line: &str, depth: u8) -> Option<String> {
+    if line.is_empty() {
+        return None;
+    }
+    let line = strip_curl_header_flag(line);
+    if line.contains('\t') {
+        let mut cols = line.split('\t');
+        if let (Some(name), Some(val)) = (cols.next(), cols.next())
+            && is_token_key_name(name.trim())
+        {
+            return normalize_raw_token(val);
+        }
+    }
+    if let Some((hdr_name, hdr_val)) = line.split_once(':') {
+        let hdr_name = hdr_name.trim();
+        let hdr_val = hdr_val.trim();
+        if is_token_key_name(hdr_name) {
+            return parse_user_token_depth(hdr_val, depth + 1);
+        }
+        if hdr_name.eq_ignore_ascii_case("cookie") || hdr_name.eq_ignore_ascii_case("set-cookie") {
+            if let Some(found) = extract_cookie_pair(hdr_val) {
+                return normalize_raw_token(found);
+            }
+            if !hdr_val.contains(';') && !has_non_padding_equals(hdr_val) {
+                return normalize_raw_token(hdr_val);
+            }
+            return None;
+        }
+    }
+    extract_cookie_pair(line).and_then(normalize_raw_token)
+}
+
+fn strip_curl_header_flag(line: &str) -> &str {
+    let trimmed = line.trim();
+    for prefix in ["-H ", "--header ", "-b ", "--cookie "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return strip_matching_quotes(rest.trim());
+        }
+    }
+    trimmed
+}
+
+fn looks_like_unmatched_structured_input(s: &str) -> bool {
+    if s.contains(';') || has_non_padding_equals(s) || s.contains('\t') {
+        return true;
+    }
+    if let Some((name, _)) = s.split_once(':') {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("set-cookie") {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_non_padding_equals(s: &str) -> bool {
+    strip_matching_quotes(s.trim())
+        .trim_end_matches('=')
+        .contains('=')
+}
+
+fn is_token_key_name(key: &str) -> bool {
+    let norm: String = key
+        .bytes()
+        .filter(|b| !matches!(b, b'-' | b'_' | b' '))
+        .map(|b| char::from(b.to_ascii_lowercase()))
+        .collect();
+    matches!(norm.as_str(), "mediausertoken" | "musicusertoken")
+}
+
+fn is_container_key_name(key: &str) -> bool {
+    let norm: String = key
+        .bytes()
+        .filter(|b| !matches!(b, b'-' | b'_' | b' '))
+        .map(|b| char::from(b.to_ascii_lowercase()))
+        .collect();
+    matches!(
+        norm.as_str(),
+        "cookie" | "cookies" | "headers" | "header" | "token" | "credential" | "secret" | "auth"
+    )
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    let s = s.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        return inner.trim();
+    }
+    if let Some(inner) = s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+        return inner.trim();
+    }
+    s
+}
+
+fn normalize_raw_token(raw: &str) -> Option<String> {
+    let unquoted = strip_matching_quotes(raw);
+    let decoded = if unquoted.contains('%') {
+        percent_decode_ascii(unquoted)
     } else {
-        trimmed
+        unquoted.to_owned()
     };
-    let clean = extracted.trim().trim_matches('"');
+    let clean = strip_matching_quotes(&decoded);
     let ok = (16..=4096).contains(&clean.len())
-        && clean.bytes().all(|b| b.is_ascii_graphic() && b != b';');
+        && clean.bytes().all(|b| {
+            b.is_ascii_graphic() && !matches!(b, b';' | b'"' | b'\'' | b'{' | b'}' | b'[' | b']')
+        });
     ok.then(|| clean.to_owned())
 }
 
-fn extract_cookie_pair<'a>(header: &'a str, target_name: &str) -> Option<&'a str> {
+fn extract_cookie_pair(header: &str) -> Option<&str> {
     for part in header.split(';') {
         if let Some((name, val)) = part.split_once('=')
-            && name.trim().eq_ignore_ascii_case(target_name)
+            && is_token_key_name(name.trim())
         {
             return Some(val.trim());
         }
@@ -980,11 +1298,26 @@ mod tests {
     }
 
     #[test]
-    fn parses_media_user_token_from_raw_pair_or_cookie_header() {
-        let tok = "AtzaFakeUserTokenValue1234567890==";
+    fn parses_media_user_token_from_all_webview_and_manual_formats() {
+        let tok = "AtzaFake+User/TokenValue1234567890==";
+        let encoded = "AtzaFake%2BUser%2FTokenValue1234567890%3D%3D";
+
+        // Raw, quoted, and URL-encoded base64 values.
         assert_eq!(parse_user_token(tok).as_deref(), Some(tok));
         assert_eq!(
+            parse_user_token(&format!("  \"{tok}\"  ")).as_deref(),
+            Some(tok)
+        );
+        assert_eq!(parse_user_token(&format!("'{tok}'")).as_deref(), Some(tok));
+        assert_eq!(parse_user_token(encoded).as_deref(), Some(tok));
+
+        // Cookie pairs and Cookie / Set-Cookie headers (any case).
+        assert_eq!(
             parse_user_token(&format!("media-user-token={tok}")).as_deref(),
+            Some(tok)
+        );
+        assert_eq!(
+            parse_user_token(&format!("media_user_token={encoded}")).as_deref(),
             Some(tok)
         );
         assert_eq!(
@@ -994,12 +1327,186 @@ mod tests {
             .as_deref(),
             Some(tok)
         );
-        assert_eq!(parse_user_token("too-short"), None);
-        assert_eq!(parse_user_token("has space inside token 12345"), None);
+        assert_eq!(
+            parse_user_token(&format!(
+                "COOKIE: geo=KZ; Media-User-Token={encoded}; itp=1"
+            ))
+            .as_deref(),
+            Some(tok)
+        );
+        assert_eq!(
+            parse_user_token(&format!(
+                "Set-Cookie: media-user-token={encoded}; Domain=.music.apple.com; Path=/; Secure; HttpOnly"
+            ))
+            .as_deref(),
+            Some(tok)
+        );
+
+        // Direct Media-User-Token / Music-User-Token headers, curl -H, multi-line DevTools paste, TSV row.
+        assert_eq!(
+            parse_user_token(&format!("Media-User-Token: {tok}")).as_deref(),
+            Some(tok)
+        );
+        assert_eq!(
+            parse_user_token(&format!("Music-User-Token: {encoded}")).as_deref(),
+            Some(tok)
+        );
+        assert_eq!(
+            parse_user_token(&format!("-H 'Media-User-Token: {tok}'")).as_deref(),
+            Some(tok)
+        );
+        assert_eq!(
+            parse_user_token(&format!(
+                "Authorization: Bearer eyJfake\nOrigin: https://music.apple.com\nMedia-User-Token: {tok}\n"
+            ))
+            .as_deref(),
+            Some(tok)
+        );
+        assert_eq!(
+            parse_user_token(&format!(
+                "Accept: application/json\r\nCookie: geo=KZ; media-user-token={encoded}\r\n"
+            ))
+            .as_deref(),
+            Some(tok)
+        );
+        assert_eq!(
+            parse_user_token(&format!(
+                "media-user-token\t{encoded}\t.music.apple.com\t/\t2027-01-01"
+            ))
+            .as_deref(),
+            Some(tok)
+        );
+
+        // JSON objects and WebView2 CoreWebView2Cookie JSON arrays (stringified and Value).
+        assert_parses_json_token_variants(tok, encoded);
+
+        // Reject invalid, short, whitespace, unrelated cookies, and unrelated JSON.
+        for bad in [
+            "",
+            "too-short",
+            "has space inside token 12345",
+            "Cookie: geo=KZ; itp=12345678901234567890",
+            "other-cookie=12345678901234567890",
+            r#"{"geo":"KZ","itp":"12345678901234567890"}"#,
+            r#"[{"Name":"geo","Value":"12345678901234567890"}]"#,
+            "Authorization: Bearer 12345678901234567890\nOrigin: https://music.apple.com",
+        ] {
+            assert_eq!(parse_user_token(bad), None, "expected None for {bad:?}");
+        }
 
         let acct = derive_account_id("kz", tok);
         assert!(acct.starts_with("apple-kz-"));
         assert!(!acct.contains("AtzaFake"));
+    }
+
+    fn assert_parses_json_token_variants(tok: &str, encoded: &str) {
+        let json_cases = [
+            format!(r#""{encoded}""#),
+            format!(r#"{{"media-user-token":"{tok}"}}"#),
+            format!(r#"{{"media_user_token":"{encoded}"}}"#),
+            format!(r#"{{"mediaUserToken":"{tok}"}}"#),
+            format!(r#"{{"Media-User-Token":"{tok}"}}"#),
+            format!(r#"{{"cookie":"geo=KZ; media-user-token={encoded}; itp=1"}}"#),
+            format!(r#"{{"headers":{{"Media-User-Token":"{tok}"}}}}"#),
+            format!(r#"{{"headers":{{"Cookie":"media-user-token={encoded}"}}}}"#),
+            format!(
+                r#"{{"cookies":[{{"Name":"geo","Value":"KZ"}},{{"Name":"media-user-token","Value":"{encoded}"}}]}}"#
+            ),
+            format!(
+                r#"[{{"Name":"geo","Value":"KZ","Domain":".music.apple.com"}},{{"Name":"media-user-token","Value":"{encoded}","Domain":".music.apple.com"}}]"#
+            ),
+            format!(r#"{{"name":"media-user-token","value":"{tok}"}}"#),
+        ];
+        for raw in json_cases {
+            assert_eq!(parse_user_token(&raw).as_deref(), Some(tok), "{raw}");
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                assert_eq!(parse_user_token_value(&val).as_deref(), Some(tok), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn transient_503_and_reset_recover_while_404_is_not_retried() -> Result<(), String> {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let flaky_hits = Arc::new(AtomicUsize::new(0));
+        let not_found_hits = Arc::new(AtomicUsize::new(0));
+        let flaky_srv = Arc::clone(&flaky_hits);
+        let nf_srv = Arc::clone(&not_found_hits);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let mut s = reader.into_inner();
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                if path.starts_with("/v1/flaky") {
+                    let n = flaky_srv.fetch_add(1, Ordering::SeqCst);
+                    match n {
+                        0 => {} // abrupt drop
+                        1 => {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        _ => {
+                            let body = br#"{"data":[{"id":"1"}]}"#;
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = s.write_all(body);
+                        }
+                    }
+                } else {
+                    nf_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                }
+                let _ = s.flush();
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let cfg = Config {
+            api_base: base.clone(),
+            web_base: base,
+            art_base: None,
+            dev_token: Some(SYNTHETIC_JWT.to_owned()),
+            storefront: Some("us".to_owned()),
+            lang: None,
+            proxy: None,
+        };
+        let client = AppleClient::new(cfg)?;
+
+        let ok = client
+            .get_json("/v1/flaky", &[], None)
+            .map_err(|e| e.message)?;
+        assert_eq!(ok.pointer("/data/0/id").and_then(Value::as_str), Some("1"));
+        assert_eq!(flaky_hits.load(Ordering::SeqCst), 3);
+
+        let err = client
+            .get_json("/v1/missing", &[], None)
+            .err()
+            .ok_or("expected 404")?;
+        assert_eq!(err.code, codes::NOT_FOUND);
+        assert!(!err.retryable);
+        assert_eq!(not_found_hits.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[test]
