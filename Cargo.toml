@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/provider-apple", "crates/provider-soundcloud", "crates/provider-spotify", "crates/provider-yandex", "crates/provider-qobuz", "crates/provider-ytm", "crates/provider-tidal", "crates/provider-bandcamp"]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
