@@ -16,6 +16,7 @@ use librespot_metadata::audio::{AudioFileFormat, AudioItem};
 use librespot_metadata::availability::UnavailabilityReason;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use timbre_provider_sdk::PluginError;
@@ -33,10 +34,32 @@ pub(crate) struct LibrespotSource {
     rt: Runtime,
     client_id: String,
     proxy: Option<url::Url>,
-    sessions: Mutex<HashMap<String, (Session, Instant)>>,
+    sessions: Mutex<Sessions>,
+}
+
+/// Cached sessions with the time of their last use.
+type Sessions = HashMap<String, (Arc<Lease>, Instant)>;
+
+/// A session shared by the cache, running requests and open streams. It shuts
+/// down with its last user, so leaving the cache does not cut a stream.
+struct Lease(Session);
+
+impl Deref for Lease {
+    type Target = Session;
+
+    fn deref(&self) -> &Session {
+        &self.0
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
 }
 
 struct LibrespotHandle {
+    _session: Arc<Lease>,
     file: Mutex<AudioDecrypt<AudioFile>>,
     size: u64,
     format: &'static str,
@@ -64,27 +87,31 @@ impl LibrespotSource {
         })
     }
 
-    fn sessions(&self) -> MutexGuard<'_, HashMap<String, (Session, Instant)>> {
+    fn sessions(&self) -> MutexGuard<'_, Sessions> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Two first requests for one account may both connect; the later
     /// session replaces the earlier.
-    fn session(&self, account_id: &str, token: &str) -> Result<Session, PluginError> {
-        if let Some((s, _)) = self.sessions().get(account_id)
+    fn session(&self, account_id: &str, token: &str) -> Result<Arc<Lease>, PluginError> {
+        if let Some((s, used_at)) = self.sessions().get_mut(account_id)
             && !s.is_invalid()
         {
-            return Ok(s.clone());
+            *used_at = Instant::now();
+            return Ok(Arc::clone(s));
         }
         let session = self.connect(token)?;
-        let evicted = keep(&mut self.sessions(), account_id.to_owned(), session.clone());
-        for old in evicted {
-            old.shutdown();
-        }
+        self.keep(account_id.to_owned(), Arc::clone(&session));
         Ok(session)
     }
 
-    fn connect(&self, token: &str) -> Result<Session, PluginError> {
+    fn keep(&self, account: String, session: Arc<Lease>) {
+        let evicted = keep(&mut self.sessions(), account, session);
+        // Dropped after the map lock is released: the last user shuts down.
+        drop(evicted);
+    }
+
+    fn connect(&self, token: &str) -> Result<Arc<Lease>, PluginError> {
         let mut cfg = SessionConfig::default();
         cfg.client_id.clone_from(&self.client_id);
         cfg.proxy.clone_from(&self.proxy);
@@ -94,7 +121,7 @@ impl LibrespotSource {
             session.connect(creds, false).await.map(|()| session)
         })?;
         let session = session.map_err(|e| fail("AP login", &e))?;
-        Ok(session)
+        Ok(Arc::new(Lease(session)))
     }
 
     fn block_on<F: Future>(&self, step: &str, fut: F) -> Result<F::Output, PluginError> {
@@ -174,6 +201,7 @@ impl AudioSource for LibrespotSource {
             controller.set_random_access_mode();
             let size = u64::try_from(controller.len()).unwrap_or(0);
             Ok(LibrespotHandle {
+                _session: session,
                 file: Mutex::new(AudioDecrypt::new(Some(key), file)),
                 size,
                 format,
@@ -215,7 +243,7 @@ impl AudioSource for LibrespotSource {
             )
             .with_status(502));
         }
-        keep(&mut self.sessions(), format!("sp-{user}"), session);
+        self.keep(format!("sp-{user}"), session);
         Ok(user)
     }
 
@@ -372,11 +400,9 @@ impl AudioHandle for LibrespotHandle {
     }
 }
 
-fn keep(
-    sessions: &mut HashMap<String, (Session, Instant)>,
-    account: String,
-    session: Session,
-) -> Vec<Session> {
+/// Store `session` and return the ones that had to go, least recently used
+/// first.
+fn keep(sessions: &mut Sessions, account: String, session: Arc<Lease>) -> Vec<Arc<Lease>> {
     let mut evicted = Vec::new();
     if sessions.len() >= MAX_ACCOUNTS && !sessions.contains_key(&account) {
         let dead: Vec<String> = sessions
@@ -505,6 +531,37 @@ pub(crate) fn classify_error(kind: ErrorKind, msg: &str) -> PluginError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_cache_drops_the_idle_account_and_spares_open_streams() -> Result<(), String> {
+        let source = LibrespotSource::new("test".to_owned(), None)?;
+        let _rt = source.rt.enter();
+        let lease = || Arc::new(Lease(Session::new(SessionConfig::default(), None)));
+        let idle = lease();
+        let idle_session = idle.0.clone();
+        source.keep("idle".to_owned(), idle);
+        let streaming = lease();
+        source.keep("streaming".to_owned(), Arc::clone(&streaming));
+        source.keep("active".to_owned(), lease());
+        for i in 3..MAX_ACCOUNTS {
+            source.keep(format!("a{i}"), lease());
+        }
+        let connected = |e: PluginError| e.message;
+        source.session("active", "token").map_err(connected)?;
+
+        source.keep("new-1".to_owned(), lease());
+        assert!(idle_session.is_invalid(), "nobody uses it any more");
+        source.keep("new-2".to_owned(), lease());
+        source.keep("new-3".to_owned(), lease());
+        let cached = |id: &str| source.sessions().contains_key(id);
+        assert!(!cached("streaming"));
+        assert!(cached("active"), "recently used");
+        assert!(!streaming.is_invalid(), "its stream is still open");
+        let session = streaming.0.clone();
+        drop(streaming);
+        assert!(session.is_invalid());
+        Ok(())
+    }
 
     #[test]
     fn login_and_availability_errors_map_to_closed_codes() {

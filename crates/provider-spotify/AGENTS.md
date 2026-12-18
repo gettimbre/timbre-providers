@@ -13,7 +13,8 @@ Web API catalog and library, librespot for audio (Premium required).
   batch `?ids=` falls back to single GETs once refused.
 - Delivery: `proxied` Ogg Vorbis. The 167-byte Spotify header is sliced off,
   so the logical size is file size - 167 and every `read` offset is shifted.
-- librespot: sessions per account, login outside the map lock, every
+- librespot: sessions per account, the least recently used one goes first and
+  shuts down with its last open stream. Login outside the map lock, every
   `block_on` under a 20 s timeout answering a retryable 504
   (`upstream.timeout`). The ranged HTTP source uses the media agent.
 - Mixes, stations and related: `mixes` scans `/me/playlists` for
