@@ -206,6 +206,7 @@ impl ProviderHandler for YandexProvider {
                 Capability::Station,
                 Capability::LibraryWrite,
                 Capability::TypedCollections,
+                Capability::Mixes,
             ],
             fetch_hosts: vec![
                 "avatars.yandex.net".to_owned(),
@@ -240,6 +241,7 @@ impl ProviderHandler for YandexProvider {
             "artist" => discovery::artist(&self.client, p, token),
             "related" => discovery::related(&self.client, p, token),
             "station" => station::station(&self.client, p, token),
+            "mixes" => Ok(station::mixes(token)),
             "library.write" => library::library_write(&self.client, p, token),
             "account.begin_link" => Ok(json!({
                 "kind": "token_prompt",

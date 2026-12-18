@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use timbre_provider_sdk::PluginError;
+use timbre_provider_sdk::mixes::{Mix, mixes_response, requested_station};
 
 const MY_WAVE: &str = "user:onyourwave";
 const FROM: &str = "timbre";
@@ -136,7 +137,34 @@ fn iso8601_utc(ms: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
 }
 
+/// `user:onyourwave` as the feed id `st.user.onyourwave`; host ids have no `:`.
+fn station_native(station: &str) -> String {
+    format!("st.{}", station.replacen(':', ".", 1))
+}
+
+fn station_of_native(native: &str) -> Option<String> {
+    let (kind, tag) = native.strip_prefix("st.")?.split_once('.')?;
+    (is_id_token(kind) && safe_path_seg(tag)).then(|| format!("{kind}:{tag}"))
+}
+
+/// My Wave for a linked account, nothing without one.
+pub(crate) fn mixes(token: Option<&str>) -> Value {
+    let wave = token.map(|_| {
+        Mix::Station(json!({
+            "native": station_native(MY_WAVE),
+            "kind": "playlist",
+            "title": "My Wave",
+            "scope": PRIVATE,
+        }))
+    });
+    mixes_response(wave.as_slice())
+}
+
 fn seed_station(params: &Value) -> Result<String, PluginError> {
+    if let Some(native) = requested_station(params) {
+        return station_of_native(native)
+            .ok_or_else(|| PluginError::invalid_request(format!("invalid station `{native}`")));
+    }
     if params.get("seed").is_none_or(Value::is_null) {
         return Ok(MY_WAVE.to_owned());
     }

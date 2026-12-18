@@ -29,6 +29,17 @@ specific to it; this file holds what applies to all of them.
 - `stdout` belongs to the protocol (the SDK redirects stray writes to
   stderr). stderr is captured by the host as `plugin.stderr` events.
 
+## Stations and mixes
+
+- `mixes` lists personal stations and generated playlists of this provider
+  only. Build it with `timbre_provider_sdk::mixes`.
+- Without an account it answers what works anonymously or an empty list,
+  never `auth.required`: the host counts that against the circuit breaker.
+- Station ids start with `st.` and match `[A-Za-z0-9._-]{1,128}`. An entry
+  that cannot be opened is not listed.
+- A station `session` carries all state and comes back from the client:
+  validate it before it reaches a URL.
+
 ## Many users, one process
 
 One plugin process serves every Timbre user linked to that provider.

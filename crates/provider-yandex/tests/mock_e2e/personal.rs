@@ -210,6 +210,31 @@ fn my_wave_station_reports_feedback() -> Result<(), String> {
 }
 
 #[test]
+fn my_wave_is_listed_for_a_linked_account_and_starts_by_its_id() -> Result<(), String> {
+    let server = MockYmServer::start()?;
+    let mut p = spawn_with(&server, Some(TEST_SIGN_KEY))?;
+    let acct = account();
+    let feed = p.rpc("mixes", Some(&acct), &json!({})).and_then(ok)?;
+    let native = feed
+        .pointer("/mixes/0/item/native")
+        .and_then(Value::as_str)
+        .ok_or("no station listed")?;
+    assert_eq!(feed.pointer("/mixes/0/mix"), Some(&json!("station")));
+    let by_id = json!({ "action": "start", "station": { "native": native } });
+    let start = p.rpc("station", Some(&acct), &by_id).and_then(ok)?;
+    assert_eq!(natives(&start), ["t.101", "t.102"]);
+
+    let anonymous = p.rpc("mixes", None, &json!({})).and_then(ok)?;
+    assert_eq!(anonymous, json!({ "mixes": [] }));
+    let forged = json!({ "action": "start", "station": { "native": "st.user.../x" } });
+    assert_eq!(
+        err_code(p.rpc("station", Some(&acct), &forged)?).as_deref(),
+        Some("invalid_request")
+    );
+    Ok(())
+}
+
+#[test]
 fn my_wave_falls_back_to_rotor_session_api() -> Result<(), String> {
     let server = MockYmServer::start()?;
     server
