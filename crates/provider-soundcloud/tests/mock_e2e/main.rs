@@ -8,6 +8,7 @@ mod discovery_mock;
 mod fixtures;
 mod ipc;
 mod mock_server;
+mod streaming;
 
 use ipc::PluginHarness;
 use mock_server::{MockScServer, PRIVATE_SECRET, VALID_OAUTH_TOKEN};
@@ -120,20 +121,21 @@ fn locate_ranking_variant_pins_expiry_and_unavailability() -> Result<(), String>
     let server = MockScServer::start()?;
     let mut plugin = spawn_for(&server)?;
 
-    // Track 101 prefers HLS AAC-LC over HE-AAC, HLS MP3, progressive MP3, and encrypted HLS.
+    // Track 101 prefers HLS AAC-LC (served via timed) over HE-AAC, progressive MP3, HLS MP3, and encrypted HLS.
     let loc_101 = plugin
         .rpc("locate", None, &json!({ "native": "t.101" }))?
         .map_err(|e| format!("locate 101 err: {e}"))?;
-    let hls = loc_101
-        .get("hls")
-        .ok_or_else(|| format!("expected hls locator, got {loc_101}"))?;
+    let timed = loc_101
+        .get("timed")
+        .ok_or_else(|| format!("expected timed locator, got {loc_101}"))?;
     assert_eq!(
-        hls.get("variant").and_then(Value::as_str),
+        timed.get("variant").and_then(Value::as_str),
         Some("hls_aac_160")
     );
-    assert_eq!(hls.get("container").and_then(Value::as_str), Some("fmp4"));
+    assert_eq!(timed.get("container").and_then(Value::as_str), Some("fmp4"));
     assert!(
-        hls.get("expires_at_ms")
+        timed
+            .get("expires_at_ms")
             .and_then(Value::as_u64)
             .unwrap_or(0)
             > 1_700_000_000_000
@@ -149,7 +151,7 @@ fn locate_ranking_variant_pins_expiry_and_unavailability() -> Result<(), String>
         .map_err(|e| format!("pinned err: {e}"))?;
     assert_eq!(
         pinned
-            .get("hls")
+            .get("timed")
             .and_then(|h| h.get("variant"))
             .and_then(Value::as_str),
         Some("hls_mp3_128")
@@ -167,13 +169,13 @@ fn locate_ranking_variant_pins_expiry_and_unavailability() -> Result<(), String>
         Some("format.mismatch")
     );
 
-    // Fallback track 102 -> HLS MP3; track 103 -> Progressive MP3 (http).
+    // Fallback track 102 -> HLS MP3 (timed); track 103 -> Progressive MP3 (http).
     let loc_102 = plugin
         .rpc("locate", None, &json!({ "native": "t.102" }))?
         .map_err(|e| format!("locate 102 err: {e}"))?;
     assert_eq!(
         loc_102
-            .get("hls")
+            .get("timed")
             .and_then(|h| h.get("container"))
             .and_then(Value::as_str),
         Some("mp3")
@@ -197,7 +199,7 @@ fn locate_ranking_variant_pins_expiry_and_unavailability() -> Result<(), String>
             &json!({ "native": format!("t.107.{PRIVATE_SECRET}") }),
         )?
         .map_err(|e| format!("locate priv err: {e}"))?;
-    assert!(loc_priv.get("hls").is_some());
+    assert!(loc_priv.get("timed").is_some());
 
     // Closed unavailability classifications.
     for (native, expected_code) in [
@@ -238,7 +240,7 @@ fn rate_limit_recovery_and_client_id_rotation() -> Result<(), String> {
     let loc = plugin
         .rpc("locate", None, &json!({ "native": "t.108" }))?
         .map_err(|e| format!("rotated locate failed: {e}"))?;
-    assert!(loc.get("hls").is_some());
+    assert!(loc.get("timed").is_some());
     assert!(server.stats.asset_fetches.load(Ordering::Relaxed) >= 2);
     Ok(())
 }
@@ -283,7 +285,7 @@ fn stale_client_id_recovers_for_a_linked_user() -> Result<(), String> {
             &json!({ "native": "t.108" }),
         )?
         .map_err(|e| format!("linked locate with stale client_id failed: {e}"))?;
-    assert!(loc.get("hls").is_some());
+    assert!(loc.get("timed").is_some());
     assert_eq!(server.stats.asset_fetches.load(Ordering::Relaxed), 2);
     Ok(())
 }

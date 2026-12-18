@@ -1,13 +1,16 @@
 //! HTTP client for `SoundCloud` API v2 with shared proxy egress, token-bucket
-//! rate limiting, `429` exponential backoff, and `client_id` discovery and
-//! rotation.
+//! rate limiting, transient retry/backoff (`408`/`429`/`5xx`/transport),
+//! `client_id` discovery/rotation, and a dedicated no-global-timeout media
+//! agent for HLS manifest and segment downloads.
 
 use crate::codes;
 use serde::de::DeserializeOwned;
+use std::io::Write as _;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use timbre_provider_sdk::PluginError;
-use ureq::Agent;
+use ureq::http::Response;
+use ureq::{Agent, Body};
 use url::Url;
 
 const DEFAULT_API_BASE: &str = "https://api-v2.soundcloud.com";
@@ -17,8 +20,16 @@ const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Appl
 
 const BUCKET_CAPACITY: f64 = 12.0;
 const BUCKET_REFILL_PER_SEC: f64 = 6.0;
-const MAX_RATE_LIMIT_RETRIES: u8 = 2;
+const MAX_API_RETRIES: u8 = 2;
+const MAX_RETRY_AFTER_SECS: u64 = 5;
+const API_RETRY_BUDGET: Duration = Duration::from_secs(8);
 const TOKEN_ROTATION_COOLDOWN: Duration = Duration::from_secs(600);
+const MAX_MEDIA_REDIRECTS: u8 = 5;
+
+const DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(20);
+const MEDIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MEDIA_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
+const MEDIA_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct TokenBucket {
     tokens: f64,
@@ -56,6 +67,7 @@ impl TokenBucket {
 
 pub(crate) struct ScHttpClient {
     agent: Agent,
+    media: Agent,
     api_base: String,
     web_base: String,
     art_base: String,
@@ -67,26 +79,58 @@ pub(crate) struct ScHttpClient {
 
 impl ScHttpClient {
     pub(crate) fn from_env() -> Result<Self, String> {
-        let mut builder = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(20)))
-            .http_status_as_error(false);
-        if let Ok(raw_proxy) = std::env::var("TIMBRE_PROXY_URL")
-            && !raw_proxy.trim().is_empty()
-        {
-            let proxy = ureq::Proxy::new(raw_proxy.trim())
-                .map_err(|err| format!("invalid TIMBRE_PROXY_URL: {err}"))?;
-            builder = builder.proxy(Some(proxy));
-        }
-        let agent: Agent = builder.build().into();
         let [api_base, web_base, art_base] = bases(&|k| std::env::var(k).ok());
         let configured_client_id = std::env::var("TIMBRE_SC_CLIENT_ID")
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let raw_proxy = std::env::var("TIMBRE_PROXY_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Self::build(
+            [api_base, web_base, art_base],
+            configured_client_id,
+            raw_proxy.as_deref(),
+            DEFAULT_API_TIMEOUT,
+        )
+    }
+
+    fn build(
+        [api_base, web_base, art_base]: [String; 3],
+        configured_client_id: Option<String>,
+        raw_proxy: Option<&str>,
+        api_timeout: Duration,
+    ) -> Result<Self, String> {
+        let proxy = match raw_proxy {
+            Some(raw) => Some(
+                ureq::Proxy::new(raw).map_err(|err| format!("invalid TIMBRE_PROXY_URL: {err}"))?,
+            ),
+            None => None,
+        };
+        let agent: Agent = Agent::config_builder()
+            .timeout_global(Some(api_timeout))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .proxy(proxy.clone())
+            .build()
+            .into();
+        // Media bodies can take minutes to drain under host backpressure or
+        // slow links; bound connect, response head and per-read stalls only.
+        let media: Agent = Agent::config_builder()
+            .timeout_connect(Some(MEDIA_CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(MEDIA_RESPONSE_TIMEOUT))
+            .timeout_per_read(Some(MEDIA_READ_TIMEOUT))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .proxy(proxy)
+            .build()
+            .into();
         let is_loopback =
             api_base.starts_with("http://127.0.0.1") || api_base.starts_with("http://localhost");
         Ok(Self {
             agent,
+            media,
             api_base,
             web_base,
             art_base,
@@ -113,9 +157,107 @@ impl ScHttpClient {
         }
     }
 
+    /// Media manifests and segments are fetched only from `SoundCloud` CDN
+    /// hosts over HTTPS (or the mock origin when `mock-endpoints` is enabled).
+    pub(crate) fn is_allowed_media_url(&self, raw: &str) -> bool {
+        let Ok(url) = Url::parse(raw) else {
+            return false;
+        };
+        if !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        if cfg!(feature = "mock-endpoints")
+            && (Url::parse(&self.api_base).is_ok_and(|b| b.origin() == url.origin())
+                || Url::parse(&self.web_base).is_ok_and(|b| b.origin() == url.origin()))
+        {
+            return true;
+        }
+        url.scheme() == "https"
+            && url.port().is_none()
+            && url.host_str().is_some_and(|h| {
+                let h = h.to_ascii_lowercase();
+                h == "sndcdn.com"
+                    || h.ends_with(".sndcdn.com")
+                    || h == "soundcloud.cloud"
+                    || h.ends_with(".soundcloud.cloud")
+            })
+    }
+
+    /// Execute an anonymous media `GET` (no `Authorization` or `client_id`) on
+    /// the no-global-timeout media agent, validating every redirect hop
+    /// against `is_allowed_media_url`.
+    pub(crate) fn media_get(
+        &self,
+        raw_url: &str,
+        byte_range: Option<(u64, u64)>,
+    ) -> Result<Response<Body>, PluginError> {
+        let mut current = Url::parse(raw_url).map_err(|_| {
+            PluginError::new(codes::FOREIGN_URL, "invalid media URL", false).with_status(502)
+        })?;
+        for _ in 0..=MAX_MEDIA_REDIRECTS {
+            if !self.is_allowed_media_url(current.as_str()) {
+                return Err(PluginError::new(
+                    codes::FOREIGN_URL,
+                    "media URL points outside allowed SoundCloud CDN hosts",
+                    false,
+                )
+                .with_status(502));
+            }
+            let mut req = self
+                .media
+                .get(current.as_str())
+                .header("User-Agent", DEFAULT_USER_AGENT);
+            if let Some((start, end)) = byte_range {
+                req = req.header("Range", &format!("bytes={start}-{end}"));
+            }
+            let resp = req.call().map_err(|err| {
+                let reason = transport_reason(&err);
+                PluginError::new(
+                    codes::TRANSPORT,
+                    format!("SoundCloud media CDN {reason}"),
+                    true,
+                )
+                .with_status(502)
+            })?;
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let Some(loc) = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(PluginError::new(
+                        codes::HTTP,
+                        format!("SoundCloud media CDN returned HTTP {status} without location"),
+                        true,
+                    )
+                    .with_status(502));
+                };
+                current = current.join(loc).map_err(|_| {
+                    PluginError::new(
+                        codes::FOREIGN_URL,
+                        "SoundCloud media redirect URL was invalid",
+                        false,
+                    )
+                    .with_status(502)
+                })?;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(PluginError::new(
+            codes::HTTP,
+            "SoundCloud media CDN exceeded redirect limit",
+            true,
+        )
+        .with_status(502))
+    }
+
     /// Execute a `GET` request against `{api_base}{path}` with automatic
-    /// `client_id` injection, rotation on `401`/`403`, optional
-    /// OAuth bearer header, and `429` backoff.
+    /// `client_id` injection, rotation on `401`/`403`, optional OAuth header,
+    /// and transient retry/backoff.
     pub(crate) fn get_api_json<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -155,7 +297,7 @@ impl ScHttpClient {
         let mut active_cid = self.ensure_client_id(None)?;
         for cid_attempt in 0_u8..2 {
             let signed_url = attach_client_id(raw_url, &active_cid)?;
-            let (status, body) = self.get_with_rate_limit(&signed_url, oauth_token)?;
+            let (status, retry_after, body) = self.get_with_retry(&signed_url, oauth_token)?;
             if matches!(status, 401 | 403)
                 && cid_attempt == 0
                 && self.configured_client_id.is_none()
@@ -165,17 +307,19 @@ impl ScHttpClient {
                 active_cid = refreshed;
                 continue;
             }
-            return decode_api_response(status, &body);
+            return decode_api_response(status, retry_after, &body);
         }
         Err(PluginError::new(codes::AUTH_FAILED, "API authorization failed", true).with_status(502))
     }
 
-    fn get_with_rate_limit(
+    fn get_with_retry(
         &self,
         url: &str,
         oauth_token: Option<&str>,
-    ) -> Result<(u16, String), PluginError> {
-        for attempt in 0_u8..=MAX_RATE_LIMIT_RETRIES {
+    ) -> Result<(u16, Option<u64>, String), PluginError> {
+        let started = Instant::now();
+        let path_label = url_path_only(url);
+        for attempt in 0_u8..=MAX_API_RETRIES {
             self.wait_token();
             let mut req = self
                 .agent
@@ -185,29 +329,77 @@ impl ScHttpClient {
             if let Some(tok) = oauth_token {
                 req = req.header("Authorization", &format!("OAuth {tok}"));
             }
-            let mut resp = req.call().map_err(|_| {
-                PluginError::new(codes::TRANSPORT, "upstream request failed", true).with_status(502)
-            })?;
+            let mut resp = match req.call() {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let reason = transport_reason(&err);
+                    if attempt < MAX_API_RETRIES && started.elapsed() < API_RETRY_BUDGET {
+                        log_api_retry(path_label.as_str(), attempt + 1, reason, None);
+                        std::thread::sleep(transient_backoff(attempt));
+                        continue;
+                    }
+                    log_api_failure(path_label.as_str(), attempt + 1, reason, None);
+                    return Err(PluginError::new(
+                        codes::TRANSPORT,
+                        format!("SoundCloud API {reason}"),
+                        true,
+                    )
+                    .with_status(502));
+                }
+            };
             let status = resp.status().as_u16();
-            if status == 429 && attempt < MAX_RATE_LIMIT_RETRIES {
-                let retry_after = resp
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .map(|secs| Duration::from_secs(secs.min(5)));
-                let backoff = retry_after
-                    .unwrap_or_else(|| Duration::from_millis(250_u64 << u32::from(attempt)));
+            let retry_after = parse_retry_after(&resp);
+            if status == 429 && attempt < MAX_API_RETRIES {
+                if let Some(secs) = retry_after
+                    && secs > MAX_RETRY_AFTER_SECS
+                {
+                    return Ok((status, Some(secs), String::new()));
+                }
+                let backoff = retry_after.map_or_else(
+                    || Duration::from_millis(250_u64 << u32::from(attempt)),
+                    Duration::from_secs,
+                );
+                log_api_retry(path_label.as_str(), attempt + 1, "rate_limited", Some(429));
                 std::thread::sleep(backoff);
                 continue;
             }
-            let body = resp.body_mut().read_to_string().map_err(|_| {
-                PluginError::new(codes::BODY, "upstream response could not be read", true)
-                    .with_status(502)
-            })?;
-            return Ok((status, body));
+            if is_transient_http_status(status)
+                && attempt < MAX_API_RETRIES
+                && started.elapsed() < API_RETRY_BUDGET
+            {
+                log_api_retry(
+                    path_label.as_str(),
+                    attempt + 1,
+                    "transient_http",
+                    Some(status),
+                );
+                std::thread::sleep(transient_backoff(attempt));
+                continue;
+            }
+            let body = match resp.body_mut().read_to_string() {
+                Ok(body) => body,
+                Err(err) => {
+                    let reason = transport_reason(&err);
+                    if attempt < MAX_API_RETRIES && started.elapsed() < API_RETRY_BUDGET {
+                        log_api_retry(path_label.as_str(), attempt + 1, "body_read", Some(status));
+                        std::thread::sleep(transient_backoff(attempt));
+                        continue;
+                    }
+                    log_api_failure(path_label.as_str(), attempt + 1, reason, Some(status));
+                    return Err(PluginError::new(
+                        codes::BODY,
+                        format!("SoundCloud API response body interrupted ({reason})"),
+                        true,
+                    )
+                    .with_status(502));
+                }
+            };
+            return Ok((status, retry_after, body));
         }
-        Err(PluginError::new(codes::RATE_LIMITED, "upstream returned 429", true).with_status(429))
+        Err(
+            PluginError::new(codes::RATE_LIMITED, "SoundCloud API rate limited", true)
+                .with_status(429),
+        )
     }
 
     fn wait_token(&self) {
@@ -279,28 +471,141 @@ impl ScHttpClient {
     }
 
     fn fetch_plain_text(&self, url: &str) -> Result<String, PluginError> {
-        self.wait_token();
-        let mut resp = self
-            .agent
-            .get(url)
-            .header("User-Agent", DEFAULT_USER_AGENT)
-            .call()
-            .map_err(|_| {
-                PluginError::new(codes::TRANSPORT, "web asset request failed", true)
-                    .with_status(502)
-            })?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(PluginError::new(
-                codes::ASSET_STATUS,
-                format!("asset fetch returned HTTP {status}"),
-                true,
-            )
-            .with_status(502));
+        let started = Instant::now();
+        for attempt in 0_u8..=MAX_API_RETRIES {
+            self.wait_token();
+            let mut resp = match self
+                .agent
+                .get(url)
+                .header("User-Agent", DEFAULT_USER_AGENT)
+                .call()
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if attempt < MAX_API_RETRIES && started.elapsed() < API_RETRY_BUDGET {
+                        std::thread::sleep(transient_backoff(attempt));
+                        continue;
+                    }
+                    let reason = transport_reason(&err);
+                    return Err(PluginError::new(
+                        codes::TRANSPORT,
+                        format!("SoundCloud web asset {reason}"),
+                        true,
+                    )
+                    .with_status(502));
+                }
+            };
+            let status = resp.status().as_u16();
+            if (status == 429 || is_transient_http_status(status))
+                && attempt < MAX_API_RETRIES
+                && started.elapsed() < API_RETRY_BUDGET
+            {
+                std::thread::sleep(transient_backoff(attempt));
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(PluginError::new(
+                    codes::ASSET_STATUS,
+                    format!("asset fetch returned HTTP {status}"),
+                    status >= 500 || status == 429,
+                )
+                .with_status(502));
+            }
+            match resp.body_mut().read_to_string() {
+                Ok(text) => return Ok(text),
+                Err(_) if attempt < MAX_API_RETRIES && started.elapsed() < API_RETRY_BUDGET => {
+                    std::thread::sleep(transient_backoff(attempt));
+                }
+                Err(_) => {
+                    return Err(PluginError::new(
+                        codes::BODY,
+                        "SoundCloud web asset body interrupted",
+                        true,
+                    )
+                    .with_status(502));
+                }
+            }
         }
-        resp.body_mut().read_to_string().map_err(|_| {
-            PluginError::new(codes::BODY, "web asset could not be read", true).with_status(502)
-        })
+        Err(PluginError::new(
+            codes::TRANSPORT,
+            "SoundCloud web asset request failed",
+            true,
+        )
+        .with_status(502))
+    }
+}
+
+pub(crate) const fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 408 | 500 | 502 | 503 | 504)
+}
+
+pub(crate) const fn transient_backoff(attempt: u8) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(150),
+        1 => Duration::from_millis(350),
+        _ => Duration::from_millis(750),
+    }
+}
+
+pub(crate) fn parse_retry_after(resp: &Response<Body>) -> Option<u64> {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// Fixed-text classification of `ureq::Error` safe for logs and `PluginError`
+/// messages (never exposes URLs, query parameters, or credentials).
+pub(crate) fn transport_reason(err: &ureq::Error) -> &'static str {
+    match err {
+        ureq::Error::Timeout(_) => "request timed out",
+        ureq::Error::HostNotFound => "DNS lookup failed",
+        ureq::Error::ConnectionFailed => "connection failed",
+        ureq::Error::Tls(_) => "TLS handshake failed",
+        ureq::Error::TooManyRedirects => "exceeded redirect limit",
+        ureq::Error::BodyStalled => "response body stalled",
+        ureq::Error::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::TimedOut => "socket timed out",
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof => "connection reset by peer",
+            std::io::ErrorKind::ConnectionRefused => "connection refused",
+            _ => "network I/O error",
+        },
+        _ => "transport error",
+    }
+}
+
+fn url_path_only(raw: &str) -> String {
+    Url::parse(raw).map_or_else(|_| "<invalid>".to_owned(), |u| u.path().to_owned())
+}
+
+fn log_api_retry(path: &str, attempt: u8, reason: &str, status: Option<u16>) {
+    if let Some(code) = status {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-soundcloud: level=warn event=api_retry path={path} attempt={attempt} status={code} reason={reason}"
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-soundcloud: level=warn event=api_retry path={path} attempt={attempt} reason={reason}"
+        );
+    }
+}
+
+fn log_api_failure(path: &str, attempts: u8, reason: &str, status: Option<u16>) {
+    if let Some(code) = status {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-soundcloud: level=error event=api_failed path={path} attempts={attempts} status={code} reason={reason}"
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "provider-soundcloud: level=error event=api_failed path={path} attempts={attempts} reason={reason}"
+        );
     }
 }
 
@@ -342,29 +647,46 @@ fn attach_client_id(raw_url: &str, client_id: &str) -> Result<String, PluginErro
     Ok(parsed.into())
 }
 
-fn decode_api_response<T: DeserializeOwned>(status: u16, body: &str) -> Result<T, PluginError> {
+fn decode_api_response<T: DeserializeOwned>(
+    status: u16,
+    retry_after: Option<u64>,
+    body: &str,
+) -> Result<T, PluginError> {
     match status {
         200..=299 => serde_json::from_str(body).map_err(|_| {
             PluginError::new(
                 codes::DECODE,
-                "upstream response was not the expected JSON",
+                "SoundCloud API response was not valid JSON",
                 false,
             )
             .with_status(502)
         }),
-        401 => Err(
-            PluginError::new(codes::UNAUTHORIZED, "upstream rejected token", false)
-                .with_status(401),
-        ),
+        400 => Err(PluginError::invalid_request(
+            "SoundCloud API rejected the request",
+        )),
+        401 => Err(PluginError::new(
+            codes::UNAUTHORIZED,
+            "SoundCloud rejected the OAuth token",
+            false,
+        )
+        .with_status(401)),
         403 => Err(
-            PluginError::new(codes::FORBIDDEN, "upstream denied access", false).with_status(403),
+            PluginError::new(codes::FORBIDDEN, "SoundCloud denied access", false).with_status(403),
         ),
-        404 => Err(PluginError::not_found("upstream resource was not found")),
-        429 => Err(PluginError::new(codes::RATE_LIMITED, "rate limited", true).with_status(429)),
+        404 => Err(PluginError::not_found("SoundCloud resource was not found")),
+        429 => Err(PluginError::new(
+            codes::RATE_LIMITED,
+            match retry_after {
+                Some(secs) => format!("SoundCloud rate limited requests; retry after {secs}s"),
+                None => "SoundCloud rate limited requests".to_owned(),
+            },
+            true,
+        )
+        .with_status(429)),
         other => Err(PluginError::new(
             codes::HTTP,
-            format!("upstream API returned HTTP {other}"),
-            other >= 500,
+            format!("SoundCloud API returned HTTP {other}"),
+            other >= 500 || other == 408,
         )
         .with_status(502)),
     }
@@ -429,10 +751,15 @@ pub(crate) fn scan_js_for_client_id(js: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead as _, BufReader, Read as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn offline_client() -> ScHttpClient {
         ScHttpClient {
             agent: Agent::config_builder().build().into(),
+            media: Agent::config_builder().build().into(),
             api_base: "https://api-v2.soundcloud.com".to_owned(),
             web_base: "https://soundcloud.com".to_owned(),
             art_base: DEFAULT_ART_BASE.to_owned(),
@@ -459,6 +786,24 @@ mod tests {
                 Some(codes::FOREIGN_URL.to_owned()),
                 "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn media_url_allowlist_permits_only_soundcloud_cdn_in_prod() {
+        let client = offline_client();
+        assert!(client.is_allowed_media_url(
+            "https://playback.media-streaming.soundcloud.cloud/abc/data000.m4s?Signature=x"
+        ));
+        assert!(client.is_allowed_media_url("https://cf-hls-media.sndcdn.com/media/a.mp3"));
+        for bad in [
+            "http://cf-hls-media.sndcdn.com/media/a.mp3",
+            "https://evil.example/a.m4s",
+            "https://sndcdn.com.evil.example/a.m4s",
+            "https://cf-hls-media.sndcdn.com:8443/a.m4s",
+            "https://user:pass@cf-hls-media.sndcdn.com/a.m4s",
+        ] {
+            assert!(!client.is_allowed_media_url(bad), "{bad}");
         }
     }
 
@@ -491,5 +836,127 @@ mod tests {
         } else {
             assert_eq!(got, [DEFAULT_API_BASE, DEFAULT_WEB_BASE, DEFAULT_ART_BASE]);
         }
+    }
+
+    #[test]
+    fn transient_503_and_reset_recover_while_404_is_not_retried() -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4).flatten() {
+                let mut s = stream;
+                let Ok(clone) = s.try_clone() else { continue };
+                let mut r = BufReader::new(clone);
+                let mut req_line = String::new();
+                if r.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut line = String::new();
+                while r.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                if req_line.contains("/missing") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                    continue;
+                }
+                match n {
+                    0 => {
+                        // Drop immediately to simulate TCP reset / early EOF.
+                    }
+                    1 => {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    }
+                    _ => {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{\"ok\":42}",
+                        );
+                    }
+                }
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let client = ScHttpClient::build(
+            [base.clone(), base.clone(), DEFAULT_ART_BASE.to_owned()],
+            Some("mock-cid".to_owned()),
+            None,
+            Duration::from_secs(5),
+        )?;
+        let val: serde_json::Value = client
+            .get_api_json("/flaky", &[], None)
+            .map_err(|e| format!("flaky failed: {e}"))?;
+        assert_eq!(val.get("ok").and_then(serde_json::Value::as_u64), Some(42));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        // 404 must fail immediately without retrying.
+        let before = hits.load(Ordering::SeqCst);
+        let err = client
+            .get_api_json::<serde_json::Value>("/missing", &[], None)
+            .err()
+            .ok_or_else(|| "expected 404".to_owned())?;
+        assert_eq!(
+            (err.code.as_str(), err.status, err.retryable),
+            ("not_found", 404, false)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), before + 1);
+        Ok(())
+    }
+
+    fn trickle(mut stream: TcpStream) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut line = String::new();
+        while reader.read_line(&mut line)? > 2 {
+            line.clear();
+        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\n")?;
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(250));
+            stream.write_all(b"abcd")?;
+            stream.flush()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn media_body_outlives_api_timeout() -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2).flatten() {
+                let _ = trickle(stream);
+            }
+        });
+        let base = format!("http://{addr}");
+        let client = ScHttpClient::build(
+            [base.clone(), base.clone(), DEFAULT_ART_BASE.to_owned()],
+            Some("mock-cid".to_owned()),
+            None,
+            Duration::from_secs(1),
+        )?;
+        let url = format!("{base}/media");
+        // Media agent completes a 2.5s trickle despite the 1s API global timeout.
+        let resp = client.media.get(&url).call().map_err(|e| e.to_string())?;
+        let mut body = Vec::new();
+        resp.into_body()
+            .into_reader()
+            .read_to_end(&mut body)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(body.len(), 40);
+
+        // API agent keeps its 1s global timeout and fails on the same trickle.
+        let api_res = client
+            .agent
+            .get(&url)
+            .call()
+            .and_then(|r| r.into_body().read_to_vec());
+        assert!(api_res.is_err(), "API agent must keep its global timeout");
+        Ok(())
     }
 }

@@ -86,18 +86,7 @@ pub(crate) fn track_to_wire(track: &ScTrack, art_base: &str, scope: &str) -> Val
     } else {
         full_duration_ms
     };
-    let playable = |p: &str| {
-        track
-            .media
-            .transcodings
-            .iter()
-            .any(|t| !t.snipped && t.format.protocol == p)
-    };
-    let delivery = if playable("hls") || !playable("progressive") {
-        "timed"
-    } else {
-        "bytes"
-    };
+    let delivery = crate::locate::preferred_delivery(&track.media.transcodings);
     let publisher = track.publisher_metadata.as_ref();
     let text = |f: fn(&crate::model::ScPublisherMeta) -> Option<&String>| {
         publisher

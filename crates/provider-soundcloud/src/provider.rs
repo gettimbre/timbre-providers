@@ -7,13 +7,14 @@ use crate::codes;
 use crate::discovery::{album, related, set_tracks};
 use crate::fetch::handle_fetch;
 use crate::likes::{AccountList, LikesCursors, likes_page};
-use crate::locate::handle_locate;
 use crate::model::{
     CollectionKey, ScCollectionResp, ScPlaylist, ScTrack, ScUser, parse_collection_key,
     resolve_art_url,
 };
 use crate::search::search;
+use crate::stream::ScStreamer;
 use crate::wire::{PRIVATE, likes_collection_wire, playlist_to_wire};
+use std::sync::Arc;
 
 fn require(token: Option<&str>, what: &str) -> Result<String, PluginError> {
     token.map(str::to_owned).ok_or_else(|| {
@@ -32,14 +33,17 @@ use timbre_provider_sdk::{
 };
 
 pub(crate) struct SoundCloudProvider {
-    client: ScHttpClient,
+    client: Arc<ScHttpClient>,
+    streamer: ScStreamer,
     likes: LikesCursors,
 }
 
 impl SoundCloudProvider {
     pub(crate) fn from_env() -> Result<Self, String> {
+        let client = Arc::new(ScHttpClient::from_env()?);
         Ok(Self {
-            client: ScHttpClient::from_env()?,
+            streamer: ScStreamer::new(Arc::clone(&client)),
+            client,
             likes: LikesCursors::default(),
         })
     }
@@ -226,6 +230,7 @@ impl ProviderHandler for SoundCloudProvider {
                 Capability::Fetch,
                 Capability::Collections,
                 Capability::Locate,
+                Capability::Timed,
                 Capability::Album,
                 Capability::Artist,
                 Capability::Related,
@@ -246,6 +251,7 @@ impl ProviderHandler for SoundCloudProvider {
             .as_ref()
             .map(|a| a.credential.as_str())
             .filter(|s| !s.is_empty());
+        let account_id = req.account.as_ref().map_or("", |a| a.id.as_str());
         match req.op.as_str() {
             "search" => search(&self.client, &req.params, oauth).map(ResponseOutcome::json),
             "fetch" => handle_fetch(&self.client, &req.params, oauth),
@@ -254,7 +260,11 @@ impl ProviderHandler for SoundCloudProvider {
             "album" => album(&self.client, &req.params, oauth).map(ResponseOutcome::json),
             "artist" => artist(&self.client, &req.params, oauth).map(ResponseOutcome::json),
             "related" => related(&self.client, &req.params, oauth).map(ResponseOutcome::json),
-            "locate" => handle_locate(&self.client, &req.params, oauth).map(ResponseOutcome::json),
+            "locate" => self
+                .streamer
+                .locate(&req.params, account_id, oauth)
+                .map(ResponseOutcome::json),
+            "timed" => self.streamer.timed(&req.params, account_id, oauth),
             "account.begin_link" => Ok(ResponseOutcome::json(json!({
                 "kind": "token_prompt",
                 "instructions": "Paste your personal SoundCloud OAuth token (optional: public search and playback work without linking)."

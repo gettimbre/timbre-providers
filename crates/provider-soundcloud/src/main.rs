@@ -8,6 +8,7 @@ mod codes;
 mod discovery;
 mod expiry;
 mod fetch;
+mod hls;
 mod likes;
 mod locate;
 mod meta;
@@ -15,6 +16,7 @@ mod model;
 mod provider;
 mod search;
 mod setup;
+mod stream;
 mod wire;
 
 use provider::SoundCloudProvider;

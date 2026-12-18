@@ -4,6 +4,7 @@ pub(crate) const FOREIGN_URL: &str = "upstream.foreign_url";
 pub(crate) const AUTH_FAILED: &str = "upstream.auth_failed";
 pub(crate) const TRANSPORT: &str = "upstream.transport";
 pub(crate) const BODY: &str = "upstream.body";
+pub(crate) const SHORT_BODY: &str = "upstream.short_body";
 pub(crate) const RATE_LIMITED: &str = "upstream.rate_limited";
 pub(crate) const CLIENT_ID_UNAVAILABLE: &str = "upstream.client_id_unavailable";
 pub(crate) const ASSET_STATUS: &str = "upstream.asset_status";

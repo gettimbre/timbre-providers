@@ -174,9 +174,9 @@ fn bitrate_comes_from_the_preset() -> Result<(), String> {
     let server = MockScServer::start()?;
     let mut p = spawn_for(&server)?;
     let only96 = ok(p.rpc("locate", None, &json!({ "native": "t.112" }))?)?;
-    assert_eq!(only96.pointer("/hls/bitrate_kbps"), Some(&json!(96)));
-    assert_eq!(only96.pointer("/hls/format"), Some(&json!("aac_hls_96")));
-    assert_eq!(only96.pointer("/hls/variant"), Some(&json!("hls_aac_96")));
+    assert_eq!(only96.pointer("/timed/bitrate_kbps"), Some(&json!(96)));
+    assert_eq!(only96.pointer("/timed/format"), Some(&json!("aac_hls_96")));
+    assert_eq!(only96.pointer("/timed/variant"), Some(&json!("hls_aac_96")));
     let fetched = ok(p.rpc("fetch", None, &json!({ "refs": ["t.112", "t.101"] }))?)?;
     assert_eq!(
         fetched.pointer("/items/0/playable_formats"),
@@ -191,7 +191,7 @@ fn bitrate_comes_from_the_preset() -> Result<(), String> {
         Some(&json!(["mp3_prog_128", "mp3_hls_128", "aac_hls_160"]))
     );
     let best = ok(p.rpc("locate", None, &json!({ "native": "t.101" }))?)?;
-    assert_eq!(best.pointer("/hls/bitrate_kbps"), Some(&json!(160)));
+    assert_eq!(best.pointer("/timed/bitrate_kbps"), Some(&json!(160)));
     let he_aac = p.rpc(
         "locate",
         None,

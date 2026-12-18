@@ -175,10 +175,10 @@ pub(crate) fn route_tracks_batch(
         if let Ok(id) = raw.parse::<u64>()
             && id != 9999
         {
-            out.push(if id == 112 {
-                aac96_only_json(id, base)
-            } else {
-                track_json(id, &format!("Hydrated Track {id}"), base)
+            out.push(match id {
+                112 => aac96_only_json(id, base),
+                113 => crate::mock_server::mp3_both_track_json(id, base),
+                _ => track_json(id, &format!("Hydrated Track {id}"), base),
             });
         }
     }

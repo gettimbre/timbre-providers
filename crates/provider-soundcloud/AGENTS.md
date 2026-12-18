@@ -10,8 +10,12 @@ Public SoundCloud catalog without an account; an optional OAuth token opens
 - Origins: `next_href` cursors and `transcoding.url` come from upstream JSON
   and carry the OAuth header and `track_authorization`; `get_url_json`
   refuses anything off the API origin (`upstream.foreign_url`).
-- Delivery: HLS first (AAC-LC fMP4, MP3) as `Locator::Hls`, progressive
-  `Locator::Http` as fallback. Encrypted HLS is `unavailable.drm`; a 30 s
-  snippet is `unavailable.preview_only`.
+- Delivery: AAC-LC fMP4 HLS (160/96 kbps) is preferred first, then single-file
+  progressive MP3 (`Locator::Http`), then HLS MP3 as fallback. HLS streams are
+  served via plugin `timed` (`Capability::Timed`) with full per-segment
+  buffering, completeness and container-framing verification, per-segment
+  backoff retries, and mid-stream manifest refresh on expired CDN URLs.
+  Encrypted HLS is `unavailable.drm`; a 30 s snippet is
+  `unavailable.preview_only`.
 - `secret_token` and `track_authorization` are redacted in `Debug`
   (`model.rs`); keep that for any new field of the same kind.
