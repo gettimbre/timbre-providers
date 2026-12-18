@@ -343,6 +343,12 @@ fn dashboard_stations(req: &Req, stats: &MockStats) -> Reply {
     {
         return Reply::err(500, "internal-error");
     }
+    if stats
+        .forbid_dashboard
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Reply::err(403, "no-subscription");
+    }
     Reply::ok(&json!({
         "dashboardId": "dash-1",
         "stations": [

@@ -94,7 +94,8 @@ fn optional<T: DeserializeOwned + Default>(
 ) -> Result<T, PluginError> {
     match client.get_json(path, query, Some(token)) {
         Ok(v) => Ok(v),
-        Err(e) if e.code.starts_with("auth.") => Err(e),
+        // 403 can mean one closed shelf; only 401 says the login is gone.
+        Err(e) if e.status == 401 => Err(e),
         Err(_) => Ok(T::default()),
     }
 }

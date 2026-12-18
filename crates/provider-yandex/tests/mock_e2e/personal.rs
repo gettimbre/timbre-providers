@@ -285,6 +285,17 @@ fn mixes_lists_wave_generated_playlists_and_dashboard_stations() -> Result<(), S
         .collect();
     assert_eq!(partial_natives, ["st.user.onyourwave", "st.mood.calm"]);
 
+    server
+        .stats
+        .forbid_dashboard
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let closed = p.rpc("mixes", Some(&acct), &json!({})).and_then(ok)?;
+    assert_eq!(
+        closed.pointer("/mixes/0/item/native"),
+        Some(&json!("st.user.onyourwave"))
+    );
+    assert_eq!(closed.pointer("/mixes/1"), None);
+
     let anonymous = p.rpc("mixes", None, &json!({})).and_then(ok)?;
     assert_eq!(anonymous, json!({ "mixes": [] }));
     let forged = json!({ "action": "start", "station": { "native": "st.user.../x" } });
