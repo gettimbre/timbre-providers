@@ -154,7 +154,7 @@ fn typed_collections_page_each_kind() -> Result<(), String> {
         natives(&pls),
         ["pl.liked".to_owned(), format!("pl.{PL_PRIVATE}")]
     );
-    assert_eq!(pls.get("total"), Some(&json!(3)));
+    assert_eq!(pls.get("total"), Some(&json!(4)));
     assert_eq!(pls.get("has_more"), Some(&json!(true)));
     let liked = kind("liked_tracks", 1, 1)?;
     assert_eq!(natives(&liked), [format!("t.{T_TWO}")]);
@@ -245,5 +245,80 @@ fn library_write_hits_the_right_endpoints() -> Result<(), String> {
         &json!({ "action": "playlist_add", "playlist": target(format!("al.{AL}")), "tracks": [] }),
     )?;
     assert_eq!(code(bad), Some("invalid_request".into()));
+    Ok(())
+}
+
+#[test]
+fn mixes_station_related_and_spclient_playlist_fallback() -> Result<(), String> {
+    let server = MockSpotify::start()?;
+    let mut p = spawn(&server)?;
+    let acct = live();
+
+    let anon = ok(p.rpc("mixes", None, &json!({}))?)?;
+    assert_eq!(anon, json!({ "mixes": [] }));
+
+    let feed = ok(p.rpc("mixes", Some(&acct), &json!({}))?)?;
+    assert_eq!(feed.pointer("/mixes/0/mix"), Some(&json!("playlist")));
+    assert_eq!(
+        feed.pointer("/mixes/0/item/native"),
+        Some(&json!("pl.DailyMix00000000000001"))
+    );
+
+    // Web API returns 404 for DailyMix00000000000001; plugin falls back to AudioSource/spclient.
+    let pl_items = ok(p.rpc(
+        "collection_items",
+        Some(&acct),
+        &json!({ "native": "pl.DailyMix00000000000001", "limit": 5, "offset": 0 }),
+    )?)?;
+    assert_eq!(
+        natives(&pl_items),
+        [format!("t.{T_OK}"), format!("t.{T_TWO}")]
+    );
+
+    let started = ok(p.rpc("station", Some(&acct), &json!({ "action": "start" }))?)?;
+    assert_eq!(
+        natives(&started),
+        [format!("t.{T_OK}"), format!("t.{T_TWO}")]
+    );
+    let sess = started
+        .get("session")
+        .and_then(Value::as_str)
+        .ok_or("missing session")?;
+    let next = ok(p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "next", "session": sess }),
+    )?)?;
+    assert_eq!(natives(&next), [format!("t.{T_GEO}")]);
+
+    let artist_st = ok(p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "start", "seed": { "native": format!("ar.{AR}") } }),
+    )?)?;
+    assert_eq!(
+        natives(&artist_st),
+        [format!("t.{T_OK}"), format!("t.{T_TWO}")]
+    );
+
+    let rel = ok(p.rpc(
+        "related",
+        Some(&acct),
+        &json!({ "native": format!("t.{T_OK}") }),
+    )?)?;
+    assert_eq!(natives(&rel), [format!("t.{T_TWO}")]);
+
+    let forged_session = p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "next", "session": "sp|t|Track1|https://evil.example/x|" }),
+    )?;
+    assert_eq!(code(forged_session), Some("invalid_request".into()));
+    let forged_station = p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "start", "station": { "native": "st.invalid.x" } }),
+    )?;
+    assert_eq!(code(forged_station), Some("invalid_request".into()));
     Ok(())
 }

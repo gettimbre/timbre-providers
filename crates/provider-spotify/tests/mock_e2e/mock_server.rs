@@ -214,7 +214,19 @@ fn route(req: &Req, stats: &Stats, audio: &[u8]) -> Reply {
             page(&all, num("offset", 0), num("limit", 20))
         }
         "/me/playlists" => page(
-            &[playlist(PL_PRIVATE), playlist(PL_PUBLIC)],
+            &[
+                playlist(PL_PRIVATE),
+                playlist(PL_PUBLIC),
+                json!({
+                    "id": "DailyMix00000000000001",
+                    "name": "Daily Mix 1",
+                    "description": "Made for you",
+                    "public": false,
+                    "owner": { "id": "spotify", "display_name": "Spotify" },
+                    "tracks": { "total": 2 },
+                    "external_urls": { "spotify": "https://open.spotify.com/playlist/DailyMix00000000000001" }
+                }),
+            ],
             num("offset", 0),
             num("limit", 20),
         ),
@@ -357,6 +369,47 @@ fn route_token(req: &Req, stats: &Stats) -> Reply {
 }
 
 fn route_audio(req: &Req, id: &str, stats: &Stats, audio: &[u8]) -> Reply {
+    if id == "radio" {
+        let prev = req.query.get("prev").map_or("", String::as_str);
+        return if prev.is_empty() {
+            json_reply(
+                200,
+                &json!({
+                    "tracks": [
+                        { "uri": format!("spotify:track:{T_OK}") },
+                        { "uri": format!("spotify:track:{T_TWO}") }
+                    ],
+                    "next_page_url": "hm://radio-apollo/v3/stations/next?page=2"
+                }),
+            )
+        } else {
+            json_reply(
+                200,
+                &json!({
+                    "tracks": [{ "uri": format!("spotify:track:{T_GEO}") }]
+                }),
+            )
+        };
+    }
+    if id == "radio/next" {
+        return json_reply(
+            200,
+            &json!({
+                "tracks": [{ "uri": format!("spotify:track:{T_GEO}") }]
+            }),
+        );
+    }
+    if id.starts_with("radio/track/") {
+        return json_reply(
+            200,
+            &json!({
+                "mediaItems": [{ "uri": "spotify:playlist:DailyMix00000000000001" }]
+            }),
+        );
+    }
+    if id == "playlist/DailyMix00000000000001" {
+        return json_reply(200, &json!({ "track_ids": [T_OK, T_TWO] }));
+    }
     stats.audio_requests.fetch_add(1, Ordering::Relaxed);
     let code = match id {
         T_GEO => 451,

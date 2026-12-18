@@ -124,7 +124,11 @@ fn page_json(items: &[Value], total: Option<u64>, next: bool) -> Value {
     json!({ "items": items, "total": total, "has_more": next })
 }
 
-pub(crate) fn collection_items(api: &Authed<'_>, params: &Value) -> Result<Value, PluginError> {
+pub(crate) fn collection_items(
+    api: &Authed<'_>,
+    source: &dyn crate::audio::AudioSource,
+    params: &Value,
+) -> Result<Value, PluginError> {
     let raw = params
         .get("native")
         .or_else(|| params.get("collection"))
@@ -153,7 +157,27 @@ pub(crate) fn collection_items(api: &Authed<'_>, params: &Value) -> Result<Value
             let mut q = paging.to_vec();
             q.push(("additional_types", "track".to_owned()));
             let p: Paging<PlaylistEntry> = match api.get(&format!("/playlists/{id}/items"), &q) {
-                Err(e) if e.status == 404 => api.get(&format!("/playlists/{id}/tracks"), &q)?,
+                Err(e) if e.status == 404 => {
+                    match api.get(&format!("/playlists/{id}/tracks"), &q) {
+                        Err(e2) if e2.status == 404 => {
+                            let token = api.token(false)?;
+                            let all_ids = source.playlist_track_ids(&api.acct.id, &token, &id)?;
+                            let total = u64::try_from(all_ids.len()).unwrap_or(0);
+                            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                            let take = usize::try_from(limit).unwrap_or(0);
+                            let slice: Vec<String> =
+                                all_ids.into_iter().skip(start).take(take).collect();
+                            let items =
+                                crate::station::hydrate_tracks(api, source, &slice, PRIVATE)?;
+                            return Ok(page_json(
+                                &items,
+                                Some(total),
+                                offset.saturating_add(limit) < total,
+                            ));
+                        }
+                        other => other?,
+                    }
+                }
                 other => other?,
             };
             let items: Vec<Value> = p

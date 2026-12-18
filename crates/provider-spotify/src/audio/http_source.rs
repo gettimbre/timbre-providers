@@ -178,6 +178,114 @@ impl AudioSource for HttpSource {
         }
         Ok(name.to_owned())
     }
+
+    fn apollo_station(
+        &self,
+        _account_id: &str,
+        access_token: &str,
+        context_uri: &str,
+        count: usize,
+        prev_tracks: &[String],
+    ) -> Result<super::RadioBatch, PluginError> {
+        let mut url = url::Url::parse(&format!("{}/radio", self.base))
+            .map_err(|_| PluginError::internal("invalid audio base"))?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("uri", context_uri);
+            q.append_pair("count", &count.to_string());
+            if !prev_tracks.is_empty() {
+                q.append_pair("prev", &prev_tracks.join(","));
+            }
+        }
+        let val = self.get_json(url.as_str(), access_token)?;
+        Ok(super::parse_radio_batch(&val))
+    }
+
+    fn radio_next_page(
+        &self,
+        _account_id: &str,
+        access_token: &str,
+        next_page_uri: &str,
+    ) -> Result<super::RadioBatch, PluginError> {
+        if !super::is_safe_radio_next(next_page_uri) {
+            return Err(PluginError::invalid_request("invalid radio next_page_uri"));
+        }
+        let mut url = url::Url::parse(&format!("{}/radio/next", self.base))
+            .map_err(|_| PluginError::internal("invalid audio base"))?;
+        url.query_pairs_mut().append_pair("uri", next_page_uri);
+        let val = self.get_json(url.as_str(), access_token)?;
+        Ok(super::parse_radio_batch(&val))
+    }
+
+    fn radio_for_track(
+        &self,
+        _account_id: &str,
+        access_token: &str,
+        track_id: &str,
+    ) -> Result<Option<String>, PluginError> {
+        let val = self.get_json(
+            &format!("{}/radio/track/{track_id}", self.base),
+            access_token,
+        )?;
+        let id = val
+            .pointer("/mediaItems/0/uri")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|u| u.strip_prefix("spotify:playlist:"))
+            .map(str::to_owned);
+        Ok(id)
+    }
+
+    fn playlist_track_ids(
+        &self,
+        _account_id: &str,
+        access_token: &str,
+        playlist_id: &str,
+    ) -> Result<Vec<String>, PluginError> {
+        let val = self.get_json(
+            &format!("{}/playlist/{playlist_id}", self.base),
+            access_token,
+        )?;
+        let ids = val
+            .get("track_ids")
+            .and_then(serde_json::Value::as_array)
+            .map_or_else(Vec::new, |arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter_map(super::parse_track_uri)
+                    .collect()
+            });
+        Ok(ids)
+    }
+}
+
+impl HttpSource {
+    fn get_json(&self, url: &str, access_token: &str) -> Result<serde_json::Value, PluginError> {
+        let mut resp = self
+            .agent
+            .get(url)
+            .header("Authorization", &format!("Bearer {access_token}"))
+            .call()
+            .map_err(|e| {
+                codes::upstream(
+                    codes::UPSTREAM_TRANSPORT,
+                    "audio host did not answer",
+                    e,
+                    true,
+                )
+            })?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(status_to_error(status));
+        }
+        resp.body_mut().read_json().map_err(|e| {
+            codes::upstream(
+                codes::UPSTREAM_DECODE,
+                "audio host sent unreadable JSON",
+                e,
+                false,
+            )
+        })
+    }
 }
 
 impl AudioHandle for HttpHandle {

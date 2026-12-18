@@ -175,8 +175,11 @@ impl ProviderHandler for SpotifyProvider {
                 Capability::Read,
                 Capability::Album,
                 Capability::Artist,
+                Capability::Related,
+                Capability::Station,
                 Capability::TypedCollections,
                 Capability::LibraryWrite,
+                Capability::Mixes,
             ],
             fetch_hosts: vec![
                 "i.scdn.co".to_owned(),
@@ -197,6 +200,11 @@ impl ProviderHandler for SpotifyProvider {
         match req.op.as_str() {
             "account.begin_link" => return self.begin_link(p).map(ResponseOutcome::json),
             "account.complete_link" => return self.complete_link(p).map(ResponseOutcome::json),
+            "mixes" if req.account.as_ref().is_none_or(|a| a.credential.is_empty()) => {
+                return Ok(ResponseOutcome::json(
+                    timbre_provider_sdk::mixes::mixes_response(&[]),
+                ));
+            }
             "art.url" => {
                 let key = p.get("art_key").and_then(Value::as_str).unwrap_or_default();
                 let url =
@@ -206,7 +214,7 @@ impl ProviderHandler for SpotifyProvider {
                 ));
             }
             "search" | "fetch" | "collections" | "collection_items" | "locate" | "read"
-            | "album" | "artist" | "library.write" => {}
+            | "album" | "artist" | "related" | "station" | "mixes" | "library.write" => {}
             other => {
                 return Err(PluginError::invalid_request(format!(
                     "unknown op `{other}`"
@@ -233,8 +241,11 @@ impl ProviderHandler for SpotifyProvider {
             },
             "album" => album(&api, p),
             "artist" => artist(&api, p),
+            "related" => crate::station::related(&api, self.streamer.source.as_ref(), p),
+            "station" => crate::station::station(&api, self.streamer.source.as_ref(), p),
+            "mixes" => crate::mixes::mixes(&api),
             "library.write" => library_write(&api, p),
-            "collection_items" => collection_items(&api, p),
+            "collection_items" => collection_items(&api, self.streamer.source.as_ref(), p),
             "locate" => self.streamer.locate(&api, p),
             _ => return self.streamer.read(&api, p),
         };

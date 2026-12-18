@@ -215,6 +215,118 @@ impl AudioSource for LibrespotSource {
         keep(&mut self.sessions(), format!("sp-{user}"), session);
         Ok(user)
     }
+
+    fn apollo_station(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        context_uri: &str,
+        count: usize,
+        prev_tracks: &[String],
+    ) -> Result<super::RadioBatch, PluginError> {
+        let session = self.session(account_id, access_token)?;
+        let prev_ids: Vec<SpotifyId> = prev_tracks
+            .iter()
+            .filter_map(|id| SpotifyId::from_base62(id).ok())
+            .collect();
+        let ctx = context_uri.to_owned();
+        let bytes = self
+            .block_on("apollo station", async move {
+                session
+                    .spclient()
+                    .get_apollo_station("stations", &ctx, Some(count), prev_ids, true)
+                    .await
+            })?
+            .map_err(|e| fail("apollo station", &e))?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+            codes::upstream(
+                codes::UPSTREAM_DECODE,
+                "invalid apollo station JSON",
+                e,
+                false,
+            )
+        })?;
+        Ok(super::parse_radio_batch(&val))
+    }
+
+    fn radio_next_page(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        next_page_uri: &str,
+    ) -> Result<super::RadioBatch, PluginError> {
+        if !super::is_safe_radio_next(next_page_uri) {
+            return Err(PluginError::invalid_request("invalid radio next_page_uri"));
+        }
+        let session = self.session(account_id, access_token)?;
+        let uri = next_page_uri.to_owned();
+        let bytes = self
+            .block_on("radio next page", async move {
+                session.spclient().get_next_page(&uri).await
+            })?
+            .map_err(|e| fail("radio next page", &e))?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+            codes::upstream(codes::UPSTREAM_DECODE, "invalid radio page JSON", e, false)
+        })?;
+        Ok(super::parse_radio_batch(&val))
+    }
+
+    fn radio_for_track(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        track_id: &str,
+    ) -> Result<Option<String>, PluginError> {
+        let session = self.session(account_id, access_token)?;
+        let id = SpotifyId::from_base62(track_id)
+            .map_err(|_| PluginError::invalid_request("bad track id"))?;
+        let uri = SpotifyUri::Track { id };
+        let bytes = self
+            .block_on("radio for track", async move {
+                session.spclient().get_radio_for_track(&uri).await
+            })?
+            .map_err(|e| fail("radio for track", &e))?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+            codes::upstream(
+                codes::UPSTREAM_DECODE,
+                "invalid radio playlist JSON",
+                e,
+                false,
+            )
+        })?;
+        let playlist_id = val
+            .pointer("/mediaItems/0/uri")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|u| u.strip_prefix("spotify:playlist:"))
+            .map(str::to_owned);
+        Ok(playlist_id)
+    }
+
+    fn playlist_track_ids(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        playlist_id: &str,
+    ) -> Result<Vec<String>, PluginError> {
+        let session = self.session(account_id, access_token)?;
+        let id = SpotifyId::from_base62(playlist_id)
+            .map_err(|_| PluginError::invalid_request("bad playlist id"))?;
+        let uri = SpotifyUri::Playlist { user: None, id };
+        let playlist = self
+            .block_on(
+                "spclient playlist",
+                librespot_metadata::playlist::Playlist::get(&session, &uri),
+            )?
+            .map_err(|e| fail("spclient playlist", &e))?;
+        let ids = playlist
+            .tracks()
+            .filter_map(|t| match t {
+                SpotifyUri::Track { id } => id.to_base62().ok(),
+                _ => None,
+            })
+            .collect();
+        Ok(ids)
+    }
 }
 
 impl AudioHandle for LibrespotHandle {

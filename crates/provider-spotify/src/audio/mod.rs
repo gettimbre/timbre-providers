@@ -31,6 +31,55 @@ pub(crate) trait AudioHandle: Send + Sync {
     fn read_at(&self, pos: u64, buf: &mut [u8]) -> Result<usize, PluginError>;
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RadioBatch {
+    pub(crate) track_ids: Vec<String>,
+    pub(crate) next_page_uri: Option<String>,
+}
+
+pub(crate) fn is_safe_radio_next(uri: &str) -> bool {
+    (uri.starts_with("hm://radio-apollo/v3/") || uri.starts_with("/radio-apollo/v3/"))
+        && uri.len() <= 512
+        && !uri.contains("..")
+        && !uri.contains('|')
+        && !uri.contains('\\')
+        && uri.bytes().all(|b| b.is_ascii_graphic())
+}
+
+pub(crate) fn parse_track_uri(raw: &str) -> Option<String> {
+    let id = raw.strip_prefix("spotify:track:").unwrap_or(raw);
+    ((1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| id.to_owned())
+}
+
+pub(crate) fn parse_radio_batch(v: &serde_json::Value) -> RadioBatch {
+    let track_ids = v
+        .get("tracks")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(Vec::new, |arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    entry
+                        .get("uri")
+                        .or_else(|| entry.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| entry.as_str())
+                        .and_then(parse_track_uri)
+                })
+                .collect()
+        });
+    let next_page_uri = v
+        .get("next_page_url")
+        .or_else(|| v.get("next_page_uri"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|u| is_safe_radio_next(u))
+        .map(str::to_owned);
+    RadioBatch {
+        track_ids,
+        next_page_uri,
+    }
+}
+
 pub(crate) trait AudioSource: Send + Sync {
     fn open(
         &self,
@@ -49,6 +98,36 @@ pub(crate) trait AudioSource: Send + Sync {
         access_token: &str,
         track_id: &str,
     ) -> Result<crate::model::Track, PluginError>;
+
+    fn apollo_station(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        context_uri: &str,
+        count: usize,
+        prev_tracks: &[String],
+    ) -> Result<RadioBatch, PluginError>;
+
+    fn radio_next_page(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        next_page_uri: &str,
+    ) -> Result<RadioBatch, PluginError>;
+
+    fn radio_for_track(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        track_id: &str,
+    ) -> Result<Option<String>, PluginError>;
+
+    fn playlist_track_ids(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        playlist_id: &str,
+    ) -> Result<Vec<String>, PluginError>;
 }
 
 pub(crate) struct SlicedReader {

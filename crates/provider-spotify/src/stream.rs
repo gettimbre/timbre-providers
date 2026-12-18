@@ -334,6 +334,40 @@ mod tests {
         fn track_meta(&self, _: &str, _: &str, _: &str) -> Result<Track, PluginError> {
             Err(PluginError::internal("unused"))
         }
+        fn apollo_station(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: usize,
+            _: &[String],
+        ) -> Result<crate::audio::RadioBatch, PluginError> {
+            Err(PluginError::internal("unused"))
+        }
+        fn radio_next_page(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<crate::audio::RadioBatch, PluginError> {
+            Err(PluginError::internal("unused"))
+        }
+        fn radio_for_track(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<String>, PluginError> {
+            Err(PluginError::internal("unused"))
+        }
+        fn playlist_track_ids(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<String>, PluginError> {
+            Err(PluginError::internal("unused"))
+        }
     }
 
     struct NoSink;

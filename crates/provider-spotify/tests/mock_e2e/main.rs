@@ -308,12 +308,13 @@ fn library_collections_are_private_and_honestly_paged() -> Result<(), String> {
         "pl.liked".to_owned(),
         format!("pl.{PL_PRIVATE}"),
         format!("pl.{PL_PUBLIC}"),
+        "pl.DailyMix00000000000001".to_owned(),
         format!("al.{AL}"),
         format!("ar.{AR}"),
         format!("ar.{AR2}"),
     ];
     assert_eq!(natives(&all), expected);
-    assert_eq!(all.get("total").and_then(Value::as_u64), Some(6));
+    assert_eq!(all.get("total").and_then(Value::as_u64), Some(7));
     let scopes: Vec<&str> = all
         .get("items")
         .and_then(Value::as_array)
