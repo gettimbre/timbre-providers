@@ -321,6 +321,12 @@ fn landing_mixes(req: &Req, stats: &MockStats) -> Reply {
     {
         return Reply::err(500, "internal-error");
     }
+    if stats
+        .forbid_landing
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Reply::err(403, "no-subscription");
+    }
     Reply::ok(&json!({
         "blocks": [{
             "type": "personal-playlists",

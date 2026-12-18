@@ -94,9 +94,10 @@ fn optional<T: DeserializeOwned + Default>(
 ) -> Result<T, PluginError> {
     match client.get_json(path, query, Some(token)) {
         Ok(v) => Ok(v),
-        // 403 can mean one closed shelf; only 401 says the login is gone.
-        Err(e) if e.status == 401 => Err(e),
-        Err(_) => Ok(T::default()),
+        // The account has no such shelf. After any other error the feed would
+        // be incomplete, and an `ok` feed replaces the client's stored one.
+        Err(e) if matches!(e.status, 403 | 404) => Ok(T::default()),
+        Err(e) => Err(e),
     }
 }
 

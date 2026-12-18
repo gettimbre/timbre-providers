@@ -36,6 +36,7 @@ pub(crate) struct MockStats {
     pub(crate) fail_landing: AtomicBool,
     pub(crate) fail_dashboard: AtomicBool,
     pub(crate) forbid_dashboard: AtomicBool,
+    pub(crate) forbid_landing: AtomicBool,
     pub(crate) empty_feedback_reply: AtomicBool,
     pub(crate) use_rotor_session: AtomicBool,
     pub(crate) hits: Mutex<Vec<Hit>>,

@@ -38,18 +38,14 @@ pub(crate) fn mixes(api: &Authed<'_>) -> Result<Value, PluginError> {
     let mut out = Vec::new();
     for page_idx in 0..MAX_PAGES {
         let offset = (page_idx as u64) * PAGE_LIMIT;
-        let page: Paging<Playlist> = match api.get(
+        // An incomplete `ok` feed would replace the client's stored one.
+        let page: Paging<Playlist> = api.get(
             "/me/playlists",
             &[
                 ("limit", PAGE_LIMIT.to_string()),
                 ("offset", offset.to_string()),
             ],
-        ) {
-            Ok(p) => p,
-            // An empty `ok` feed would replace the client's stored one.
-            Err(e) if page_idx == 0 || e.code.starts_with("auth.") => return Err(e),
-            Err(_) => break,
-        };
+        )?;
         let has_more = page.next.is_some();
         for pl in page.items {
             if out.len() >= MAX_MIXES {

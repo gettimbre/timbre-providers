@@ -271,31 +271,6 @@ fn mixes_lists_wave_generated_playlists_and_dashboard_stations() -> Result<(), S
         .and_then(ok)?;
     assert_eq!(natives(&artist_start), ["t.103", "t.102"]);
 
-    server
-        .stats
-        .fail_landing
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let partial = p.rpc("mixes", Some(&acct), &json!({})).and_then(ok)?;
-    let partial_natives: Vec<&str> = partial
-        .get("mixes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m.pointer("/item/native").and_then(Value::as_str))
-        .collect();
-    assert_eq!(partial_natives, ["st.user.onyourwave", "st.mood.calm"]);
-
-    server
-        .stats
-        .forbid_dashboard
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let closed = p.rpc("mixes", Some(&acct), &json!({})).and_then(ok)?;
-    assert_eq!(
-        closed.pointer("/mixes/0/item/native"),
-        Some(&json!("st.user.onyourwave"))
-    );
-    assert_eq!(closed.pointer("/mixes/1"), None);
-
     let anonymous = p.rpc("mixes", None, &json!({})).and_then(ok)?;
     assert_eq!(anonymous, json!({ "mixes": [] }));
     let forged = json!({ "action": "start", "station": { "native": "st.user.../x" } });
@@ -450,5 +425,40 @@ fn library_write_sends_yandex_bodies() -> Result<(), String> {
     )?;
     let e = r.err().ok_or("expected 401")?;
     assert_eq!(e.get("status").and_then(Value::as_u64), Some(401));
+    Ok(())
+}
+
+#[test]
+fn mixes_survive_closed_shelves_and_fail_on_broken_ones() -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let server = MockYmServer::start()?;
+    let mut p = spawn_with(&server, Some(TEST_SIGN_KEY))?;
+    let acct = account();
+    server.stats.fail_landing.store(true, Ordering::Relaxed);
+    let broken = p.rpc("mixes", Some(&acct), &json!({})).and_then(ok);
+    assert!(
+        broken.is_err(),
+        "an incomplete feed must not pass for the whole one"
+    );
+    server.stats.fail_landing.store(false, Ordering::Relaxed);
+
+    server.stats.forbid_landing.store(true, Ordering::Relaxed);
+    let partial = p.rpc("mixes", Some(&acct), &json!({})).and_then(ok)?;
+    let partial_natives: Vec<&str> = partial
+        .get("mixes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.pointer("/item/native").and_then(Value::as_str))
+        .collect();
+    assert_eq!(partial_natives, ["st.user.onyourwave", "st.mood.calm"]);
+
+    server.stats.forbid_dashboard.store(true, Ordering::Relaxed);
+    let closed = p.rpc("mixes", Some(&acct), &json!({})).and_then(ok)?;
+    assert_eq!(
+        closed.pointer("/mixes/0/item/native"),
+        Some(&json!("st.user.onyourwave"))
+    );
+    assert_eq!(closed.pointer("/mixes/1"), None);
     Ok(())
 }

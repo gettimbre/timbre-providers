@@ -264,6 +264,13 @@ fn mixes_station_related_and_spclient_playlist_fallback() -> Result<(), String> 
         Some(&json!("pl.DailyMix00000000000001"))
     );
 
+    server.stats.playlists_cut.store(true, Ordering::Relaxed);
+    assert!(
+        p.rpc("mixes", Some(&acct), &json!({}))?.is_err(),
+        "an incomplete scan must not pass for the whole feed"
+    );
+    server.stats.playlists_cut.store(false, Ordering::Relaxed);
+
     server
         .stats
         .playlists_forbidden

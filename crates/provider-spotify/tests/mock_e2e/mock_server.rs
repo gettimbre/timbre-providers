@@ -38,6 +38,8 @@ pub(crate) struct Stats {
     pub(crate) search_auth: Mutex<Vec<String>>,
     pub(crate) large_library: AtomicBool,
     pub(crate) playlists_forbidden: AtomicBool,
+    /// `/me/playlists` announces a second page that answers 404.
+    pub(crate) playlists_cut: AtomicBool,
 }
 
 pub(crate) struct Req {
@@ -234,6 +236,9 @@ fn route(req: &Req, stats: &Stats, audio: &[u8]) -> Reply {
                 .collect();
             page(&all, num("offset", 0), num("limit", 20))
         }
+        "/me/playlists" if stats.playlists_cut.load(Ordering::Relaxed) => {
+            cut_playlists(num("offset", 0))
+        }
         "/me/playlists" => page(
             &[
                 playlist(PL_PRIVATE),
@@ -275,6 +280,14 @@ fn route(req: &Req, stats: &Stats, audio: &[u8]) -> Reply {
 fn page(all: &[Value], offset: usize, limit: usize) -> Reply {
     let items: Vec<Value> = all.iter().skip(offset).take(limit).cloned().collect();
     json_reply(200, &paging(&items, all.len(), offset + limit < all.len()))
+}
+
+fn cut_playlists(offset: usize) -> Reply {
+    if offset > 0 {
+        let body = json!({ "error": { "status": 404, "message": "Not found" } });
+        return json_reply(404, &body);
+    }
+    json_reply(200, &paging(&[playlist(PL_PUBLIC)], 60, true))
 }
 
 fn route_entity(p: &str, offset: usize, limit: usize, stats: &Stats) -> Reply {
