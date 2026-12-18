@@ -9,6 +9,12 @@ use timbre_provider_sdk::PluginError;
 const MAX_SEGMENTS: u64 = 4_000;
 const MAX_MANIFEST_B64_BYTES: usize = 2 * 1024 * 1024;
 const MAX_NUMBER_WIDTH: usize = 32;
+/// Signed segment URLs stay around 1 KiB.
+const MAX_URL_BYTES: usize = 8 * 1024;
+const MAX_REP_ID_BYTES: usize = 256;
+/// One manifest repeats its template for every segment, so a small document
+/// can ask for gigabytes of URLs.
+const MAX_URLS_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Media {
@@ -176,7 +182,7 @@ pub(crate) fn iso_duration_ms(raw: &str) -> Option<u64> {
 }
 
 fn fill(template: &str, number: u64, rep: &str) -> String {
-    let mut out = template.replace("$RepresentationID$", rep);
+    let mut out = template.to_owned();
     while let Some(i) = out.find("$Number") {
         let Some(len) = out.get(i + 1..).and_then(|r| r.find('$')) else {
             break;
@@ -189,7 +195,8 @@ fn fill(template: &str, number: u64, rep: &str) -> String {
             .map_or(0, |w| w.min(MAX_NUMBER_WIDTH));
         out.replace_range(i..i + len + 2, &format!("{number:0width$}"));
     }
-    out
+    // Last, so that an id is never read as a template itself.
+    out.replace("$RepresentationID$", rep)
 }
 
 fn resolve(base: Option<&str>, rel: &str) -> Result<String, PluginError> {
@@ -201,6 +208,26 @@ fn resolve(base: Option<&str>, rel: &str) -> Result<String, PluginError> {
         .and_then(|b| b.join(rel))
         .map(String::from)
         .map_err(|_| bad("bad DASH URL"))
+}
+
+/// Segment URLs of one manifest, bounded one by one and in total.
+struct SegmentUrls<'a> {
+    base: Option<&'a str>,
+    rep_id: &'a str,
+    urls: Vec<String>,
+    bytes: usize,
+}
+
+impl SegmentUrls<'_> {
+    fn push(&mut self, template: &str, number: u64) -> Result<(), PluginError> {
+        let url = resolve(self.base, &fill(template, number, self.rep_id))?;
+        self.bytes = self.bytes.saturating_add(url.len());
+        if url.len() > MAX_URL_BYTES || self.bytes > MAX_URLS_BYTES {
+            return Err(bad("DASH segment URLs are too long"));
+        }
+        self.urls.push(url);
+        Ok(())
+    }
 }
 
 fn segment_count(xml: &str, tmpl: &str, duration_ms: Option<u64>) -> Option<u64> {
@@ -257,17 +284,28 @@ fn dash(xml: &str) -> Result<Manifest, PluginError> {
                 .filter(|n| *n <= MAX_SEGMENTS)
                 .ok_or_else(|| bad("DASH manifest without a usable segment list"))?;
             let media = attr(tmpl, "media").ok_or_else(|| bad("SegmentTemplate without media"))?;
-            let mut urls = Vec::new();
-            if let Some(init) = attr(tmpl, "initialization") {
-                urls.push(resolve(base.as_deref(), &fill(&init, start, &rep_id))?);
+            let init = attr(tmpl, "initialization");
+            if rep_id.len() > MAX_REP_ID_BYTES
+                || media.len().max(init.as_ref().map_or(0, String::len)) > MAX_URL_BYTES
+            {
+                return Err(bad("DASH segment template is too long"));
+            }
+            let mut segments = SegmentUrls {
+                base: base.as_deref(),
+                rep_id: &rep_id,
+                urls: Vec::new(),
+                bytes: 0,
+            };
+            if let Some(init) = init {
+                segments.push(&init, start)?;
             }
             let end = start
                 .checked_add(count)
                 .ok_or_else(|| bad("DASH segment range overflow"))?;
             for n in start..end {
-                urls.push(resolve(base.as_deref(), &fill(&media, n, &rep_id))?);
+                segments.push(&media, n)?;
             }
-            Media::Segmented(urls)
+            Media::Segmented(segments.urls)
         }
         None => Media::Single(
             base.filter(|b| b.starts_with("https://") || b.starts_with("http://"))
@@ -334,6 +372,24 @@ mod tests {
             Some("unavailable.drm".into())
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_small_manifest_cannot_expand_into_gigabytes_of_urls() {
+        let mpd = |id: &str, pad: usize, repeat: u32| {
+            let pad = "a".repeat(pad);
+            format!(
+                r#"<MPD><Representation id="{id}" codecs="flac"><SegmentTemplate media="https://m.invalid/{pad}/$RepresentationID$/$Number$.mp4"><SegmentTimeline><S d="1" r="{repeat}"/></SegmentTimeline></SegmentTemplate></Representation></MPD>"#
+            )
+        };
+        assert!(dash(&mpd("a", 1_024, 3_000)).is_ok());
+        assert!(dash(&mpd("a", 500 * 1024, 0)).is_err(), "one long URL");
+        assert!(dash(&mpd("a", 7 * 1024, 3_000)).is_err(), "too much in all");
+        assert!(dash(&mpd(&"i".repeat(1_024), 0, 0)).is_err());
+        assert_eq!(
+            fill("$RepresentationID$/$Number$", 7, "$Number$"),
+            "$Number$/7"
+        );
     }
 
     #[test]
