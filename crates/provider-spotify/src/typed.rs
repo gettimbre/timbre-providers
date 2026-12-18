@@ -48,6 +48,7 @@ impl FollowCursors {
 struct Window {
     items: Vec<Value>,
     total: u64,
+    has_more: bool,
 }
 
 /// `[offset, offset+limit)` of an offset-paged list, in pages of 50.
@@ -61,6 +62,7 @@ fn offset_window<T: DeserializeOwned>(
     let mut items = Vec::new();
     let mut at = offset;
     let mut total = 0;
+    let mut has_more = false;
     for _ in 0..MAX_PAGES {
         let want = (offset + limit - at).min(PAGE);
         let p: Paging<T> = api.get(
@@ -71,14 +73,20 @@ fn offset_window<T: DeserializeOwned>(
                 ("market", "from_token".to_owned()),
             ],
         )?;
-        total = p.total.unwrap_or(at + p.items.len() as u64);
-        at += p.items.len() as u64;
+        let raw_len = p.items.len() as u64;
+        total = p.total.unwrap_or(at + raw_len);
+        at += raw_len;
         items.extend(p.items.iter().filter_map(map));
-        if p.items.is_empty() || p.next.is_none() || at >= offset + limit {
+        has_more = p.next.is_some() && raw_len > 0;
+        if !has_more || at >= offset + limit {
             break;
         }
     }
-    Ok(Window { items, total })
+    Ok(Window {
+        items,
+        total,
+        has_more,
+    })
 }
 
 fn followed(
@@ -91,6 +99,7 @@ fn followed(
     let (mut pos, mut after) = cursors.nearest(account, offset);
     let mut items = Vec::new();
     let mut total = 0;
+    let mut has_more = false;
     for _ in 0..MAX_PAGES {
         let mut q = vec![("type", "artist".to_owned()), ("limit", PAGE.to_string())];
         if let Some(a) = after.take() {
@@ -99,23 +108,30 @@ fn followed(
         let page: FollowedArtists = api.get("/me/following", &q)?;
         let page = page.artists;
         total = page.total.unwrap_or(total);
-        for artist in &page.items {
-            if pos >= offset && (items.len() as u64) < limit {
+        let mut leftover = false;
+        for (i, artist) in page.items.iter().enumerate() {
+            if pos >= offset {
+                if (items.len() as u64) >= limit {
+                    leftover = i < page.items.len();
+                    break;
+                }
                 items.extend(artist_to_wire(artist, PRIVATE));
             }
             pos += 1;
         }
         after = page.cursors.and_then(|c| c.after);
-        if let Some(c) = after.as_deref() {
+        if !leftover && let Some(c) = after.as_deref() {
             cursors.remember(account, pos, c);
         }
-        if items.len() as u64 >= limit || after.is_none() || page.items.is_empty() {
+        has_more = leftover || (after.is_some() && !page.items.is_empty());
+        if items.len() as u64 >= limit || !has_more {
             break;
         }
     }
     Ok(Window {
         items,
         total: total.max(pos),
+        has_more,
     })
 }
 
@@ -127,19 +143,25 @@ fn playlists(api: &Authed<'_>, offset: u64, limit: u64) -> Result<Window, Plugin
     }
     let (skip, want) = (offset.saturating_sub(1), limit - items.len() as u64);
     let mut total = 1;
-    if want > 0 {
+    let has_more = if want > 0 {
         let w = offset_window(api, "/me/playlists", skip, want, &|p| {
             playlist_to_wire(p, PRIVATE)
         })?;
         items.extend(w.items);
         total += w.total;
+        w.has_more
     } else {
         let w = offset_window(api, "/me/playlists", 0, 1, &|p| {
             playlist_to_wire(p, PRIVATE)
         })?;
         total += w.total;
-    }
-    Ok(Window { items, total })
+        w.total > 0
+    };
+    Ok(Window {
+        items,
+        total,
+        has_more,
+    })
 }
 
 pub(crate) fn collections(
@@ -164,6 +186,5 @@ pub(crate) fn collections(
             )));
         }
     };
-    let served = offset + w.items.len() as u64;
-    Ok(json!({ "items": w.items, "total": w.total, "has_more": served < w.total }))
+    Ok(json!({ "items": w.items, "total": w.total, "has_more": w.has_more }))
 }

@@ -142,3 +142,44 @@ fn likes_follow_next_href_cursors() -> Result<(), String> {
     assert_eq!(natives(&page(&mut cold, 3, 2)?), ["t.204", "t.205"]);
     Ok(())
 }
+
+#[test]
+fn limit_200_playlists_pages_include_likes_without_off_by_one() -> Result<(), String> {
+    let server = MockScServer::start()?;
+    server
+        .stats
+        .large_library
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut p = spawn_for(&server)?;
+    let acct = demo_account();
+
+    let mut seen = Vec::new();
+    let mut offset = 0_u64;
+    let mut pages = 0_u32;
+    loop {
+        let resp = p
+            .rpc(
+                "collections",
+                Some(&acct),
+                &json!({ "collection_kind": "playlists", "limit": 200, "offset": offset }),
+            )?
+            .map_err(|e| format!("collections: {e}"))?;
+        let batch = natives(&resp);
+        let more = resp
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .ok_or("missing has_more")?;
+        seen.extend(batch.iter().cloned());
+        offset += batch.len() as u64;
+        pages += 1;
+        if !more {
+            break;
+        }
+        assert!(pages < 10, "pagination did not terminate");
+    }
+    assert_eq!(pages, 3);
+    let mut expected = vec!["pl.likes".to_owned()];
+    expected.extend((0..450_usize).map(|i| format!("pl.{}", 1000 + i)));
+    assert_eq!(seen, expected);
+    Ok(())
+}

@@ -217,3 +217,38 @@ fn linked_library_lists_playlists_songs_albums_artists_and_collection_items() ->
     );
     Ok(())
 }
+
+#[test]
+fn limit_200_pages_complete_library_without_gaps_or_repeats() -> Result<(), String> {
+    let server = MockApple::start()?;
+    server.stats.large_library.store(true, Ordering::Relaxed);
+    let mut p = spawn(&server, Some(DEV_JWT_V1), Some("us"))?;
+    let acct = account(GOOD_USER_TOKEN);
+
+    let mut seen = Vec::new();
+    let mut offset = 0_u64;
+    let mut pages = 0_u32;
+    loop {
+        let resp = ok(p.rpc(
+            "collections",
+            Some(&acct),
+            &json!({ "collection_kind": "liked_tracks", "limit": 200, "offset": offset }),
+        )?)?;
+        let batch = natives(&resp);
+        let more = resp
+            .get("has_more")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or("missing has_more")?;
+        seen.extend(batch.iter().cloned());
+        offset += batch.len() as u64;
+        pages += 1;
+        if !more {
+            break;
+        }
+        assert!(pages < 10, "pagination did not terminate");
+    }
+    assert_eq!(pages, 3);
+    let expected: Vec<String> = (0..450_usize).map(|i| format!("lt.i.song{i}")).collect();
+    assert_eq!(seen, expected);
+    Ok(())
+}

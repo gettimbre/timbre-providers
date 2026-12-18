@@ -75,12 +75,12 @@ impl SoundCloudProvider {
             .get("limit")
             .and_then(Value::as_u64)
             .unwrap_or(25)
-            .clamp(1, 50);
+            .clamp(1, 200);
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
         if let Some(list) = list {
             let (offset, limit) = (
                 usize::try_from(offset).unwrap_or(usize::MAX),
-                usize::try_from(limit).unwrap_or(50),
+                usize::try_from(limit).unwrap_or(200),
             );
             return likes_page(
                 &self.client,
@@ -93,26 +93,53 @@ impl SoundCloudProvider {
             .map(ResponseOutcome::json);
         }
 
-        let resp: ScCollectionResp<ScPlaylist> = self.client.get_api_json(
-            &format!("/users/{}/playlists", me.id),
-            &[
-                ("limit", &limit.to_string()),
-                ("offset", &offset.to_string()),
-                ("linked_partitioning", "1"),
-            ],
-            Some(token),
-        )?;
-        let mut items = Vec::with_capacity(resp.collection.len() + 1);
+        let (skip, take) = if offset == 0 {
+            (0, limit.saturating_sub(1))
+        } else {
+            (offset - 1, limit)
+        };
+        let mut items = Vec::with_capacity(usize::try_from(limit).unwrap_or(200));
         if offset == 0 {
             items.push(likes_collection_wire());
         }
-        for pl in &resp.collection {
-            items.push(playlist_to_wire(pl, self.client.art_base(), PRIVATE));
+        let mut at = skip;
+        let mut total = None;
+        let mut has_more = false;
+        while (items.len() as u64) < limit {
+            let batch_limit = (limit - items.len() as u64).min(50);
+            let resp: ScCollectionResp<ScPlaylist> = self.client.get_api_json(
+                &format!("/users/{}/playlists", me.id),
+                &[
+                    ("limit", &batch_limit.max(1).to_string()),
+                    ("offset", &at.to_string()),
+                    ("linked_partitioning", "1"),
+                ],
+                Some(token),
+            )?;
+            if total.is_none() {
+                total = resp.total_results.map(|t| t.saturating_add(1));
+            }
+            if take == 0 {
+                has_more = !resp.collection.is_empty() || resp.next_href.is_some();
+                break;
+            }
+            let batch_len = resp.collection.len() as u64;
+            at = at.saturating_add(batch_len);
+            for pl in &resp.collection {
+                if (items.len() as u64) >= limit {
+                    break;
+                }
+                items.push(playlist_to_wire(pl, self.client.art_base(), PRIVATE));
+            }
+            has_more = batch_len > 0 && resp.next_href.is_some();
+            if !has_more || batch_len == 0 {
+                break;
+            }
         }
         Ok(ResponseOutcome::json(json!({
             "items": items,
-            "total": resp.total_results.map(|t| t.saturating_add(1)),
-            "has_more": resp.next_href.is_some()
+            "total": total,
+            "has_more": has_more
         })))
     }
 

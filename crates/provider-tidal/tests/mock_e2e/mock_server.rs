@@ -26,6 +26,7 @@ pub(crate) struct Stats {
     pub(crate) short_429s: AtomicUsize,
     pub(crate) long_429s: AtomicUsize,
     pub(crate) expire_next_media: AtomicBool,
+    pub(crate) large_library: AtomicBool,
     /// `(method, path, form, If-None-Match)` of every write.
     pub(crate) writes: Mutex<Vec<WriteLog>>,
 }

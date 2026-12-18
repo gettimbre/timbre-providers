@@ -9,9 +9,45 @@ use crate::model::{Native, id_of, target};
 use serde_json::{Value, json};
 use timbre_provider_sdk::PluginError;
 
+const UPSTREAM_MAX: u64 = 100;
+
+fn window(
+    api: &Api<'_>,
+    path: &str,
+    offset: u64,
+    limit: u64,
+    extra: &[(&str, String)],
+) -> Result<(Vec<Value>, Option<u64>, bool), PluginError> {
+    let mut collected = Vec::new();
+    let mut at = offset;
+    let mut total = None;
+    let mut has_more = false;
+    while (collected.len() as u64) < limit {
+        let take = (limit - collected.len() as u64).min(UPSTREAM_MAX);
+        let block = api.page(path, at, take, extra)?;
+        if total.is_none() {
+            total = block.get("totalNumberOfItems").and_then(Value::as_u64);
+        }
+        let batch = block
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let batch_len = batch.len() as u64;
+        at = at.saturating_add(batch_len);
+        has_more = batch_len > 0 && total.is_some_and(|t| at < t);
+        collected.extend(batch);
+        if !has_more || batch_len == 0 {
+            break;
+        }
+    }
+    Ok((collected, total, has_more))
+}
+
 fn favorites(api: &Api<'_>, section: &str, offset: u64, limit: u64) -> Result<Value, PluginError> {
     let uid = api.user_id()?;
-    let block = api.page(
+    let (raw, total, has_more) = window(
+        api,
         &format!("/users/{uid}/favorites/{section}"),
         offset,
         limit,
@@ -20,12 +56,13 @@ fn favorites(api: &Api<'_>, section: &str, offset: u64, limit: u64) -> Result<Va
             ("orderDirection", "DESC".to_owned()),
         ],
     )?;
+    let block = json!({ "items": raw });
     let items: Vec<Value> = raw_items(&block)
         .iter()
         .filter_map(|r| api.item(section, r, PRIVATE))
         .map(liked)
         .collect();
-    Ok(paged(&block, offset, &items))
+    Ok(json!({ "items": items, "total": total, "has_more": has_more }))
 }
 
 /// Own and followed playlists; older API versions only offer `/playlists`.
@@ -36,44 +73,42 @@ fn playlists(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, PluginErro
     } else {
         (offset - 1, limit)
     };
-    let block = match api.page(
+    let (raw, raw_total, has_more) = match window(
+        api,
         &format!("/users/{uid}/playlistsAndFavoritePlaylists"),
         skip,
         take,
         &[],
     ) {
         Err(e) if e.status == 404 => {
-            api.page(&format!("/users/{uid}/playlists"), skip, take, &[])?
+            window(api, &format!("/users/{uid}/playlists"), skip, take, &[])?
         }
         other => other?,
     };
+    let total = raw_total.map(|t| t + 1);
+    if offset == 0 && limit == 1 {
+        return Ok(json!({
+            "items": [favorites_wire()],
+            "total": total,
+            "has_more": !raw.is_empty(),
+        }));
+    }
     let mut items = if offset == 0 {
         vec![favorites_wire()]
     } else {
         Vec::new()
     };
     items.extend(
-        block
-            .get("items")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+        raw.iter()
             .map(|e| e.get("playlist").unwrap_or(e))
             .take(usize::try_from(take).unwrap_or(usize::MAX))
             .filter_map(|p| meta::playlist(p, PRIVATE, &api.art)),
     );
-    let mut out = paged(&block, skip, &items);
-    if let (Some(t), Some(m)) = (
-        out.get("total").and_then(Value::as_u64),
-        out.as_object_mut(),
-    ) {
-        m.insert("total".into(), json!(t + 1));
-    }
-    Ok(out)
+    Ok(json!({ "items": items, "total": total, "has_more": has_more }))
 }
 
 pub(crate) fn collections(api: &Api<'_>, params: &Value) -> Result<Value, PluginError> {
-    let (offset, limit) = page_args(params, 50, 100);
+    let (offset, limit) = page_args(params, 50, 200);
     match params
         .get("collection_kind")
         .and_then(Value::as_str)

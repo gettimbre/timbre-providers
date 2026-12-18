@@ -121,7 +121,7 @@ pub(crate) fn paged(block: &Value, offset: u64, items: &[Value]) -> Value {
         .and_then(Value::as_array)
         .map_or(0, Vec::len) as u64;
     let total = block.get("totalNumberOfItems").and_then(Value::as_u64);
-    let has_more = total.is_some_and(|t| offset + raw_len < t);
+    let has_more = raw_len > 0 && total.is_some_and(|t| offset + raw_len < t);
     json!({ "items": items, "total": total, "has_more": has_more })
 }
 

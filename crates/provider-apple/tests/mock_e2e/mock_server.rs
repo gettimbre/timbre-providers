@@ -28,6 +28,7 @@ pub(crate) struct Stats {
     pub(crate) busy_attempts: AtomicUsize,
     pub(crate) station_next_hits: AtomicUsize,
     pub(crate) rotated_jwt: AtomicBool,
+    pub(crate) large_library: AtomicBool,
 }
 
 pub(crate) struct MockApple {
@@ -276,6 +277,27 @@ fn route_me(req: &Req, stats: &Stats) -> Resp {
             )
         }
         "/v1/me/library/songs" => {
+            if stats.large_library.load(Ordering::Relaxed) {
+                let all: Vec<Value> = (0..450_usize)
+                    .map(|i| {
+                        json!({
+                            "id": format!("i.song{i}"),
+                            "type": "library-songs",
+                            "attributes": { "name": format!("Song {i}"), "durationInMillis": 180_000 }
+                        })
+                    })
+                    .collect();
+                let mut req_capped = req.query.clone();
+                let requested = parse_usize(req, "limit", 100).min(100);
+                req_capped.insert("limit".into(), requested.to_string());
+                let capped = Req {
+                    method: req.method.clone(),
+                    path: req.path.clone(),
+                    query: req_capped,
+                    headers: req.headers.clone(),
+                };
+                return paged_data(&capped, &all, "/v1/me/library/songs");
+            }
             let all = vec![library_song_linked(sf), library_song_uploaded()];
             paged_data(req, &all, "/v1/me/library/songs")
         }

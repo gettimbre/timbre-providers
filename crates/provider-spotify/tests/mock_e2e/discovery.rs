@@ -322,3 +322,41 @@ fn mixes_station_related_and_spclient_playlist_fallback() -> Result<(), String> 
     assert_eq!(code(forged_station), Some("invalid_request".into()));
     Ok(())
 }
+
+#[test]
+fn limit_200_pages_with_null_slot_terminates_without_gaps() -> Result<(), String> {
+    let server = MockSpotify::start()?;
+    server.stats.large_library.store(true, Ordering::Relaxed);
+    let mut p = spawn(&server)?;
+    let acct = live();
+
+    let mut seen = Vec::new();
+    let mut offset = 0_u64;
+    let mut pages = 0_u32;
+    loop {
+        let resp = ok(p.rpc(
+            "collections",
+            Some(&acct),
+            &json!({ "collection_kind": "liked_tracks", "limit": 200, "offset": offset }),
+        )?)?;
+        let batch = natives(&resp);
+        let more = resp
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .ok_or("missing has_more")?;
+        seen.extend(batch);
+        offset += 200;
+        pages += 1;
+        if !more {
+            break;
+        }
+        assert!(pages < 10, "pagination did not terminate");
+    }
+    assert_eq!(pages, 3);
+    let expected: Vec<String> = (0..450_usize)
+        .filter(|&i| i != 250)
+        .map(|i| format!("t.TrackLarge{i:012}"))
+        .collect();
+    assert_eq!(seen, expected);
+    Ok(())
+}

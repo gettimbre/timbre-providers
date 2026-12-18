@@ -40,12 +40,51 @@ fn has_next(resp: &Value) -> bool {
     text(resp, "/next").is_some()
 }
 
+const MAX_UPSTREAM_LIMIT: u64 = 100;
+
+fn me_window(
+    api: &Api<'_>,
+    subpath: &str,
+    offset: u64,
+    limit: u64,
+    extra: &[(&str, String)],
+    what: &str,
+) -> Result<(Vec<Value>, Option<u64>, bool), PluginError> {
+    let mut raw = Vec::new();
+    let mut at = offset;
+    let mut total = None;
+    let mut more = false;
+    while (raw.len() as u64) < limit {
+        let take = (limit - raw.len() as u64).min(MAX_UPSTREAM_LIMIT);
+        let mut q = vec![("limit", take.to_string()), ("offset", at.to_string())];
+        q.extend_from_slice(extra);
+        let resp = api.me_get(subpath, &q, what)?;
+        if total.is_none() {
+            total = resp.pointer("/meta/total").and_then(Value::as_u64);
+        }
+        let batch = resp
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let batch_len = batch.len() as u64;
+        at = at.saturating_add(batch_len);
+        more = has_next(&resp) && batch_len > 0;
+        raw.extend(batch);
+        if !more || batch_len == 0 {
+            break;
+        }
+    }
+    Ok((raw, total, more))
+}
+
 fn library_songs(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, PluginError> {
-    let resp = api.me_get(
+    let (raw, total, has_more) = me_window(
+        api,
         "/library/songs",
+        offset,
+        limit,
         &[
-            ("limit", limit.to_string()),
-            ("offset", offset.to_string()),
             ("include", "catalog".to_owned()),
             ("include[songs]", "artists,albums".to_owned()),
         ],
@@ -53,24 +92,21 @@ fn library_songs(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, Plugin
     )?;
     let sf = api.storefront();
     let art_base = api.art_base();
-    let items: Vec<Value> = resp
-        .get("data")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let items: Vec<Value> = raw
+        .iter()
         .filter_map(|s| meta::track(s, None, PRIVATE, sf, art_base))
         .map(liked)
         .collect();
-    let total = resp.pointer("/meta/total").and_then(Value::as_u64);
-    Ok(json!({ "items": items, "total": total, "has_more": has_next(&resp) }))
+    Ok(json!({ "items": items, "total": total, "has_more": has_more }))
 }
 
 fn library_albums(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, PluginError> {
-    let resp = api.me_get(
+    let (raw, total, has_more) = me_window(
+        api,
         "/library/albums",
+        offset,
+        limit,
         &[
-            ("limit", limit.to_string()),
-            ("offset", offset.to_string()),
             ("include", "catalog".to_owned()),
             ("include[albums]", "artists".to_owned()),
         ],
@@ -78,40 +114,31 @@ fn library_albums(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, Plugi
     )?;
     let sf = api.storefront();
     let art_base = api.art_base();
-    let items: Vec<Value> = resp
-        .get("data")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let items: Vec<Value> = raw
+        .iter()
         .filter_map(|a| meta::album(a, PRIVATE, sf, art_base))
         .map(liked)
         .collect();
-    let total = resp.pointer("/meta/total").and_then(Value::as_u64);
-    Ok(json!({ "items": items, "total": total, "has_more": has_next(&resp) }))
+    Ok(json!({ "items": items, "total": total, "has_more": has_more }))
 }
 
 fn library_artists(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, PluginError> {
-    let resp = api.me_get(
+    let (raw, total, has_more) = me_window(
+        api,
         "/library/artists",
-        &[
-            ("limit", limit.to_string()),
-            ("offset", offset.to_string()),
-            ("include", "catalog".to_owned()),
-        ],
+        offset,
+        limit,
+        &[("include", "catalog".to_owned())],
         "browse your Apple Music library artists",
     )?;
     let sf = api.storefront();
     let art_base = api.art_base();
-    let items: Vec<Value> = resp
-        .get("data")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let items: Vec<Value> = raw
+        .iter()
         .filter_map(|a| meta::artist(a, PRIVATE, sf, art_base))
         .map(liked)
         .collect();
-    let total = resp.pointer("/meta/total").and_then(Value::as_u64);
-    Ok(json!({ "items": items, "total": total, "has_more": has_next(&resp) }))
+    Ok(json!({ "items": items, "total": total, "has_more": has_more }))
 }
 
 fn library_playlists(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, PluginError> {
@@ -122,25 +149,15 @@ fn library_playlists(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, Pl
     } else {
         (offset - 1, limit)
     };
-    let resp = api.me_get(
+    let (raw, raw_total, has_more) = me_window(
+        api,
         "/library/playlists",
-        &[
-            ("limit", take.to_string()),
-            ("offset", skip.to_string()),
-            ("include", "catalog".to_owned()),
-        ],
+        skip,
+        take,
+        &[("include", "catalog".to_owned())],
         "browse your Apple Music playlists",
     )?;
-    let raw: Vec<&Value> = resp
-        .get("data")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .collect();
-    let total = resp
-        .pointer("/meta/total")
-        .and_then(Value::as_u64)
-        .map(|t| t.saturating_add(1));
+    let total = raw_total.map(|t| t.saturating_add(1));
     if offset == 0 && limit == 1 {
         return Ok(json!({
             "items": [meta::favorites_wire()],
@@ -154,10 +171,10 @@ fn library_playlists(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, Pl
         Vec::new()
     };
     items.extend(
-        raw.into_iter()
+        raw.iter()
             .filter_map(|p| meta::playlist(p, PRIVATE, sf, art_base)),
     );
-    Ok(json!({ "items": items, "total": total, "has_more": has_next(&resp) }))
+    Ok(json!({ "items": items, "total": total, "has_more": has_more }))
 }
 
 /// Public Apple Music charts playlists when no account is linked.
@@ -226,7 +243,7 @@ fn chart_songs(api: &Api<'_>, offset: u64, limit: u64) -> Result<Value, PluginEr
 }
 
 pub(crate) fn collections(api: &Api<'_>, params: &Value) -> Result<Value, PluginError> {
-    let (offset, limit) = page_args(params, 50, 100);
+    let (offset, limit) = page_args(params, 50, 200);
     match params
         .get("collection_kind")
         .and_then(Value::as_str)

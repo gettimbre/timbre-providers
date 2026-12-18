@@ -150,3 +150,41 @@ fn library_writes_hit_favorites_and_etag_guarded_playlists() -> Result<(), Strin
     assert_eq!(code(missing).as_deref(), Some("not_found"));
     Ok(())
 }
+
+#[test]
+fn limit_200_pages_complete_library_without_gaps_or_repeats() -> Result<(), String> {
+    let server = MockTidal::start()?;
+    server
+        .stats
+        .large_library
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut p = spawn(&server, "http", &[])?;
+    let a = account();
+
+    let mut seen = Vec::new();
+    let mut offset = 0_u64;
+    let mut pages = 0_u32;
+    loop {
+        let resp = ok(p.rpc(
+            "collections",
+            Some(&a),
+            &json!({ "collection_kind": "liked_tracks", "limit": 200, "offset": offset }),
+        )?)?;
+        let batch = natives(&resp);
+        let more = resp
+            .get("has_more")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or("missing has_more")?;
+        seen.extend(batch.iter().cloned());
+        offset += batch.len() as u64;
+        pages += 1;
+        if !more {
+            break;
+        }
+        assert!(pages < 10, "pagination did not terminate");
+    }
+    assert_eq!(pages, 3);
+    let expected: Vec<String> = (0..450_u64).map(|i| format!("t.{}", 10_000 + i)).collect();
+    assert_eq!(seen, expected);
+    Ok(())
+}

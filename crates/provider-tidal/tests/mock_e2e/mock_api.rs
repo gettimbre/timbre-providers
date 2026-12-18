@@ -70,7 +70,26 @@ fn user_route(req: &Req, rest: &str, stats: &Stats) -> Reply {
         return record(req, &format!("/users/{USER}/{rest}"), stats);
     }
     match rest {
-        "favorites/tracks" => ok(&page(&tracks(&[2001, 2003]), offset, limit, true)),
+        "favorites/tracks" => {
+            if stats.large_library.load(Ordering::Relaxed) {
+                let all: Vec<Value> = (0..450_u64)
+                    .map(|i| {
+                        json!({
+                            "item": {
+                                "id": 10_000 + i,
+                                "title": format!("Track {i}"),
+                                "duration": 180,
+                                "artist": { "id": 4001, "name": "Synth Artist" },
+                                "audioQuality": "LOSSLESS"
+                            },
+                            "type": "track"
+                        })
+                    })
+                    .collect();
+                return ok(&page(&all, offset, limit.min(100), false));
+            }
+            ok(&page(&tracks(&[2001, 2003]), offset, limit, true))
+        }
         "favorites/albums" => ok(&page(&[album()], offset, limit, true)),
         "favorites/artists" => ok(&page(&[artist(4001)], offset, limit, true)),
         "playlistsAndFavoritePlaylists" => {

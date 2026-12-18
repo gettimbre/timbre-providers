@@ -36,6 +36,7 @@ pub(crate) struct Stats {
     pub(crate) tracks_rate_limited: std::sync::atomic::AtomicBool,
     pub(crate) catalog_grants: AtomicUsize,
     pub(crate) search_auth: Mutex<Vec<String>>,
+    pub(crate) large_library: AtomicBool,
 }
 
 pub(crate) struct Req {
@@ -207,6 +208,25 @@ fn route(req: &Req, stats: &Stats, audio: &[u8]) -> Reply {
             )
         }
         "/me/tracks" => {
+            if stats.large_library.load(Ordering::Relaxed) {
+                let all: Vec<Value> = (0..450_usize)
+                    .map(|i| {
+                        if i == 250 {
+                            json!({ "added_at": "2026-01-01T00:00:00Z", "track": Value::Null })
+                        } else {
+                            let id = format!("TrackLarge{i:012}");
+                            json!({
+                                "added_at": "2026-01-01T00:00:00Z",
+                                "track": {
+                                    "id": id, "type": "track", "name": format!("Large {i}"),
+                                    "artists": [artist(AR)], "duration_ms": 180_000
+                                }
+                            })
+                        }
+                    })
+                    .collect();
+                return page(&all, num("offset", 0), num("limit", 50).min(50));
+            }
             let all: Vec<Value> = [T_OK, T_TWO, T_GEO]
                 .iter()
                 .map(|t| json!({ "added_at": "2026-01-01T00:00:00Z", "track": track(t) }))

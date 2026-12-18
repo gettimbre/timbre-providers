@@ -14,7 +14,7 @@ fn page(block: Option<&Value>, offset: u64, items: &[Value]) -> Value {
         .and_then(Value::as_array)
         .map_or(0, Vec::len) as u64;
     let total = block.and_then(|b| b.get("total")).and_then(Value::as_u64);
-    let has_more = total.is_some_and(|t| offset + raw_len < t);
+    let has_more = raw_len > 0 && total.is_some_and(|t| offset + raw_len < t);
     json!({ "items": items, "total": total, "has_more": has_more })
 }
 
@@ -79,6 +79,12 @@ pub(crate) fn collections(api: &Api<'_>, params: &Value) -> Result<Value, Plugin
                     .filter_map(|p| wire::playlist(p, PRIVATE, &api.art)),
             );
             let mut out = page(block, skip, &items);
+            if offset == 0 && limit == 1 {
+                let raw_total = block.and_then(|b| b.get("total")).and_then(Value::as_u64);
+                if let Some(m) = out.as_object_mut() {
+                    m.insert("has_more".into(), json!(raw_total.is_some_and(|t| t > 0)));
+                }
+            }
             if let (Some(t), Some(m)) = (
                 out.get("total").and_then(Value::as_u64),
                 out.as_object_mut(),

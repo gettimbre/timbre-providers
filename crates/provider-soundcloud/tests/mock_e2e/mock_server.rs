@@ -29,6 +29,7 @@ pub(crate) struct MockStats {
     pub(crate) flaky_seg2_hits: AtomicUsize,
     pub(crate) expiring_manifest_resolves: AtomicUsize,
     pub(crate) broken_seg2_hits: AtomicUsize,
+    pub(crate) large_library: AtomicBool,
 }
 
 pub(crate) struct MockScServer {
@@ -56,6 +57,7 @@ impl MockScServer {
             flaky_seg2_hits: AtomicUsize::new(0),
             expiring_manifest_resolves: AtomicUsize::new(0),
             broken_seg2_hits: AtomicUsize::new(0),
+            large_library: AtomicBool::new(false),
         });
         let stop_c = Arc::clone(&stop);
         let stats_c = Arc::clone(&stats);
@@ -262,7 +264,7 @@ fn route(
         },
         "/tracks" => crate::discovery_mock::route_tracks_batch(query, base, stats),
         "/me" => route_me(auth),
-        "/users/42/playlists" => route_user_playlists(auth, base),
+        "/users/42/playlists" => route_user_playlists(auth, query, stats, base),
         "/users/42/likes" => route_user_likes(auth, query, base),
         "/playlists/501" => (200, "application/json", None, playlist_501_json(base)),
         "/playlists/502" => {
@@ -657,11 +659,51 @@ fn route_me(auth: Option<&str>) -> (u16, &'static str, Option<&'static str>, Str
 
 fn route_user_playlists(
     auth: Option<&str>,
+    query: &HashMap<String, String>,
+    stats: &MockStats,
     base: &str,
 ) -> (u16, &'static str, Option<&'static str>, String) {
     let expected = format!("OAuth {VALID_OAUTH_TOKEN}");
     if auth != Some(expected.as_str()) {
         return (401, "application/json", None, "{}".to_owned());
+    }
+    if stats.large_library.load(Ordering::Relaxed) {
+        let offset = query
+            .get("offset")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let limit = query
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(50)
+            .min(50);
+        let total = 450_usize;
+        let collection: Vec<Value> = (offset..(offset + limit).min(total))
+            .map(|i| {
+                json!({
+                    "id": 1000 + i,
+                    "title": format!("Playlist {i}"),
+                    "user": { "id": 42, "username": "demo_user" },
+                    "is_album": false,
+                    "tracks": []
+                })
+            })
+            .collect();
+        let next = if offset + collection.len() < total {
+            json!(format!(
+                "{base}/users/42/playlists?offset={}&limit={limit}",
+                offset + collection.len()
+            ))
+        } else {
+            Value::Null
+        };
+        let body = json!({
+            "collection": collection,
+            "total_results": total,
+            "next_href": next
+        })
+        .to_string();
+        return (200, "application/json", None, body);
     }
     let body = json!({
         "collection": [{
