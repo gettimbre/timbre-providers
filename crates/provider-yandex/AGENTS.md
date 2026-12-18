@@ -12,7 +12,11 @@ Yandex Music catalog, library and lossless playback.
 - Delivery: `encraw` FLAC/AAC as `proxied`, decrypted in the plugin with
   AES-128-CTR seeked to the exact byte offset of each `read`; `raw` MP3 as
   `http`. The file-info cache is keyed by account.
-- Mixes: only My Wave (`st.user.onyourwave`), and only for a linked account.
+- Mixes: for a linked account, lists My Wave (`st.user.onyourwave`) first,
+  generated playlists from `/landing3?blocks=personalplaylists` (`pl.<uid>.<kind>`),
+  and stations from `/rotor/stations/dashboard` (`st.<type>.<tag>`). Optional
+  shelves drop out on non-auth errors; without an account returns an empty list.
   `station` maps `st.<type>.<tag>` to the rotor station `<type>:<tag>`.
+  Generated playlist entries are unverified against a live account in this task.
 - Long hex literals in `sign.rs` tests are public test vectors, not keys.
 - Some catalog regions need `TIMBRE_PROXY_URL` (CIS egress).

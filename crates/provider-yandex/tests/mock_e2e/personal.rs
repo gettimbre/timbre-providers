@@ -210,19 +210,80 @@ fn my_wave_station_reports_feedback() -> Result<(), String> {
 }
 
 #[test]
-fn my_wave_is_listed_for_a_linked_account_and_starts_by_its_id() -> Result<(), String> {
+fn mixes_lists_wave_generated_playlists_and_dashboard_stations() -> Result<(), String> {
     let server = MockYmServer::start()?;
     let mut p = spawn_with(&server, Some(TEST_SIGN_KEY))?;
     let acct = account();
     let feed = p.rpc("mixes", Some(&acct), &json!({})).and_then(ok)?;
-    let native = feed
-        .pointer("/mixes/0/item/native")
-        .and_then(Value::as_str)
-        .ok_or("no station listed")?;
-    assert_eq!(feed.pointer("/mixes/0/mix"), Some(&json!("station")));
+    let entries: Vec<(&str, &str)> = feed
+        .get("mixes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some((
+                m.get("mix").and_then(Value::as_str)?,
+                m.pointer("/item/native").and_then(Value::as_str)?,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("station", "st.user.onyourwave"),
+            ("playlist", "pl.503.9001"),
+            ("playlist", "pl.503.9002"),
+            ("station", "st.mood.calm"),
+        ]
+    );
+    let native = "st.user.onyourwave";
     let by_id = json!({ "action": "start", "station": { "native": native } });
     let start = p.rpc("station", Some(&acct), &by_id).and_then(ok)?;
     assert_eq!(natives(&start), ["t.101", "t.102"]);
+
+    let mood_start = p
+        .rpc(
+            "station",
+            Some(&acct),
+            &json!({ "action": "start", "station": { "native": "st.mood.calm" } }),
+        )
+        .and_then(ok)?;
+    assert_eq!(natives(&mood_start), ["t.102", "t.103"]);
+    let mood_session = mood_start
+        .get("session")
+        .and_then(Value::as_str)
+        .ok_or("mood session")?;
+    let mood_next = p
+        .rpc(
+            "station",
+            Some(&acct),
+            &json!({ "action": "next", "session": mood_session }),
+        )
+        .and_then(ok)?;
+    assert_eq!(natives(&mood_next), ["t.106", "t.107"]);
+
+    let artist_start = p
+        .rpc(
+            "station",
+            Some(&acct),
+            &json!({ "action": "start", "seed": { "native": "ar.7" } }),
+        )
+        .and_then(ok)?;
+    assert_eq!(natives(&artist_start), ["t.103", "t.102"]);
+
+    server
+        .stats
+        .fail_landing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let partial = p.rpc("mixes", Some(&acct), &json!({})).and_then(ok)?;
+    let partial_natives: Vec<&str> = partial
+        .get("mixes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.pointer("/item/native").and_then(Value::as_str))
+        .collect();
+    assert_eq!(partial_natives, ["st.user.onyourwave", "st.mood.calm"]);
 
     let anonymous = p.rpc("mixes", None, &json!({})).and_then(ok)?;
     assert_eq!(anonymous, json!({ "mixes": [] }));

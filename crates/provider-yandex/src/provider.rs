@@ -13,7 +13,7 @@ use crate::wire::{
     PROVIDER_ID, PUBLIC, album_to_wire, artist_to_wire, likes_collection_wire, playlist_scope,
     playlist_to_wire, track_to_wire,
 };
-use crate::{discovery, library, station};
+use crate::{discovery, library, mixes, station};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -241,7 +241,7 @@ impl ProviderHandler for YandexProvider {
             "artist" => discovery::artist(&self.client, p, token),
             "related" => discovery::related(&self.client, p, token),
             "station" => station::station(&self.client, p, token),
-            "mixes" => Ok(station::mixes(token)),
+            "mixes" => mixes::mixes(&self.client, token),
             "library.write" => library::library_write(&self.client, p, token),
             "account.begin_link" => Ok(json!({
                 "kind": "token_prompt",

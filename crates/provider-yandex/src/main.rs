@@ -11,6 +11,7 @@ mod fileinfo;
 mod library;
 mod locate;
 mod meta;
+mod mixes;
 mod model;
 mod playlists;
 mod provider;

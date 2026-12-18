@@ -95,6 +95,9 @@ fn rotor_tracks(req: &Req, station: &str, stats: &MockStats) -> Reply {
         ("user:onyourwave", None) => ([101, 102], "wave-batch-1"),
         ("user:onyourwave", Some(_)) => ([106, 101], "wave-batch-2"),
         ("track:101", _) => ([102, 106], "seed-batch-1"),
+        ("artist:7", _) => ([103, 102], "artist-batch-1"),
+        ("mood:calm", None) => ([102, 103], "mood-batch-1"),
+        ("mood:calm", Some(_)) => ([106, 107], "mood-batch-2"),
         _ => return Reply::err(404, "not-found"),
     };
     let sequence: Vec<Value> = ids
@@ -225,6 +228,25 @@ pub(crate) fn route(req: &Req, base: &str, stats: &MockStats) -> Option<Reply> {
     if let Some(rest) = p.strip_prefix("/rotor/session/") {
         return Some(rotor_session_route(req, rest, stats));
     }
+    if p == "/landing3" {
+        return Some(landing_mixes(req, stats));
+    }
+    if p == "/rotor/stations/dashboard" {
+        return Some(dashboard_stations(req, stats));
+    }
+    if p == "/users/503/playlists/9001" || p == "/users/503/playlists/9002" {
+        let kind = p.rsplit('/').next().unwrap_or("9001");
+        return Some(Reply::ok(&json!({
+            "kind": kind.parse::<u64>().unwrap_or(9001),
+            "title": "Playlist of the Day",
+            "owner": { "uid": 503, "login": "yamusic-daily" },
+            "trackCount": 2,
+            "tracks": [
+                { "id": 101, "track": track_json(101) },
+                { "id": 102, "track": track_json(102) }
+            ]
+        })));
+    }
     if p == "/feed" || p == "/users/42/likes/playlists" {
         return Some(extra_lists(req, stats));
     }
@@ -287,4 +309,59 @@ fn extra_lists(req: &Req, stats: &MockStats) -> Reply {
         { "timestamp": "2026-01-01T00:00:00+00:00", "playlist": foreign_list(77, 3, "Friend Mix") },
         { "timestamp": "2026-01-02T00:00:00+00:00", "playlist": { "kind": 1003, "title": "Synthetic Mix", "owner": { "uid": 42 } } }
     ]))
+}
+
+fn landing_mixes(req: &Req, stats: &MockStats) -> Reply {
+    if !authed(req) {
+        return Reply::err(401, "session-expired");
+    }
+    if stats
+        .fail_landing
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Reply::err(500, "internal-error");
+    }
+    Reply::ok(&json!({
+        "blocks": [{
+            "type": "personal-playlists",
+            "entities": [
+                { "data": { "type": "playlistOfTheDay", "ready": true, "data": foreign_list(503, 9001, "Playlist of the Day") } },
+                { "data": { "type": "neverHeard", "ready": true, "data": foreign_list(503, 9002, "Deja Vu") } },
+                { "data": { "type": "missedLikes", "ready": false, "data": foreign_list(503, 9003, "Not Ready") } }
+            ]
+        }]
+    }))
+}
+
+fn dashboard_stations(req: &Req, stats: &MockStats) -> Reply {
+    if !authed(req) {
+        return Reply::err(401, "session-expired");
+    }
+    if stats
+        .fail_dashboard
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Reply::err(500, "internal-error");
+    }
+    Reply::ok(&json!({
+        "dashboardId": "dash-1",
+        "stations": [
+            {
+                "station": {
+                    "id": { "type": "user", "tag": "onyourwave" },
+                    "name": "My Wave"
+                },
+                "rupTitle": "My Wave"
+            },
+            {
+                "station": {
+                    "id": { "type": "mood", "tag": "calm" },
+                    "name": "Calm",
+                    "fullImageUrl": "avatars.yandex.net/get-music-content/1000/calm/%%"
+                },
+                "rupTitle": "Calm",
+                "rupDescription": "Quiet tracks"
+            }
+        ]
+    }))
 }
