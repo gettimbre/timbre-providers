@@ -4,13 +4,34 @@
 
 use crate::client::ScHttpClient;
 use crate::discovery::set_tracks;
-use crate::mixes::{first_station_native, safe_slug, safe_urn_id, urn_from_station_native};
-use crate::model::{ScCollectionResp, ScPlaylist, ScTrack, parse_track_key, strip_provider_prefix};
+use crate::mixes::{first_station_native, safe_slug, safe_urn_id, station_key};
+use crate::model::{ScCollectionResp, ScTrack, parse_track_key, strip_provider_prefix};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use timbre_provider_sdk::PluginError;
 use timbre_provider_sdk::mixes::requested_station;
 
 const BATCH_SIZE: usize = 20;
+
+/// Unlike an ordinary set, a system playlist has its URN as `id`.
+#[derive(Deserialize)]
+struct SystemPlaylist {
+    #[serde(default)]
+    tracks: Vec<ScTrack>,
+}
+
+fn system_playlist(
+    client: &ScHttpClient,
+    slug: &str,
+    id: &str,
+    token: Option<&str>,
+) -> Result<SystemPlaylist, PluginError> {
+    let urn = format!("soundcloud:system-playlists:{slug}:{id}");
+    match client.get_api_json(&format!("/system-playlists/{urn}"), &[], token) {
+        Err(e) if e.status == 404 => client.get_api_json(&format!("/playlists/{urn}"), &[], token),
+        other => other,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mode {
@@ -77,24 +98,19 @@ impl Session {
     }
 }
 
+fn listed_mode(native: &str) -> Result<Mode, PluginError> {
+    station_key(native)
+        .map(|(slug, id)| Mode::Playlist { slug, id })
+        .ok_or_else(|| PluginError::invalid_request(format!("invalid station `{native}`")))
+}
+
 fn parse_start_mode(
     client: &ScHttpClient,
     params: &Value,
     token: Option<&str>,
 ) -> Result<Mode, PluginError> {
     if let Some(native) = requested_station(params) {
-        let urn = urn_from_station_native(native)
-            .ok_or_else(|| PluginError::invalid_request(format!("invalid station `{native}`")))?;
-        let rest = urn
-            .strip_prefix("soundcloud:system-playlists:")
-            .ok_or_else(|| PluginError::invalid_request("invalid station"))?;
-        let (slug, id) = rest
-            .split_once(':')
-            .ok_or_else(|| PluginError::invalid_request("invalid station"))?;
-        return Ok(Mode::Playlist {
-            slug: slug.to_owned(),
-            id: id.to_owned(),
-        });
+        return listed_mode(native);
     }
     let Some(seed) = params.get("seed").filter(|v| !v.is_null()) else {
         let Some(tok) = token else {
@@ -105,18 +121,7 @@ fn parse_start_mode(
         let native = first_station_native(client, tok)?.ok_or_else(|| {
             PluginError::invalid_request("no personal station available; pass a seed or station")
         })?;
-        let urn = urn_from_station_native(&native)
-            .ok_or_else(|| PluginError::invalid_request("invalid station"))?;
-        let rest = urn
-            .strip_prefix("soundcloud:system-playlists:")
-            .ok_or_else(|| PluginError::invalid_request("invalid station"))?;
-        let (slug, id) = rest
-            .split_once(':')
-            .ok_or_else(|| PluginError::invalid_request("invalid station"))?;
-        return Ok(Mode::Playlist {
-            slug: slug.to_owned(),
-            id: id.to_owned(),
-        });
+        return listed_mode(&native);
     };
     let raw = seed
         .get("native")
@@ -178,9 +183,7 @@ fn fetch_playlist_batch(
     last_track: Option<u64>,
     token: Option<&str>,
 ) -> Result<(Session, Vec<Value>), PluginError> {
-    let path = format!("/playlists/soundcloud:system-playlists:{slug}:{id}");
-    let pl: ScPlaylist = client.get_api_json(&path, &[], token)?;
-    let is_private = pl.is_private();
+    let pl = system_playlist(client, slug, id, token)?;
     let page: Vec<ScTrack> = pl
         .tracks
         .into_iter()
@@ -194,7 +197,7 @@ fn fetch_playlist_batch(
     }
     let next_last = page.last().map(|t| t.id).or(last_track);
     let next_offset = offset.saturating_add(page.len());
-    let items = set_tracks(client, &page, token, is_private)?;
+    let items = set_tracks(client, &page, token, false)?;
     let session = Session {
         mode: Mode::Playlist {
             slug: slug.to_owned(),
@@ -272,6 +275,11 @@ mod tests {
             last_track: Some(103),
         };
         assert_eq!(Session::decode(&s.encode()).ok(), Some(s));
+        let nested = "sc|p|personalized-tracks.:demo:101|0|";
+        assert_eq!(
+            Session::decode(nested).map(|s| s.encode()).ok().as_deref(),
+            Some(nested)
+        );
         for bad in [
             "sc|x|track-stations.101|0|",
             "sc|p|../bad.1|0|",

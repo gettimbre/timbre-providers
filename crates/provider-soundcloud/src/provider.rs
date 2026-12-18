@@ -105,7 +105,7 @@ impl SoundCloudProvider {
         let mut at = skip;
         let mut total = None;
         let mut has_more = false;
-        while (items.len() as u64) < limit {
+        while take == 0 || (items.len() as u64) < limit {
             let batch_limit = (limit - items.len() as u64).min(50);
             let resp: ScCollectionResp<ScPlaylist> = self.client.get_api_json(
                 &format!("/users/{}/playlists", me.id),

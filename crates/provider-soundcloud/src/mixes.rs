@@ -1,6 +1,7 @@
 //! Personalized mixes from `/mixed-selections`, keeping `SoundCloud` system
-//! playlists (`soundcloud:system-playlists:{slug}:{id}`) encoded without `:`
-//! as `st.{slug}.{id}` so `station` can start them by id.
+//! playlists (`soundcloud:system-playlists:{slug}:{id}`) encoded with `.` for
+//! `:` as `st.{slug}.{id}` so `station` can start them by id. `{id}` itself may
+//! hold more `:` segments (`personalized-tracks::{user}:{track}`).
 
 use crate::client::ScHttpClient;
 use crate::model::{extract_art_key, resolve_art_url};
@@ -20,10 +21,9 @@ pub(crate) fn safe_slug(s: &str) -> bool {
 }
 
 pub(crate) fn safe_urn_id(s: &str) -> bool {
-    (1..=64).contains(&s.len())
-        && !s.contains("..")
+    (1..=80).contains(&s.len())
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
 }
 
 pub(crate) fn station_native_from_urn(urn: &str) -> Option<String> {
@@ -32,14 +32,15 @@ pub(crate) fn station_native_from_urn(urn: &str) -> Option<String> {
     if !safe_slug(slug) || !safe_urn_id(id) {
         return None;
     }
-    let native = format!("st.{slug}.{id}");
+    let native = format!("st.{slug}.{}", id.replace(':', "."));
     (native.len() <= 128).then_some(native)
 }
 
-pub(crate) fn urn_from_station_native(native: &str) -> Option<String> {
-    let rest = native.strip_prefix("st.")?;
-    let (slug, id) = rest.split_once('.')?;
-    (safe_slug(slug) && safe_urn_id(id)).then(|| format!("{URN_PREFIX}{slug}:{id}"))
+/// `(slug, id)` of `st.{slug}.{id}`, with the `:` of the id restored.
+pub(crate) fn station_key(native: &str) -> Option<(String, String)> {
+    let (slug, id) = native.strip_prefix("st.")?.split_once('.')?;
+    let id = id.replace('.', ":");
+    (safe_slug(slug) && safe_urn_id(&id)).then(|| (slug.to_owned(), id))
 }
 
 fn entry_from_item(item: &Value, art_base: &str) -> Option<(String, Mix)> {
@@ -68,8 +69,8 @@ fn entry_from_item(item: &Value, art_base: &str) -> Option<(String, Mix)> {
         }
         if let Some(art) = item
             .get("artwork_url")
-            .or_else(|| item.get("calculated_artwork_url"))
             .and_then(Value::as_str)
+            .or_else(|| item.get("calculated_artwork_url").and_then(Value::as_str))
             .and_then(extract_art_key)
         {
             if let Some(url) = resolve_art_url(art_base, &art) {
@@ -138,10 +139,23 @@ mod tests {
         let native = station_native_from_urn(urn);
         assert_eq!(native.as_deref(), Some("st.track-stations.101"));
         assert_eq!(
-            urn_from_station_native("st.track-stations.101").as_deref(),
-            Some(urn)
+            station_key("st.track-stations.101"),
+            Some(("track-stations".to_owned(), "101".to_owned()))
+        );
+        let nested = "soundcloud:system-playlists:personalized-tracks::demo-user:101";
+        let native = station_native_from_urn(nested);
+        assert_eq!(
+            native.as_deref(),
+            Some("st.personalized-tracks..demo-user.101")
+        );
+        assert_eq!(
+            native.as_deref().and_then(station_key),
+            Some((
+                "personalized-tracks".to_owned(),
+                ":demo-user:101".to_owned()
+            ))
         );
         assert_eq!(station_native_from_urn("soundcloud:playlists:101"), None);
-        assert_eq!(urn_from_station_native("st.bad/../x"), None);
+        assert_eq!(station_key("st.bad/../x"), None);
     }
 }

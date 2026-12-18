@@ -161,9 +161,9 @@ pub(crate) fn route(
                 }]
             }))
         }
-        p if p.starts_with("/playlists/soundcloud:system-playlists:") => ok(&json!({
-            "kind": "playlist",
-            "id": 9001,
+        p if p.starts_with("/system-playlists/soundcloud:system-playlists:") => ok(&json!({
+            "kind": "system-playlist",
+            "id": p.trim_start_matches("/system-playlists/"),
             "title": "System Station",
             "user": user(7, "SoundCloud"),
             "tracks": [

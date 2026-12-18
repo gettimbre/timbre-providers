@@ -19,8 +19,9 @@ Public SoundCloud catalog without an account; an optional OAuth token opens
   `unavailable.preview_only`.
 - Mixes and stations: `mixes` reads `/mixed-selections` when linked (empty
   without an OAuth token) and encodes system playlist URNs
-  `soundcloud:system-playlists:{slug}:{id}` as `st.{slug}.{id}` (no `:`).
-  `station` reads `/playlists/soundcloud:system-playlists:{slug}:{id}` for
+  `soundcloud:system-playlists:{slug}:{id}` as `st.{slug}.{id}`, with every
+  `:` as `.`. `station` reads `/system-playlists/{urn}`, and
+  `/playlists/{urn}` when that answers 404, for
   listed stations, `track-stations`, and `artist-stations`, and continues from
   `/tracks/{last}/related` once the station playlist ends. Live
   `/mixed-selections` and system playlist shapes are unverified against a real

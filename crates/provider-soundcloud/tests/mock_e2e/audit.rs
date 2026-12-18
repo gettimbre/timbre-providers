@@ -183,3 +183,19 @@ fn limit_200_playlists_pages_include_likes_without_off_by_one() -> Result<(), St
     assert_eq!(seen, expected);
     Ok(())
 }
+
+#[test]
+fn one_item_pages_reach_the_playlists_after_likes() -> Result<(), String> {
+    let server = MockScServer::start()?;
+    let mut p = spawn_for(&server)?;
+    let resp = p
+        .rpc(
+            "collections",
+            Some(&demo_account()),
+            &json!({ "collection_kind": "playlists", "limit": 1, "offset": 0 }),
+        )?
+        .map_err(|e| format!("collections: {e}"))?;
+    assert_eq!(natives(&resp), ["pl.likes"]);
+    assert_eq!(resp.get("has_more"), Some(&json!(true)));
+    Ok(())
+}
