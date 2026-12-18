@@ -5,7 +5,7 @@
 use crate::catalog::Api;
 use crate::mixes::home_entries;
 use crate::model::Native;
-use crate::parse::{Kind, continuation, items};
+use crate::parse::{Kind, find_key, items, radio_continuation};
 use crate::wire::{PRIVATE, PUBLIC, item_to_wire};
 use serde_json::{Value, json};
 use timbre_provider_sdk::PluginError;
@@ -27,7 +27,7 @@ fn safe_playlist_id(raw: &str) -> bool {
 
 fn safe_continuation(raw: &str) -> bool {
     !raw.is_empty()
-        && raw.len() <= 1024
+        && raw.len() <= 4096
         && !raw.contains("..")
         && !raw.contains('|')
         && raw.bytes().all(|b| {
@@ -66,23 +66,31 @@ impl Session {
     }
 }
 
-fn find_radio_playlist(v: &Value, depth: usize) -> Option<String> {
+fn find_playlist(v: &Value, prefix: &str, depth: usize) -> Option<String> {
     if depth > 64 {
         return None;
     }
     match v {
         Value::Object(m) => {
             if let Some(id) = m.get("playlistId").and_then(Value::as_str)
-                && (id.starts_with("RDEM") || id.starts_with("RDAM") || id.starts_with("RD"))
+                && id.starts_with(prefix)
                 && safe_playlist_id(id)
             {
                 return Some(id.to_owned());
             }
-            m.values().find_map(|c| find_radio_playlist(c, depth + 1))
+            m.values().find_map(|c| find_playlist(c, prefix, depth + 1))
         }
-        Value::Array(a) => a.iter().find_map(|c| find_radio_playlist(c, depth + 1)),
+        Value::Array(a) => a.iter().find_map(|c| find_playlist(c, prefix, depth + 1)),
         _ => None,
     }
+}
+
+/// The artist's own radio. Song menus on the same page carry `RDAMVM` ids and
+/// featured playlists `RDCLAK` ids; neither is the artist radio.
+fn artist_radio(page: &Value) -> Option<String> {
+    find_key(page, "startRadioButton", 0)
+        .and_then(|b| find_playlist(b, "RD", 0))
+        .or_else(|| find_playlist(page, "RDEM", 0))
 }
 
 fn resolve_start(
@@ -123,7 +131,7 @@ fn resolve_start(
         Native::Track(video_id) => Ok((format!("RDAMVM{video_id}"), Some(video_id), false)),
         Native::Artist(artist_id) => {
             let page = api.browse(&artist_id, None)?;
-            let radio = find_radio_playlist(&page, 0).ok_or_else(|| {
+            let radio = artist_radio(&page).ok_or_else(|| {
                 PluginError::invalid_request(format!("artist `{artist_id}` has no radio station"))
             })?;
             Ok((radio, None, false))
@@ -159,7 +167,7 @@ fn fetch_batch(
         .map(|i| item_to_wire(&i, scope, None, api.origin()))
         .collect();
     let next_token =
-        continuation(&resp).filter(|t| safe_continuation(t) && Some(t.as_str()) != token);
+        radio_continuation(&resp).filter(|t| safe_continuation(t) && Some(t.as_str()) != token);
     let session = Session {
         playlist_id: playlist_id.to_owned(),
         continuation: next_token,
@@ -211,6 +219,20 @@ pub(crate) fn station(api: &Api<'_>, params: &Value) -> Result<Value, PluginErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artist_radio_ignores_song_and_featured_playlists() {
+        let menu = |id: &str| json!({ "watchEndpoint": { "playlistId": id } });
+        let page = json!({
+            "contents": [menu("RDAMVMTrackOne001"), menu("RDCLAK5uy_featured"), menu("RDEMartist2")],
+            "header": { "startRadioButton": menu("RDEMartist1") }
+        });
+        assert_eq!(artist_radio(&page).as_deref(), Some("RDEMartist1"));
+        let no_button = json!({ "contents": [menu("RDAMVMTrackOne001"), menu("RDEMartist2")] });
+        assert_eq!(artist_radio(&no_button).as_deref(), Some("RDEMartist2"));
+        let none = json!({ "contents": [menu("RDAMVMTrackOne001")] });
+        assert_eq!(artist_radio(&none), None);
+    }
 
     #[test]
     fn session_roundtrips_and_rejects_forged_values() {

@@ -4,7 +4,7 @@
 
 use crate::catalog::Api;
 use crate::model::{Native, PROVIDER_ID, art_url};
-use crate::parse::{best_art, text};
+use crate::parse::{best_art, continuation, text};
 use crate::wire::PRIVATE;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -13,6 +13,8 @@ use timbre_provider_sdk::mixes::{Mix, mixes_response};
 
 const MAX_MIXES: usize = 100;
 const MAX_DEPTH: usize = 96;
+/// The "Mixed for you" shelf is not always on the first page of Home.
+const HOME_PAGES: usize = 3;
 
 #[derive(Clone)]
 pub(crate) struct MixEntry {
@@ -43,19 +45,9 @@ fn is_supermix(title: &str) -> bool {
     title.to_ascii_lowercase().contains("supermix")
 }
 
-fn is_personal_mix(id: &str, title: &str) -> bool {
-    let lower = title.to_ascii_lowercase();
-    if is_supermix(title)
-        || lower.starts_with("my mix ")
-        || lower == "my mix"
-        || lower.contains("discover mix")
-        || lower.contains("new release mix")
-        || lower.contains("archive mix")
-        || lower.contains("replay mix")
-    {
-        return true;
-    }
-    id.starts_with("RDTMAK") || id.starts_with("RDAMPL")
+/// Titles are free text: anybody can publish a playlist named "Discover Mix".
+fn is_personal_mix(id: &str) -> bool {
+    id.starts_with("RDTMAK")
 }
 
 fn extract_playlist_id(r: &Value) -> Option<String> {
@@ -73,7 +65,7 @@ fn extract_playlist_id(r: &Value) -> Option<String> {
 fn extract_entry(r: &Value) -> Option<MixEntry> {
     let id = extract_playlist_id(r)?;
     let title = text(r.get("title")).trim().to_owned();
-    if title.is_empty() || !is_personal_mix(&id, &title) {
+    if title.is_empty() || !is_personal_mix(&id) {
         return None;
     }
     let is_station = is_supermix(&title);
@@ -132,7 +124,17 @@ pub(crate) fn home_entries(api: &Api<'_>) -> Result<Vec<MixEntry>, PluginError> 
     if api.session.is_none() {
         return Ok(Vec::new());
     }
-    let resp = api.browse("FEmusic_home", None)?;
+    let mut resp = api.browse("FEmusic_home", None)?;
+    for _ in 1..HOME_PAGES {
+        let entries = parse_home_entries(&resp);
+        if !entries.is_empty() {
+            return Ok(entries);
+        }
+        let Some(token) = continuation(&resp) else {
+            break;
+        };
+        resp = api.browse("FEmusic_home", Some(&token))?;
+    }
     Ok(parse_home_entries(&resp))
 }
 
@@ -202,6 +204,10 @@ mod tests {
                                     "title": { "runs": [{ "text": "My Supermix" }] },
                                     "subtitle": { "runs": [{ "text": "For you" }] },
                                     "navigationEndpoint": { "watchPlaylistEndpoint": { "playlistId": "RDTMAK5uy_super" } }
+                                }},
+                                { "musicTwoRowItemRenderer": {
+                                    "title": { "runs": [{ "text": "Discover Mix 2024" }] },
+                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPLsomebody_else" } }
                                 }},
                                 { "musicTwoRowItemRenderer": {
                                     "title": { "runs": [{ "text": "Random Album" }] },

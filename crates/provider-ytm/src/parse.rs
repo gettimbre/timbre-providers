@@ -284,6 +284,16 @@ pub(crate) fn continuation(root: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Token of a radio queue, which `next` answers under its own key.
+pub(crate) fn radio_continuation(root: &Value) -> Option<String> {
+    find_key(root, "nextRadioContinuationData", 0)
+        .and_then(|c| c.get("continuation"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| continuation(root))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -52,7 +52,7 @@ fn watch_next_cont(queue: &[&str], tabs: Vec<Value>, cont: Option<&str>) -> Valu
     if let (Some(tok), Some(map)) = (cont, panel_obj.as_object_mut()) {
         map.insert(
             "continuations".into(),
-            json!([{ "nextContinuationData": { "continuation": tok } }]),
+            json!([{ "nextRadioContinuationData": { "continuation": tok } }]),
         );
     }
     let mut all = vec![
