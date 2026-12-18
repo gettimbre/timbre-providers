@@ -2,9 +2,9 @@
 //! `videoplayback` media host. Cookies with `SAPISID=good` count as signed in.
 
 use crate::fixtures::{
-    ALBUM, ARTIST, PL_PRIVATE, PL_PUBLIC, V_OK, V_TWO, account_menu, album_card, album_page,
-    artist_page, artist_row, audio, grid, logged_out, player, playlist_card, playlist_page,
-    search_page, song_row,
+    ALBUM, ARTIST, PL_PRIVATE, PL_PUBLIC, PLAIN_VISITOR, V_BUCKET, V_CIPHER, V_OK, V_TWO,
+    account_menu, album_card, album_page, artist_page, artist_row, audio, grid, logged_out, player,
+    playlist_card, playlist_page, search_page, song_row,
 };
 use crate::fixtures_discovery::{
     TIMED_VISITOR, lyrics_page, music_app_lyrics, next_page, related_page,
@@ -28,6 +28,7 @@ pub(crate) struct Stats {
     pub(crate) music_app_lyrics: AtomicUsize,
     pub(crate) music_app_cookies: AtomicUsize,
     pub(crate) new_visitors: AtomicUsize,
+    pub(crate) new_player_visitors: AtomicUsize,
     pub(crate) bodies: Mutex<Vec<Value>>,
 }
 
@@ -202,7 +203,29 @@ fn route(req: &Req, stats: &Stats, media: &[u8], base: &str) -> Reply {
         "next" => ok(&next_page(s("videoId"), s("playlistId"))),
         "player" => {
             stats.player_calls.fetch_add(1, Ordering::Relaxed);
-            ok(&player(s("videoId"), base, 4_102_444_800))
+            let video = s("videoId");
+            if video != V_BUCKET {
+                return ok(&player(video, base, 4_102_444_800));
+            }
+            let visitor = req
+                .body
+                .pointer("/context/client/visitorData")
+                .and_then(Value::as_str);
+            // The second new visitor is the first to get plain URLs.
+            let plain = match visitor {
+                Some(v) => v == PLAIN_VISITOR,
+                None => stats.new_player_visitors.fetch_add(1, Ordering::Relaxed) == 1,
+            };
+            let (as_video, id) = if plain {
+                (V_OK, PLAIN_VISITOR)
+            } else {
+                (V_CIPHER, "CgtTeW50aENpcGhlcg")
+            };
+            let mut page = player(as_video, base, 4_102_444_800);
+            if let Some(map) = page.as_object_mut() {
+                map.insert("responseContext".into(), json!({ "visitorData": id }));
+            }
+            ok(&page)
         }
         "browse" if s("browseId").starts_with("MPLYt_") && client_name(req) == "ANDROID_MUSIC" => {
             stats.music_app_lyrics.fetch_add(1, Ordering::Relaxed);

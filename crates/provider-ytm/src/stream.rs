@@ -133,7 +133,7 @@ impl Streamer {
         pin: Option<&str>,
         accept: &[(String, String)],
     ) -> Result<Resolved, PluginError> {
-        let resp = request(web, id)?;
+        let resp = request(web, id, pin)?;
         let blocked = match playability(&resp) {
             Playability::Final(e) => return Err(e),
             Playability::Blocked(e) => Some(e),

@@ -11,6 +11,10 @@ library, optional `yt-dlp` fallback for audio.
   fallback. Stream URLs are bound to the egress IP that resolved them, so
   under `TIMBRE_PROXY_URL` or `TIMBRE_YTM_DELIVERY=proxied` the plugin serves
   `proxied` bytes itself; otherwise `http` pinned by itag (`variant`).
+- Plain stream URLs in a `/player` answer depend on the visitor id, an
+  upstream experiment. An answer without them is asked again as a new visitor,
+  three in all (`player.rs`); one that got them is kept in memory until it
+  stops. `TIMBRE_YTM_VISITOR_DATA` pins the visitor and turns this off.
 - yt-dlp: found via `TIMBRE_YTDLP_BIN` (local paths only, not a setup
   field) or `PATH`, off with `TIMBRE_YTM_YTDLP=off`, started through the SDK
   spawner. Only numeric itags reach `-f` (`pinned_itag`); the proxy goes

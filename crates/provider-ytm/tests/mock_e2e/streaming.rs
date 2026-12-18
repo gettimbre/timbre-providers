@@ -1,7 +1,9 @@
 //! `locate` (pinned `http` and `proxied`), byte-exact `read`, URL refresh,
 //! closed unavailability codes and the `yt-dlp` fallback.
 
-use crate::fixtures::{AUDIO_SIZE, V_AGE, V_BOT, V_CIPHER, V_GEO, V_GONE, V_OK, V_PREM, audio};
+use crate::fixtures::{
+    AUDIO_SIZE, V_AGE, V_BOT, V_BUCKET, V_CIPHER, V_GEO, V_GONE, V_OK, V_PREM, audio,
+};
 use crate::mock_server::MockYtm;
 use crate::{GOOD_COOKIE, account, code, fake_ytdlp, ok, spawn};
 use serde_json::{Value, json};
@@ -140,6 +142,38 @@ fn unavailable_videos_map_to_closed_codes() -> Result<(), String> {
         let r = p.rpc("locate", None, &json!({ "native": format!("t.{v}") }))?;
         assert_eq!(code(r), Some(expected.to_owned()), "{v}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_visitor_without_plain_urls_is_replaced_and_a_good_one_kept() -> Result<(), String> {
+    let server = MockYtm::start()?;
+    let mut p = spawn(&server, "http", false, &[])?;
+    let t = json!({ "native": format!("t.{V_BUCKET}") });
+    for calls in [2, 3, 4] {
+        let loc = ok(p.rpc("locate", None, &t)?)?;
+        assert_eq!(loc.pointer("/http/variant"), Some(&json!("251")));
+        assert_eq!(server.stats.player_calls.load(Ordering::Relaxed), calls);
+    }
+    assert_eq!(
+        server.stats.new_player_visitors.load(Ordering::Relaxed),
+        2,
+        "later calls reuse the visitor that got URLs"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_configured_visitor_is_never_replaced() -> Result<(), String> {
+    let server = MockYtm::start()?;
+    let env = [("TIMBRE_YTM_VISITOR_DATA", "CgtTeW50aFBpbm5lZA")];
+    let mut p = spawn(&server, "http", false, &env)?;
+    let t = json!({ "native": format!("t.{V_BUCKET}") });
+    assert_eq!(
+        code(p.rpc("locate", None, &t)?),
+        Some("upstream.cipher".into())
+    );
+    assert_eq!(server.stats.player_calls.load(Ordering::Relaxed), 1);
     Ok(())
 }
 

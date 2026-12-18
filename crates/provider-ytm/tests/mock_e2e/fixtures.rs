@@ -11,6 +11,10 @@ pub(crate) const V_GONE: &str = "TrackGone01";
 pub(crate) const V_AGE: &str = "TrackAge001";
 pub(crate) const V_BOT: &str = "TrackBot001";
 pub(crate) const V_CIPHER: &str = "TrackCph001";
+/// Has plain stream URLs only for some visitors, like `PLAIN_VISITOR`.
+pub(crate) const V_BUCKET: &str = "TrackBkt001";
+/// The visitor id the mock player answers with plain stream URLs.
+pub(crate) const PLAIN_VISITOR: &str = "CgtTeW50aFBsYWlu";
 pub(crate) const ALBUM: &str = "MPREb_SynthAlbum1";
 pub(crate) const ARTIST: &str = "UCSynthArtist0000001";
 pub(crate) const SIMILAR: &str = "UCSynthSimilar000001";

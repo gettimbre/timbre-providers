@@ -125,6 +125,8 @@ pub(crate) struct WebClient {
     pub(crate) cfg: Config,
     /// An anonymous visitor id the music app answered with timed lyrics.
     pub(crate) lyrics_visitor: std::sync::Mutex<Option<String>>,
+    /// An anonymous visitor id the player answered with plain stream URLs.
+    pub(crate) player_visitor: std::sync::Mutex<Option<String>>,
 }
 
 pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
@@ -294,6 +296,7 @@ impl WebClient {
             media,
             cfg,
             lyrics_visitor: std::sync::Mutex::new(None),
+            player_visitor: std::sync::Mutex::new(None),
         })
     }
 

@@ -4,7 +4,11 @@
 use crate::client::{Client, WebClient};
 use crate::codes;
 use serde_json::{Value, json};
+use std::sync::PoisonError;
 use timbre_provider_sdk::PluginError;
+
+/// Visitors tried per call before an answer without plain URLs is final.
+const VISITOR_TRIES: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Format {
@@ -192,7 +196,60 @@ pub(crate) fn choose(
     })
 }
 
-pub(crate) fn request(web: &WebClient, video_id: &str) -> Result<Value, PluginError> {
+/// Whether the answer lists formats but none of the wanted ones has a plain URL.
+fn without_urls(resp: &Value, pin: Option<&str>) -> bool {
+    let mut wanted = formats(resp)
+        .into_iter()
+        .filter(|f| pin.is_none_or(|p| f.itag.to_string() == p || f.format_id() == p))
+        .peekable();
+    wanted.peek().is_some() && wanted.all(|f| f.url.is_none())
+}
+
+/// `/player` for `video_id`. Whether the formats carry plain URLs depends on
+/// the anonymous visitor, an upstream experiment bucket, so an answer without
+/// them is asked again as a new visitor and one that got them is kept.
+pub(crate) fn request(
+    web: &WebClient,
+    video_id: &str,
+    pin: Option<&str>,
+) -> Result<Value, PluginError> {
+    let kept = || {
+        web.player_visitor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    let configured = web.cfg.visitor_data.as_deref();
+    let mut visitor = configured.map(str::to_owned).or_else(|| kept().clone());
+    let mut resp = request_as(web, video_id, visitor.as_deref())?;
+    if configured.is_some() {
+        return Ok(resp);
+    }
+    for _ in 1..VISITOR_TRIES {
+        if !without_urls(&resp, pin) {
+            break;
+        }
+        if visitor.take().is_some() {
+            *kept() = None;
+        }
+        resp = request_as(web, video_id, None)?;
+    }
+    if visitor.is_none() && formats(&resp).iter().any(|f| f.url.is_some()) {
+        let answered = resp
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && v.len() <= 1024);
+        if let Some(id) = answered {
+            *kept() = Some(id.to_owned());
+        }
+    }
+    Ok(resp)
+}
+
+fn request_as(
+    web: &WebClient,
+    video_id: &str,
+    visitor: Option<&str>,
+) -> Result<Value, PluginError> {
     let mut body = json!({
         "videoId": video_id,
         "contentCheckOk": true,
@@ -205,7 +262,7 @@ pub(crate) fn request(web: &WebClient, video_id: &str) -> Result<Value, PluginEr
             json!({ "poToken": tok }),
         );
     }
-    web.post("player", &[], body, Client::AndroidVr, None)
+    web.post_as("player", &[], body, Client::AndroidVr, None, visitor)
 }
 
 #[cfg(test)]
