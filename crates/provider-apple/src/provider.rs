@@ -6,9 +6,8 @@
 use crate::catalog::{Api, fetch, search};
 use crate::client::{AppleClient, Config, parse_user_token};
 use crate::codes;
-use crate::discovery;
-use crate::library;
 use crate::model::{Native, PROVIDER_ID, art_url, target};
+use crate::{discovery, library, mixes, station};
 use serde_json::{Value, json};
 use timbre_provider_sdk::{
     AuthKind, Capability, PROTOCOL_VERSION, PluginError, PluginHello, ProviderHandler, Request,
@@ -61,6 +60,8 @@ impl ProviderHandler for AppleProvider {
                 Capability::Album,
                 Capability::Artist,
                 Capability::Related,
+                Capability::Station,
+                Capability::Mixes,
             ],
             fetch_hosts: vec![
                 "*.mzstatic.com".to_owned(),
@@ -105,6 +106,8 @@ impl ProviderHandler for AppleProvider {
             "album" => discovery::album(&api, p)?,
             "artist" => discovery::artist(&api, p)?,
             "related" => discovery::related(&api, p)?,
+            "station" => station::station(&api, p)?,
+            "mixes" => mixes::mixes(&api)?,
             "lyrics" => discovery::lyrics(&api, p)?,
             "locate" => Self::locate(p)?,
             other => {

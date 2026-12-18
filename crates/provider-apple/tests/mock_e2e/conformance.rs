@@ -87,6 +87,8 @@ fn passes_timbre_plugin_conformance_cli() -> Result<(), String> {
         "ops.album",
         "ops.artist",
         "ops.related",
+        "ops.station",
+        "ops.mixes",
         "items.metadata_types",
         "stream.cancel_race",
     ] {

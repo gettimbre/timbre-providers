@@ -110,13 +110,14 @@ fn hello_contract_is_account_optional_and_zero_drm_bypass() -> Result<(), String
         Capability::Album,
         Capability::Artist,
         Capability::Related,
+        Capability::Station,
+        Capability::Mixes,
     ] {
         assert!(caps.contains(&present), "missing {present:?}");
     }
     for absent in [
         Capability::Read,
         Capability::Timed,
-        Capability::Station,
         Capability::LibraryWrite,
     ] {
         assert!(!caps.contains(&absent), "{absent:?} must not be declared");

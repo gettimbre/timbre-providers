@@ -27,5 +27,13 @@ Timbre, with zero DRM bypass.
   refused with `upstream.foreign_url`). Web JWT asset discovery stays on
   `music.apple.com` / `*.apple.com` over HTTPS. Structs holding tokens redact
   them in `Debug`.
+- Mixes and stations: `mixes` reads `/v1/me/recommendations` when linked
+  (empty without `Media-User-Token`, never `auth.required`), exposing stations
+  as `st.<id>` and recommendation playlists as `playlist` items. `station`
+  resolves track/artist seeds through `/v1/catalog/{sf}/{songs,artists}/{id}/station`
+  and pages tracks via `POST /v1/me/stations/next-tracks/{id}` with ISRC and
+  duration preserved for Smart Source Resolver. `locate` keeps answering
+  `unavailable.drm`. Live recommendations and station endpoints are unverified
+  against a real account in this task.
 - Mock overrides: `TIMBRE_APPLE_API_BASE`, `TIMBRE_APPLE_WEB_BASE` and
   `TIMBRE_APPLE_ART_BASE` are read only with the `mock-endpoints` feature.

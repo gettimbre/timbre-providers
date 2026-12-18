@@ -26,6 +26,7 @@ pub(crate) struct Stats {
     pub(crate) bloated_library_includes: AtomicUsize,
     pub(crate) rate_limited_hits: AtomicUsize,
     pub(crate) busy_attempts: AtomicUsize,
+    pub(crate) station_next_hits: AtomicUsize,
     pub(crate) rotated_jwt: AtomicBool,
 }
 
@@ -91,6 +92,7 @@ impl Drop for MockApple {
 }
 
 struct Req {
+    method: String,
     path: String,
     query: HashMap<String, String>,
     headers: HashMap<String, String>,
@@ -135,7 +137,9 @@ fn handle_conn(mut stream: TcpStream, stats: &Stats) -> std::io::Result<()> {
     if reader.read_line(&mut first)? == 0 {
         return Ok(());
     }
-    let raw_target = first.split_whitespace().nth(1).unwrap_or("/");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_owned();
+    let raw_target = parts.next().unwrap_or("/");
     let mut headers = HashMap::new();
     let mut line = String::new();
     while reader.read_line(&mut line)? > 2 {
@@ -155,6 +159,7 @@ fn handle_conn(mut stream: TcpStream, stats: &Stats) -> std::io::Result<()> {
     });
 
     let req = Req {
+        method,
         path,
         query,
         headers,
@@ -306,8 +311,53 @@ fn route_me(req: &Req, stats: &Stats) -> Resp {
             let all = vec![library_song_linked(sf), library_song_uploaded()];
             paged_data(req, &all, path)
         }
+        "/v1/me/recommendations" => recommendations_resp(),
+        path if path.starts_with("/v1/me/stations/next-tracks/") && req.method == "POST" => {
+            let hit = stats.station_next_hits.fetch_add(1, Ordering::Relaxed);
+            let tracks = if hit.is_multiple_of(2) {
+                vec![song_dawn(sf), song_noon(sf)]
+            } else {
+                vec![song_dusk(sf), song_starlight(sf)]
+            };
+            Resp::json(200, &json!({ "data": tracks }))
+        }
         _ => Resp::json(404, &json!({ "errors": [{ "status": "404" }] })),
     }
+}
+
+fn recommendations_resp() -> Resp {
+    Resp::json(
+        200,
+        &json!({
+            "data": [{
+                "id": "rec-1",
+                "type": "personal-recommendation",
+                "attributes": { "title": { "stringForDisplay": "Made for You" } },
+                "relationships": {
+                    "contents": {
+                        "data": [
+                            {
+                                "id": "ra.u-personal1",
+                                "type": "stations",
+                                "attributes": {
+                                    "name": "My Station",
+                                    "editorialNotes": { "short": "Made for you" }
+                                }
+                            },
+                            {
+                                "id": PLAYLIST_ID,
+                                "type": "playlists",
+                                "attributes": {
+                                    "name": "Favorites Mix",
+                                    "description": { "short": "Weekly favorites" }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }]
+        }),
+    )
 }
 
 fn route_catalog(sf: &str, sub: &str, req: &Req, stats: &Stats) -> Resp {
@@ -322,6 +372,14 @@ fn route_catalog(sf: &str, sub: &str, req: &Req, stats: &Stats) -> Resp {
         "songs/1002" => Resp::json(200, &json!({ "data": [song_noon(sf)] })),
         "songs/1003" => Resp::json(200, &json!({ "data": [song_dusk(sf)] })),
         "songs/1004" => Resp::json(200, &json!({ "data": [song_starlight(sf)] })),
+        "songs/1001/station" => Resp::json(
+            200,
+            &json!({ "data": [{ "id": "ra.s-1001", "type": "stations", "attributes": { "name": "Dawn Station" } }] }),
+        ),
+        "artists/201/station" => Resp::json(
+            200,
+            &json!({ "data": [{ "id": "ra.a-201", "type": "stations", "attributes": { "name": "Night Glass Station" } }] }),
+        ),
         "songs/1001/syllable-lyrics" => Resp::json(
             200,
             &json!({ "data": [{ "id": "1001", "type": "syllable-lyrics", "attributes": { "ttml": SYLLABLE_TTML } }] }),

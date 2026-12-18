@@ -84,6 +84,18 @@ impl<'a> Api<'a> {
             .get_json(&format!("/v1/me{subpath}"), query, Some(tok))
     }
 
+    pub(crate) fn me_post(
+        &self,
+        subpath: &str,
+        query: &[(&str, String)],
+        body: &Value,
+        what: &str,
+    ) -> Result<Value, PluginError> {
+        let tok = self.require_user_token(what)?;
+        self.client
+            .post_json(&format!("/v1/me{subpath}"), query, body, Some(tok))
+    }
+
     pub(crate) fn art_base(&self) -> Option<&str> {
         self.client.art_base()
     }

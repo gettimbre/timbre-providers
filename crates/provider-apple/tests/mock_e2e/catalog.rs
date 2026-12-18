@@ -244,3 +244,89 @@ fn art_url_resolves_mzstatic_and_rejects_invalid_keys() -> Result<(), String> {
     assert_eq!(code(&bad).as_deref(), Some("invalid_request"));
     Ok(())
 }
+
+#[test]
+fn mixes_and_station_require_user_token_and_preserve_isrc_and_duration() -> Result<(), String> {
+    let server = MockApple::start()?;
+    let mut p = spawn(&server, Some(DEV_JWT_V1), Some("us"))?;
+    let acct = account(GOOD_USER_TOKEN);
+
+    let anon = ok(p.rpc("mixes", None, &json!({}))?)?;
+    assert_eq!(anon, json!({ "mixes": [] }));
+
+    let feed = ok(p.rpc("mixes", Some(&acct), &json!({}))?)?;
+    let entries: Vec<(&str, &str)> = feed
+        .get("mixes")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some((
+                m.get("mix").and_then(serde_json::Value::as_str)?,
+                m.pointer("/item/native")
+                    .and_then(serde_json::Value::as_str)?,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [("station", "st.ra.u-personal1"), ("playlist", PLAYLIST_ID)]
+    );
+
+    let start = ok(p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "start", "station": { "native": "st.ra.u-personal1" } }),
+    )?)?;
+    assert_eq!(natives(&start), ["t.1001", "t.1002"]);
+    let first = item(&start, "t.1001").cloned().unwrap_or_default();
+    assert_eq!(at(&first, "/isrc"), "USAM12400001");
+    assert_eq!(at(&first, "/duration_ms"), 201_400);
+
+    let sess = start
+        .get("session")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing session")?;
+    let next = ok(p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "next", "session": sess }),
+    )?)?;
+    assert_eq!(natives(&next), ["t.1003", "t.1004"]);
+
+    let by_track = ok(p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "start", "seed": { "native": "t.1001" } }),
+    )?)?;
+    assert_eq!(natives(&by_track), ["t.1001", "t.1002"]);
+
+    let by_artist = ok(p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "start", "seed": { "native": "ar.201" } }),
+    )?)?;
+    assert_eq!(natives(&by_artist), ["t.1003", "t.1004"]);
+
+    let drm = p.rpc(
+        "locate",
+        Some(&acct),
+        &json!({ "native": "t.1001", "accept": [] }),
+    )?;
+    assert_eq!(code(&drm).as_deref(), Some("unavailable.drm"));
+
+    let forged_session = p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "next", "session": "apple|../bad|1" }),
+    )?;
+    assert_eq!(code(&forged_session).as_deref(), Some("invalid_request"));
+
+    let forged_station = p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "start", "station": { "native": "st.../bad" } }),
+    )?;
+    assert_eq!(code(&forged_station).as_deref(), Some("invalid_request"));
+    Ok(())
+}

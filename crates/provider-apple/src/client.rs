@@ -228,7 +228,32 @@ impl AppleClient {
                 pairs.append_pair("l", lang);
             }
         }
-        self.get_url_json(parsed.as_str(), user_token)
+        self.request_url_json("GET", parsed.as_str(), None, user_token)
+    }
+
+    /// Perform an authenticated Apple Music API `POST` on `{api_base}{path}`.
+    pub(crate) fn post_json(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        body: &Value,
+        user_token: Option<&str>,
+    ) -> Result<Value, PluginError> {
+        let base = format!("{}{path}", self.cfg.api_base.trim_end_matches('/'));
+        let mut parsed =
+            Url::parse(&base).map_err(|_| PluginError::internal("failed to construct API URL"))?;
+        {
+            let mut pairs = parsed.query_pairs_mut();
+            for (k, v) in query {
+                pairs.append_pair(k, v);
+            }
+            if let Some(lang) = self.cfg.lang.as_deref()
+                && !query.iter().any(|(k, _)| *k == "l")
+            {
+                pairs.append_pair("l", lang);
+            }
+        }
+        self.request_url_json("POST", parsed.as_str(), Some(body), user_token)
     }
 
     /// Follow an upstream `next` cursor URL after verifying it stays on the API origin.
@@ -238,15 +263,17 @@ impl AppleClient {
         user_token: Option<&str>,
     ) -> Result<Value, PluginError> {
         let url = self.resolve_api_url(next)?;
-        self.get_url_json(&url, user_token)
+        self.request_url_json("GET", &url, None, user_token)
     }
 
-    /// Execute a `GET` request against an absolute Apple Music API URL,
+    /// Execute a `GET` or `POST` request against an absolute Apple Music API URL,
     /// enforcing origin checks, automatic public web JWT discovery/rotation on
     /// `401`/`403`, and `429 Retry-After` backoff.
-    pub(crate) fn get_url_json(
+    fn request_url_json(
         &self,
+        method: &str,
         raw_url: &str,
+        body: Option<&Value>,
         user_token: Option<&str>,
     ) -> Result<Value, PluginError> {
         if !self.is_api_url(raw_url) {
@@ -254,8 +281,8 @@ impl AppleClient {
         }
         let mut active_dev = self.ensure_dev_token(None)?;
         for token_attempt in 0_u8..2 {
-            let (status, retry_after, body) =
-                self.send_with_retry(raw_url, &active_dev, user_token)?;
+            let (status, retry_after, resp_body) =
+                self.send_with_retry(method, raw_url, body, &active_dev, user_token)?;
             if matches!(status, 401 | 403)
                 && token_attempt == 0
                 && self.cfg.dev_token.is_none()
@@ -265,7 +292,7 @@ impl AppleClient {
                 active_dev = refreshed;
                 continue;
             }
-            return decode_api_response(status, retry_after, &body, user_token.is_some());
+            return decode_api_response(status, retry_after, &resp_body, user_token.is_some());
         }
         Err(PluginError::new(
             codes::UPSTREAM_HTTP,
@@ -362,25 +389,47 @@ impl AppleClient {
 
     fn send_with_retry(
         &self,
+        method: &str,
         url: &str,
+        body: Option<&Value>,
         dev_token: &str,
         user_token: Option<&str>,
     ) -> Result<(u16, Option<u64>, String), PluginError> {
         let started = Instant::now();
         let path = url_path_only(url);
         for attempt in 0_u8..=MAX_RETRIES {
-            let mut req = self
-                .agent
-                .get(url)
-                .header("Authorization", &format!("Bearer {dev_token}"))
-                .header("Origin", API_ORIGIN_HEADER)
-                .header("Referer", API_REFERER_HEADER)
-                .header("Accept", "application/json")
-                .header("User-Agent", DEFAULT_USER_AGENT);
-            if let Some(mut_tok) = user_token {
-                req = req.header("Media-User-Token", mut_tok);
-            }
-            let resp = match req.call() {
+            let resp = if method == "POST" {
+                let mut req = self
+                    .agent
+                    .post(url)
+                    .header("Authorization", &format!("Bearer {dev_token}"))
+                    .header("Origin", API_ORIGIN_HEADER)
+                    .header("Referer", API_REFERER_HEADER)
+                    .header("Accept", "application/json")
+                    .header("User-Agent", DEFAULT_USER_AGENT);
+                if let Some(mut_tok) = user_token {
+                    req = req.header("Media-User-Token", mut_tok);
+                }
+                if let Some(payload) = body {
+                    req.send_json(payload)
+                } else {
+                    req.send_empty()
+                }
+            } else {
+                let mut req = self
+                    .agent
+                    .get(url)
+                    .header("Authorization", &format!("Bearer {dev_token}"))
+                    .header("Origin", API_ORIGIN_HEADER)
+                    .header("Referer", API_REFERER_HEADER)
+                    .header("Accept", "application/json")
+                    .header("User-Agent", DEFAULT_USER_AGENT);
+                if let Some(mut_tok) = user_token {
+                    req = req.header("Media-User-Token", mut_tok);
+                }
+                req.call()
+            };
+            let resp = match resp {
                 Ok(resp) => resp,
                 Err(err) => {
                     let reason = transport_reason(&err);
