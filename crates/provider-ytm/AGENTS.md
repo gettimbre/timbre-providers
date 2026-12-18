@@ -29,3 +29,11 @@ library, optional `yt-dlp` fallback for audio.
   new ones. `TIMBRE_YTM_VISITOR_DATA` overrides that. Lines go out with
   `start_ms` only when every line has a cue; anything else falls back to the
   `WEB_REMIX` description shelf as plain text.
+- Mixes and stations: `mixes` browses `FEmusic_home` with the linked session
+  (empty without one, never `auth.required`), returning My Supermix as a
+  `station` (`st.<id>`) and My Mix / Discover / New Release / Archive / Replay
+  playlists as `playlist` (`pl.<id>`). `station` starts Supermix when called
+  without seed/station, `RDAMVM<videoId>` for a track seed, the artist page's
+  radio playlist id for an artist seed, and continues via `next` continuation
+  tokens in `session`. Live `FEmusic_home` and artist radio shapes are
+  unverified against a real account in this task.

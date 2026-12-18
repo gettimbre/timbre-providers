@@ -5,13 +5,13 @@ use crate::auth::Session;
 use crate::catalog::{Api, fetch, search};
 use crate::client::{Config, WebClient, logged_in};
 use crate::codes;
-use crate::discovery;
 use crate::library::{LibraryCache, collection_items, collections};
 use crate::model::{PROVIDER_ID, art_url};
 use crate::pager::Pager;
 use crate::parse::text;
 use crate::stream::Streamer;
 use crate::ytdlp::YtDlp;
+use crate::{discovery, mixes, station};
 use serde_json::{Value, json};
 use timbre_provider_sdk::{
     AccountContext, AuthKind, Capability, Delivery, PROTOCOL_VERSION, PluginError, PluginHello,
@@ -191,7 +191,9 @@ impl ProviderHandler for YtmProvider {
                 Capability::Album,
                 Capability::Artist,
                 Capability::Related,
+                Capability::Station,
                 Capability::TypedCollections,
+                Capability::Mixes,
             ],
             fetch_hosts: vec![
                 "*.googlevideo.com".to_owned(),
@@ -231,6 +233,8 @@ impl ProviderHandler for YtmProvider {
             "album" => self.with_api(ctx, &req, |a| discovery::album(a, p))?,
             "artist" => self.with_api(ctx, &req, |a| discovery::artist(a, p))?,
             "related" => self.with_api(ctx, &req, |a| discovery::related(a, p))?,
+            "station" => self.with_api(ctx, &req, |a| station::station(a, p))?,
+            "mixes" => self.with_api(ctx, &req, mixes::mixes)?,
             "collection_items" => {
                 self.with_api(ctx, &req, |a| collection_items(a, &self.pager, p))?
             }

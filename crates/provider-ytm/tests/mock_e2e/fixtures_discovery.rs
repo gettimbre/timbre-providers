@@ -46,11 +46,18 @@ fn panel(video: &str) -> Value {
     } })
 }
 
-fn watch_next(queue: &[&str], tabs: Vec<Value>) -> Value {
+fn watch_next_cont(queue: &[&str], tabs: Vec<Value>, cont: Option<&str>) -> Value {
     let rows: Vec<Value> = queue.iter().map(|v| panel(v)).collect();
+    let mut panel_obj = json!({ "contents": rows });
+    if let (Some(tok), Some(map)) = (cont, panel_obj.as_object_mut()) {
+        map.insert(
+            "continuations".into(),
+            json!([{ "nextContinuationData": { "continuation": tok } }]),
+        );
+    }
     let mut all = vec![
         json!({ "tabRenderer": { "title": "Up next", "content": { "musicQueueRenderer": {
-        "content": { "playlistPanelRenderer": { "contents": rows } } } } } }),
+        "content": { "playlistPanelRenderer": panel_obj } } } } }),
     ];
     all.extend(tabs);
     json!({ "contents": { "singleColumnMusicWatchNextResultsRenderer": { "tabbedRenderer": {
@@ -59,21 +66,65 @@ fn watch_next(queue: &[&str], tabs: Vec<Value>) -> Value {
 
 /// `V_OK` has lyrics and a related tab; `V_TWO` has neither, so related
 /// falls back to the radio queue.
-pub(crate) fn next_page(video: &str, playlist: &str) -> Value {
+pub(crate) fn next_page(video: &str, playlist: &str, token: Option<&str>) -> Value {
+    if let Some(tok) = token {
+        if tok == "ytm-st-p2" {
+            return watch_next_cont(&["TrackNex004", "TrackNex005"], Vec::new(), None);
+        }
+        return watch_next_cont(&["TrackNex006"], Vec::new(), None);
+    }
     if playlist.starts_with("RDAMVM") {
-        return watch_next(&[video, V_GEO, "TrackThr003"], Vec::new());
+        return watch_next_cont(
+            &[video, V_GEO, "TrackThr003"],
+            Vec::new(),
+            Some("ytm-st-p2"),
+        );
+    }
+    if playlist.starts_with("RDTMAK") || playlist.starts_with("RDEM") {
+        return watch_next_cont(&[V_OK, V_TWO], Vec::new(), Some("ytm-st-p2"));
     }
     let lyrics = [V_OK, V_SYNC, V_FLAKY]
         .contains(&video)
         .then(|| format!("MPLYt_{video}"));
     let related = (video != V_TWO).then(|| format!("MPTRt_{video}"));
-    watch_next(
+    watch_next_cont(
         &[video],
         vec![
             tab("Lyrics", lyrics, "MUSIC_PAGE_TYPE_TRACK_LYRICS"),
             tab("Related", related, "MUSIC_PAGE_TYPE_TRACK_RELATED"),
         ],
+        None,
     )
+}
+
+pub(crate) fn home_page() -> Value {
+    json!({ "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [{ "tabRenderer": {
+        "content": { "sectionListRenderer": { "contents": [{ "musicCarouselShelfRenderer": {
+            "header": { "musicCarouselShelfBasicHeaderRenderer": {
+                "title": { "runs": [{ "text": "Mixed for you" }] }
+            } },
+            "contents": [
+                { "musicTwoRowItemRenderer": {
+                    "title": { "runs": [{ "text": "My Supermix" }] },
+                    "subtitle": { "runs": [{ "text": "Endless mix" }] },
+                    "navigationEndpoint": { "watchPlaylistEndpoint": { "playlistId": "RDTMAK5uy_super" } },
+                    "thumbnailRenderer": thumb("supermix")
+                } },
+                { "musicTwoRowItemRenderer": {
+                    "title": { "runs": [{ "text": "My Mix 1" }] },
+                    "subtitle": { "runs": [{ "text": "Synth" }] },
+                    "navigationEndpoint": { "browseEndpoint": { "browseId": "VLRDTMAK5uy_mix1" } },
+                    "thumbnailRenderer": thumb("mix1")
+                } },
+                { "musicTwoRowItemRenderer": {
+                    "title": { "runs": [{ "text": "Discover Mix" }] },
+                    "subtitle": { "runs": [{ "text": "Weekly picks" }] },
+                    "navigationEndpoint": { "browseEndpoint": { "browseId": "VLRDTMAK5uy_disc" } },
+                    "thumbnailRenderer": thumb("disc")
+                } }
+            ]
+        } }] } }
+    } }] } } })
 }
 
 /// The visitor id the mock music app answers with cues.

@@ -166,6 +166,7 @@ pub(crate) fn artist_page() -> Value {
             "title": { "runs": [{ "text": "Synth Artist" }] },
             "description": { "runs": [{ "text": "Synthetic artist biography" }] },
             "subscriptionButton": { "subscribeButtonRenderer": { "subscriberCountText": { "runs": [{ "text": "1.2M" }] } } },
+            "startRadioButton": { "buttonRenderer": { "navigationEndpoint": { "watchEndpoint": { "playlistId": "RDEMartist_radio_1" } } } },
             "thumbnail": thumb("artist") } },
         "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [{ "tabRenderer": { "content": { "sectionListRenderer": { "contents": [
             { "musicShelfRenderer": { "contents": [song_row(V_OK, true, None)] } },

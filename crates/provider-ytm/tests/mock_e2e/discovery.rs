@@ -256,3 +256,94 @@ fn v2_metadata_keys_are_well_typed_and_scoped() -> Result<(), String> {
     assert_eq!(natives(&signed), natives(&all));
     Ok(())
 }
+
+#[test]
+fn mixes_and_station_cover_home_seeds_continuation_and_forged_inputs() -> Result<(), String> {
+    let server = MockYtm::start()?;
+    let mut p = spawn(&server, "http", false, &[])?;
+    let acct = account(GOOD_COOKIE);
+
+    let anon = ok(p.rpc("mixes", None, &json!({}))?)?;
+    assert_eq!(anon, json!({ "mixes": [] }));
+
+    let feed = ok(p.rpc("mixes", Some(&acct), &json!({}))?)?;
+    let entries: Vec<(&str, &str)> = feed
+        .get("mixes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some((
+                m.get("mix").and_then(Value::as_str)?,
+                m.pointer("/item/native").and_then(Value::as_str)?,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("station", "st.RDTMAK5uy_super"),
+            ("playlist", "pl.RDTMAK5uy_mix1"),
+            ("playlist", "pl.RDTMAK5uy_disc"),
+        ]
+    );
+
+    let by_id = ok(p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "start", "station": { "native": "st.RDTMAK5uy_super" } }),
+    )?)?;
+    assert_eq!(natives(&by_id), [format!("t.{V_OK}"), format!("t.{V_TWO}")]);
+    let sess = by_id
+        .get("session")
+        .and_then(Value::as_str)
+        .ok_or("missing session")?;
+    let cont = ok(p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "next", "session": sess }),
+    )?)?;
+    assert_eq!(natives(&cont), ["t.TrackNex004", "t.TrackNex005"]);
+
+    let track_seed = ok(p.rpc(
+        "station",
+        None,
+        &json!({ "action": "start", "seed": target(&format!("t.{V_OK}")) }),
+    )?)?;
+    assert_eq!(
+        natives(&track_seed),
+        [
+            format!("t.{V_OK}"),
+            format!("t.{V_GEO}"),
+            "t.TrackThr003".to_owned()
+        ]
+    );
+
+    let artist_seed = ok(p.rpc(
+        "station",
+        None,
+        &json!({ "action": "start", "seed": target(&format!("ar.{ARTIST}")) }),
+    )?)?;
+    assert_eq!(
+        natives(&artist_seed),
+        [format!("t.{V_OK}"), format!("t.{V_TWO}")]
+    );
+
+    assert_eq!(
+        code(p.rpc(
+            "station",
+            Some(&acct),
+            &json!({ "action": "next", "session": "ytm|c|../bad|" })
+        )?),
+        Some("invalid_request".into())
+    );
+    assert_eq!(
+        code(p.rpc(
+            "station",
+            Some(&acct),
+            &json!({ "action": "start", "station": { "native": "st.../bad" } })
+        )?),
+        Some("invalid_request".into())
+    );
+    Ok(())
+}

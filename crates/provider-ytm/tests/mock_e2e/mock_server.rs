@@ -7,7 +7,7 @@ use crate::fixtures::{
     playlist_card, playlist_page, search_page, song_row,
 };
 use crate::fixtures_discovery::{
-    TIMED_VISITOR, lyrics_page, music_app_lyrics, next_page, related_page,
+    TIMED_VISITOR, home_page, lyrics_page, music_app_lyrics, next_page, related_page,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -200,7 +200,7 @@ fn route(req: &Req, stats: &Stats, media: &[u8], base: &str) -> Reply {
             _ => ok(&logged_out()),
         },
         "search" => route_search(s("query"), s("params"), token, stats),
-        "next" => ok(&next_page(s("videoId"), s("playlistId"))),
+        "next" => ok(&next_page(s("videoId"), s("playlistId"), token)),
         "player" => {
             stats.player_calls.fetch_add(1, Ordering::Relaxed);
             let video = s("videoId");
@@ -307,6 +307,7 @@ fn route_browse(id: &str, token: Option<&str>, signed_in: bool) -> Reply {
     match id {
         ALBUM => ok(&album_page()),
         ARTIST => ok(&artist_page()),
+        "FEmusic_home" => ok(&home_page()),
         "FEmusic_liked_playlists" => ok(&grid(
             &[
                 playlist_card("LM", "Liked Music"),
@@ -317,6 +318,7 @@ fn route_browse(id: &str, token: Option<&str>, signed_in: bool) -> Reply {
         "FEmusic_liked_albums" => ok(&grid(&[album_card()], None)),
         "FEmusic_library_corpus_artists" => ok(&grid(&[artist_row(ARTIST, "Synth Artist")], None)),
         "VLLM" => ok(&playlist_page("LM", 0, false)),
+        "VLRDTMAK5uy_mix1" | "VLRDTMAK5uy_disc" => ok(&playlist_page("mix1", 0, false)),
         _ if id == format!("VL{PL_PRIVATE}") => ok(&playlist_page(PL_PRIVATE, 0, true)),
         _ if id == format!("VL{PL_PUBLIC}") => ok(&playlist_page(PL_PUBLIC, 0, false)),
         _ => Reply(404, Vec::new(), Vec::new()),
