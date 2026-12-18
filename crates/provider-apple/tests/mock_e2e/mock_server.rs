@@ -29,6 +29,7 @@ pub(crate) struct Stats {
     pub(crate) station_next_hits: AtomicUsize,
     pub(crate) rotated_jwt: AtomicBool,
     pub(crate) large_library: AtomicBool,
+    pub(crate) storefront_down: AtomicBool,
 }
 
 pub(crate) struct MockApple {
@@ -232,6 +233,9 @@ fn route(req: &Req, stats: &Stats) -> Resp {
         }
     }
 
+    if req.path == "/v1/me/storefront" && stats.storefront_down.load(Ordering::Relaxed) {
+        return Resp::json(403, &json!({ "errors": [{ "status": "403" }] }));
+    }
     if req.path.starts_with("/v1/me/") {
         return route_me(req, stats);
     }

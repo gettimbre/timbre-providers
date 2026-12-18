@@ -127,6 +127,23 @@ fn account_linking_accepts_token_and_cookie_header_and_detects_storefront() -> R
 }
 
 #[test]
+fn a_failed_storefront_lookup_does_not_pin_the_account_to_us() -> Result<(), String> {
+    let server = MockApple::start()?;
+    let mut p = spawn(&server, Some(DEV_JWT_V1), None)?;
+    let acct = account(GOOD_USER_TOKEN);
+    let mut search = || {
+        let query = json!({ "query": "dawn", "kinds": ["track"] });
+        let found = ok(p.rpc("search", Some(&acct), &query)?)?;
+        Ok::<_, String>(at(&found, "/items/0/ext/storefront").clone())
+    };
+    server.stats.storefront_down.store(true, Ordering::Relaxed);
+    assert_eq!(search()?, "us");
+    server.stats.storefront_down.store(false, Ordering::Relaxed);
+    assert_eq!(search()?, "kz");
+    Ok(())
+}
+
+#[test]
 fn linked_library_lists_playlists_songs_albums_artists_and_collection_items() -> Result<(), String>
 {
     let server = MockApple::start()?;

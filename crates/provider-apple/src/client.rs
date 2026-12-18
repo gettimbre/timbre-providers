@@ -33,7 +33,7 @@ const RETRY_BUDGET: Duration = Duration::from_secs(8);
 const TOKEN_ROTATION_COOLDOWN: Duration = Duration::from_mins(10);
 const STOREFRONT_CAP: usize = 256;
 const STOREFRONT_TTL: Duration = Duration::from_mins(30);
-const STOREFRONT_NEGATIVE_TTL: Duration = Duration::from_secs(60);
+const STOREFRONT_RETRY_TTL: Duration = Duration::from_secs(60);
 const MAX_WEB_SCRIPTS: usize = 12;
 const MAX_WEB_REDIRECTS: u8 = 3;
 const MAX_ASSET_BYTES: u64 = 16 * 1024 * 1024;
@@ -347,15 +347,27 @@ impl AppleClient {
             self.remember_storefront(key, sf.clone(), now);
             sf
         } else {
-            // Cache the fallback briefly so a failing endpoint is not hit on every call.
-            self.remember_storefront_ttl(
-                key,
-                DEFAULT_STOREFRONT.to_owned(),
-                now,
-                STOREFRONT_NEGATIVE_TTL,
-            );
-            DEFAULT_STOREFRONT.to_owned()
+            // `us` is a guess here: cached, it would give a listener from
+            // another country the wrong catalog after the endpoint recovers.
+            self.last_storefront(&key, Instant::now())
+                .unwrap_or_else(|| DEFAULT_STOREFRONT.to_owned())
         }
+    }
+
+    /// Last known storefront of an account whose lookup just failed. An
+    /// expired one is kept a little longer so that a failing endpoint is not
+    /// hit on every call.
+    fn last_storefront(&self, key: &StorefrontKey, now: Instant) -> Option<String> {
+        let mut guard = self
+            .storefronts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.get_mut(key)?;
+        if now.saturating_duration_since(entry.stored_at) >= entry.ttl {
+            entry.stored_at = now;
+            entry.ttl = STOREFRONT_RETRY_TTL;
+        }
+        Some(entry.storefront.clone())
     }
 
     fn cached_storefront(&self, key: &StorefrontKey, now: Instant) -> Option<String> {
@@ -370,16 +382,6 @@ impl AppleClient {
     }
 
     fn remember_storefront(&self, key: StorefrontKey, storefront: String, now: Instant) {
-        self.remember_storefront_ttl(key, storefront, now, STOREFRONT_TTL);
-    }
-
-    fn remember_storefront_ttl(
-        &self,
-        key: StorefrontKey,
-        storefront: String,
-        now: Instant,
-        ttl: Duration,
-    ) {
         let mut guard = self
             .storefronts
             .lock()
@@ -401,7 +403,7 @@ impl AppleClient {
             StorefrontEntry {
                 storefront,
                 stored_at: now,
-                ttl,
+                ttl: STOREFRONT_TTL,
             },
         );
     }
@@ -1588,18 +1590,17 @@ mod tests {
         assert_eq!(client.cached_storefront(&k1, now).as_deref(), Some("kz"));
         assert_eq!(client.cached_storefront(&k2, now), None);
         assert_eq!(client.cached_storefront(&k3, now), None);
-        let k_neg = storefront_key("acct-neg", "token-neg-000000000000");
-        client.remember_storefront_ttl(
-            k_neg.clone(),
-            DEFAULT_STOREFRONT.to_owned(),
-            now,
-            STOREFRONT_NEGATIVE_TTL,
-        );
-        assert_eq!(client.cached_storefront(&k_neg, now).as_deref(), Some("us"));
-        assert_eq!(
-            client.cached_storefront(&k_neg, now + STOREFRONT_NEGATIVE_TTL),
-            None
-        );
+
+        // A failed lookup leaves a valid entry alone and extends an expired
+        // one by the short retry interval.
+        assert_eq!(client.last_storefront(&k2, now), None);
+        assert_eq!(client.last_storefront(&k1, now).as_deref(), Some("kz"));
+        let expired = now + STOREFRONT_TTL;
+        assert_eq!(client.cached_storefront(&k1, expired), None);
+        assert_eq!(client.last_storefront(&k1, expired).as_deref(), Some("kz"));
+        let hit = |at| client.cached_storefront(&k1, at);
+        assert_eq!(hit(expired).as_deref(), Some("kz"));
+        assert_eq!(hit(expired + STOREFRONT_RETRY_TTL), None);
 
         for i in 0..STOREFRONT_CAP + 8 {
             let k = storefront_key(&format!("acct-{i}"), "token-c-000000000000");
