@@ -234,7 +234,9 @@ impl ProviderHandler for SoundCloudProvider {
                 Capability::Album,
                 Capability::Artist,
                 Capability::Related,
+                Capability::Station,
                 Capability::TypedCollections,
+                Capability::Mixes,
             ],
             fetch_hosts: vec!["*.sndcdn.com".to_owned(), "*.soundcloud.cloud".to_owned()],
             account_optional: true,
@@ -260,6 +262,10 @@ impl ProviderHandler for SoundCloudProvider {
             "album" => album(&self.client, &req.params, oauth).map(ResponseOutcome::json),
             "artist" => artist(&self.client, &req.params, oauth).map(ResponseOutcome::json),
             "related" => related(&self.client, &req.params, oauth).map(ResponseOutcome::json),
+            "station" => {
+                crate::station::station(&self.client, &req.params, oauth).map(ResponseOutcome::json)
+            }
+            "mixes" => crate::mixes::mixes(&self.client, oauth).map(ResponseOutcome::json),
             "locate" => self
                 .streamer
                 .locate(&req.params, account_id, oauth)

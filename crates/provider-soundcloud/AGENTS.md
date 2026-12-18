@@ -17,5 +17,13 @@ Public SoundCloud catalog without an account; an optional OAuth token opens
   backoff retries, and mid-stream manifest refresh on expired CDN URLs.
   Encrypted HLS is `unavailable.drm`; a 30 s snippet is
   `unavailable.preview_only`.
+- Mixes and stations: `mixes` reads `/mixed-selections` when linked (empty
+  without an OAuth token) and encodes system playlist URNs
+  `soundcloud:system-playlists:{slug}:{id}` as `st.{slug}.{id}` (no `:`).
+  `station` reads `/playlists/soundcloud:system-playlists:{slug}:{id}` for
+  listed stations, `track-stations`, and `artist-stations`, and continues from
+  `/tracks/{last}/related` once the station playlist ends. Live
+  `/mixed-selections` and system playlist shapes are unverified against a real
+  account in this task.
 - `secret_token` and `track_authorization` are redacted in `Debug`
   (`model.rs`); keep that for any new field of the same kind.

@@ -204,3 +204,85 @@ fn bitrate_comes_from_the_preset() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn mixes_and_station_encode_urns_and_continue_from_related() -> Result<(), String> {
+    let server = MockScServer::start()?;
+    let mut p = spawn_for(&server)?;
+    let acct = demo_account();
+
+    let anon = ok(p.rpc("mixes", None, &json!({}))?)?;
+    assert_eq!(anon, json!({ "mixes": [] }));
+
+    let feed = ok(p.rpc("mixes", Some(&acct), &json!({}))?)?;
+    let entries: Vec<(&str, &str)> = feed
+        .get("mixes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some((
+                m.get("mix").and_then(Value::as_str)?,
+                m.pointer("/item/native").and_then(Value::as_str)?,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("station", "st.daily-drops.42"),
+            ("station", "st.weekly-wave.42"),
+        ]
+    );
+
+    let start = ok(p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "start", "station": { "native": "st.daily-drops.42" } }),
+    )?)?;
+    assert_eq!(natives(&start, "items"), ["t.101", "t.103"]);
+    let sess = start
+        .get("session")
+        .and_then(Value::as_str)
+        .ok_or("missing session")?;
+    let next = ok(p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "next", "session": sess }),
+    )?)?;
+    assert_eq!(natives(&next, "items"), ["t.101", "t.109"]);
+
+    let by_track = ok(p.rpc(
+        "station",
+        None,
+        &json!({ "action": "start", "seed": { "native": "t.101" } }),
+    )?)?;
+    assert_eq!(natives(&by_track, "items"), ["t.101", "t.103"]);
+
+    let by_artist = ok(p.rpc(
+        "station",
+        None,
+        &json!({ "action": "start", "seed": { "native": "ar.7" } }),
+    )?)?;
+    assert_eq!(natives(&by_artist, "items"), ["t.101", "t.103"]);
+
+    let forged_session = p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "next", "session": "sc|p|../bad.1|0|" }),
+    )?;
+    assert_eq!(
+        forged_session.err().and_then(|e| e.get("code").cloned()),
+        Some(json!("invalid_request"))
+    );
+    let forged_station = p.rpc(
+        "station",
+        Some(&acct),
+        &json!({ "action": "start", "station": { "native": "st.bad/../x" } }),
+    )?;
+    assert_eq!(
+        forged_station.err().and_then(|e| e.get("code").cloned()),
+        Some(json!("invalid_request"))
+    );
+    Ok(())
+}

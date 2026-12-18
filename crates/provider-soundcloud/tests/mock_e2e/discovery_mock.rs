@@ -136,6 +136,41 @@ pub(crate) fn route(
         "/users/8/toptracks" => ok(&page(&[], None)),
         "/users/8/tracks" => ok(&page(&[track_json(103, "Fallback Upload", base)], None)),
         "/playlists/601" => ok(&album_set(base)),
+        "/mixed-selections" => {
+            if auth != Some(format!("OAuth {VALID_OAUTH_TOKEN}").as_str()) {
+                return Some((401, "application/json", None, "{}".to_owned()));
+            }
+            ok(&json!({
+                "collection": [{
+                    "urn": "soundcloud:selections:personalized",
+                    "title": "Made for you",
+                    "items": {
+                        "collection": [
+                            {
+                                "urn": "soundcloud:system-playlists:daily-drops:42",
+                                "title": "Daily Drops",
+                                "description": "Fresh picks"
+                            },
+                            {
+                                "urn": "soundcloud:system-playlists:weekly-wave:42",
+                                "title": "Weekly Wave",
+                                "description": "Your week in sound"
+                            }
+                        ]
+                    }
+                }]
+            }))
+        }
+        p if p.starts_with("/playlists/soundcloud:system-playlists:") => ok(&json!({
+            "kind": "playlist",
+            "id": 9001,
+            "title": "System Station",
+            "user": user(7, "SoundCloud"),
+            "tracks": [
+                track_json(101, "Station Track One", base),
+                track_json(103, "Station Track Two", base)
+            ]
+        })),
         "/tracks/101/related" => {
             let offset: usize = query
                 .get("offset")

@@ -12,10 +12,12 @@ mod hls;
 mod likes;
 mod locate;
 mod meta;
+mod mixes;
 mod model;
 mod provider;
 mod search;
 mod setup;
+mod station;
 mod stream;
 mod wire;
 
