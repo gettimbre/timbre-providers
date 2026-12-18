@@ -13,7 +13,16 @@ pub(crate) enum Native {
     Album(String),
     Artist(String),
     Playlist(String),
+    Mix(String),
     Favorites,
+}
+
+fn mix_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 fn digits(s: &str) -> bool {
@@ -35,6 +44,7 @@ impl Native {
             "ar" if digits(id) => Some(Self::Artist(id.to_owned())),
             "pl" if id == FAVORITES => Some(Self::Favorites),
             "pl" if uuid_like(id) => Some(Self::Playlist(id.to_ascii_lowercase())),
+            "mix" if mix_id(id) => Some(Self::Mix(id.to_owned())),
             _ => None,
         }
     }

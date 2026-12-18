@@ -114,6 +114,7 @@ pub(crate) fn fetch_one(api: &Api<'_>, native: &Native) -> Result<Option<Value>,
         Native::Playlist(id) => skip_missing(api.get(&format!("/playlists/{id}"), &[]))?
             .and_then(|p| meta::playlist(&p, playlist_scope(&p), &api.art)),
         Native::Favorites => Some(favorites_wire()),
+        Native::Mix(_) => None,
     };
     Ok(found)
 }

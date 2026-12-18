@@ -103,6 +103,14 @@ pub(crate) fn collection_items(api: &Api<'_>, params: &Value) -> Result<Value, P
                 .collect();
             Ok(paged(&block, offset, &items))
         }
+        Native::Mix(id) => {
+            let block = api.page(&format!("/mixes/{id}/items"), offset, limit, &[])?;
+            let items: Vec<Value> = raw_items(&block)
+                .iter()
+                .filter_map(|t| meta::track(t, None, PRIVATE, &api.art))
+                .collect();
+            Ok(paged(&block, offset, &items))
+        }
         Native::Album(id) => {
             let album = api.get(&format!("/albums/{id}"), &[])?;
             let (raw, total) = album_items(api, &id, offset, limit)?;
@@ -137,10 +145,8 @@ fn favorite(api: &Api<'_>, target: &Native, add: bool) -> Result<(), PluginError
         Native::Album(id) => ("albums", "albumIds", id),
         Native::Artist(id) => ("artists", "artistIds", id),
         Native::Playlist(id) => ("playlists", "uuids", id),
-        Native::Favorites => {
-            return Err(PluginError::invalid_request(
-                "cannot like the favorites list",
-            ));
+        Native::Favorites | Native::Mix(_) => {
+            return Err(PluginError::invalid_request("cannot like this collection"));
         }
     };
     let uid = api.user_id()?;

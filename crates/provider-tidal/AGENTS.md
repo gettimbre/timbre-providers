@@ -16,4 +16,11 @@ client id.
   `TIMBRE_TIDAL_DELIVERY=proxied` (`=http` forces `http`); segmented DASH is
   always `proxied`, concatenating init and media segments (`pump.rs`). Any
   encrypted stream is `unavailable.drm`.
+- Mixes and stations: `mixes` reads `/v1/pages/my_collection_my_mixes` (empty
+  without an account) and emits `mix.<id>` playlist items readable via
+  `collection_items` (`/v1/mixes/{id}/items`). `station` serves
+  `/v1/tracks/{id}/radio` and `/v1/artists/{id}/radio` with the offset carried
+  in `session`; calling `start` without seed or station seeds from the user's
+  first favorite track. Live mixes page and artist radio shapes are unverified
+  against a real account in this task.
 - Playlist edits are ETag-guarded; a mismatch answers `upstream.conflict`.

@@ -13,10 +13,12 @@ mod discovery;
 mod library;
 mod manifest;
 mod meta;
+mod mixes;
 mod model;
 mod provider;
 mod pump;
 mod setup;
+mod station;
 mod stream;
 mod token;
 

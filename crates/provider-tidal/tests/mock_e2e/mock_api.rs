@@ -132,6 +132,21 @@ pub(crate) fn api(req: &Req, path: &str, stats: &Stats, base: &str) -> Reply {
         ["tracks", "2001", "radio"] => {
             ok(&page(&tracks(&[2001, 2002, 2003]), offset, limit, false))
         }
+        ["artists", "4001", "radio"] => ok(&page(&tracks(&[2002, 2003]), offset, limit, false)),
+        ["pages", "my_collection_my_mixes"] => ok(&json!({
+            "rows": [{
+                "modules": [{
+                    "pagedList": {
+                        "items": [
+                            { "id": "001ab2cd", "mixType": "DAILY_MIX", "title": "My Mix 1", "subTitle": "Synth" },
+                            { "id": "002ef3gh", "mixType": "DISCOVERY_MIX", "title": "My Daily Discovery", "subTitle": "New finds" }
+                        ]
+                    }
+                }]
+            }]
+        })),
+        ["mixes", "001ab2cd", "items"] => ok(&page(&tracks(&[2001, 2002]), offset, limit, false)),
+        ["mixes", "002ef3gh", "items"] => ok(&page(&tracks(&[2003]), offset, limit, false)),
         ["albums", "3001"] => ok(&album()),
         ["albums", "3001", "items"] => ok(&page(&tracks(&[2001, 2002, 2003]), offset, limit, true)),
         ["artists", "4001" | "4002" | "4003"] => ok(&artist(

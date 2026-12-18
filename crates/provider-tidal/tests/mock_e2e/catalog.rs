@@ -202,3 +202,73 @@ fn related_radio_and_lyrics() -> Result<(), String> {
     assert_eq!(at(&none, "/lyrics"), json!([]));
     Ok(())
 }
+
+#[test]
+fn mixes_and_station_cover_mix_items_radio_seeds_and_forged_inputs() -> Result<(), String> {
+    let server = MockTidal::start()?;
+    let mut p = spawn(&server, "http", &[])?;
+    let a = account();
+
+    let anon = ok(p.rpc("mixes", None, &json!({}))?)?;
+    assert_eq!(anon, json!({ "mixes": [] }));
+
+    let feed = ok(p.rpc("mixes", Some(&a), &json!({}))?)?;
+    let entries: Vec<(&str, &str)> = feed
+        .get("mixes")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some((
+                m.get("mix").and_then(serde_json::Value::as_str)?,
+                m.pointer("/item/native")
+                    .and_then(serde_json::Value::as_str)?,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [("playlist", "mix.001ab2cd"), ("playlist", "mix.002ef3gh")]
+    );
+
+    let mix_tracks = ok(p.rpc(
+        "collection_items",
+        Some(&a),
+        &json!({ "native": "mix.001ab2cd", "limit": 5, "offset": 0 }),
+    )?)?;
+    assert_eq!(natives(&mix_tracks), ["t.2001", "t.2002"]);
+
+    let start = ok(p.rpc("station", Some(&a), &json!({ "action": "start" }))?)?;
+    assert_eq!(natives(&start), ["t.2001", "t.2002", "t.2003"]);
+    let sess = start
+        .get("session")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing session")?;
+    let next = ok(p.rpc(
+        "station",
+        Some(&a),
+        &json!({ "action": "next", "session": sess }),
+    )?)?;
+    assert_eq!(natives(&next), Vec::<String>::new());
+
+    let artist_st = ok(p.rpc(
+        "station",
+        Some(&a),
+        &json!({ "action": "start", "seed": { "native": "ar.4001" } }),
+    )?)?;
+    assert_eq!(natives(&artist_st), ["t.2002", "t.2003"]);
+
+    let forged_session = p.rpc(
+        "station",
+        Some(&a),
+        &json!({ "action": "next", "session": "tidal|t|../1|0" }),
+    )?;
+    assert_eq!(code(forged_session).as_deref(), Some("invalid_request"));
+    let forged_station = p.rpc(
+        "station",
+        Some(&a),
+        &json!({ "action": "start", "station": { "native": "st.invalid.x" } }),
+    )?;
+    assert_eq!(code(forged_station).as_deref(), Some("invalid_request"));
+    Ok(())
+}

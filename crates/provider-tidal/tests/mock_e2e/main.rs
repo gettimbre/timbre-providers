@@ -166,7 +166,7 @@ fn device_flow_pending_then_success() -> Result<(), String> {
 fn missing_client_id_is_clean_config_error_and_hello_still_works() -> Result<(), String> {
     let server = MockTidal::start()?;
     let mut p = spawn(&server, "http", &["TIMBRE_TIDAL_CLIENT_ID"])?;
-    assert_eq!(p.hello.capabilities.len(), 11);
+    assert_eq!(p.hello.capabilities.len(), 13);
     for op in ["search", "account.begin_link"] {
         let r = p.rpc(op, Some(&account()), &json!({ "query": "synth" }))?;
         let err = r.clone().err().unwrap_or_default();
