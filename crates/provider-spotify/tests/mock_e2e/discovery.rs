@@ -264,6 +264,12 @@ fn mixes_station_related_and_spclient_playlist_fallback() -> Result<(), String> 
         Some(&json!("pl.DailyMix00000000000001"))
     );
 
+    server
+        .stats
+        .playlists_forbidden
+        .store(true, Ordering::Relaxed);
+    assert!(p.rpc("mixes", Some(&acct), &json!({}))?.is_err());
+
     // Web API returns 404 for DailyMix00000000000001; plugin falls back to AudioSource/spclient.
     let pl_items = ok(p.rpc(
         "collection_items",

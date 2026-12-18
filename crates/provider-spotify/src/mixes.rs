@@ -46,7 +46,8 @@ pub(crate) fn mixes(api: &Authed<'_>) -> Result<Value, PluginError> {
             ],
         ) {
             Ok(p) => p,
-            Err(e) if e.code.starts_with("auth.") => return Err(e),
+            // An empty `ok` feed would replace the client's stored one.
+            Err(e) if page_idx == 0 || e.code.starts_with("auth.") => return Err(e),
             Err(_) => break,
         };
         let has_more = page.next.is_some();

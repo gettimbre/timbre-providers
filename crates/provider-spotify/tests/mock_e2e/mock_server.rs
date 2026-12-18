@@ -37,6 +37,7 @@ pub(crate) struct Stats {
     pub(crate) catalog_grants: AtomicUsize,
     pub(crate) search_auth: Mutex<Vec<String>>,
     pub(crate) large_library: AtomicBool,
+    pub(crate) playlists_forbidden: AtomicBool,
 }
 
 pub(crate) struct Req {

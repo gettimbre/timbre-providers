@@ -78,7 +78,7 @@ impl Credential {
 }
 
 /// Where rotated credentials go: the host via `CredentialsUpdated`.
-pub(crate) trait CredentialSink {
+pub(crate) trait CredentialSink: Sync {
     fn publish(
         &self,
         account: &str,
@@ -202,7 +202,8 @@ pub(crate) fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
+    use std::sync::{Mutex, PoisonError};
 
     struct FakeRefresher(Cell<u32>);
     impl Refresher for FakeRefresher {
@@ -222,7 +223,7 @@ mod tests {
 
     struct FakeSink {
         accept: bool,
-        seen: RefCell<Vec<(String, u64, String)>>,
+        seen: Mutex<Vec<(String, u64, String)>>,
     }
     impl CredentialSink for FakeSink {
         fn publish(
@@ -232,7 +233,8 @@ mod tests {
             credential: String,
         ) -> Result<bool, PluginError> {
             self.seen
-                .borrow_mut()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
                 .push((account.to_owned(), generation, credential));
             Ok(self.accept)
         }
@@ -274,13 +276,18 @@ mod tests {
             FakeRefresher(Cell::new(0)),
             FakeSink {
                 accept: true,
-                seen: RefCell::default(),
+                seen: Mutex::default(),
             },
         );
         let tm = TokenManager::default();
         let tok = tm.access_token(&acct(now_ms() + 3_600_000, "rt", 3)?, &r, &s, false)?;
         assert_eq!((tok.as_str(), r.0.get()), ("at-0", 0));
-        assert!(s.seen.borrow().is_empty());
+        assert!(
+            s.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -290,13 +297,13 @@ mod tests {
             FakeRefresher(Cell::new(0)),
             FakeSink {
                 accept: true,
-                seen: RefCell::default(),
+                seen: Mutex::default(),
             },
         );
         let tm = TokenManager::default();
         let a = acct(1, "rt", 3)?;
         assert_eq!(tm.access_token(&a, &r, &s, false)?, "at-1");
-        let seen = s.seen.borrow();
+        let seen = s.seen.lock().unwrap_or_else(PoisonError::into_inner);
         let (account, generation, blob) = seen
             .first()
             .ok_or_else(|| PluginError::internal("no publish"))?;
@@ -322,13 +329,20 @@ mod tests {
             FakeRefresher(Cell::new(0)),
             FakeSink {
                 accept: false,
-                seen: RefCell::default(),
+                seen: Mutex::default(),
             },
         );
         let tm = TokenManager::default();
         let a = acct(now_ms() + 3_600_000, "rt", 7)?;
         assert_eq!(tm.access_token(&a, &r, &s, true)?, "at-1");
-        assert_eq!(s.seen.borrow().first().map(|x| x.1), Some(8));
+        assert_eq!(
+            s.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .first()
+                .map(|x| x.1),
+            Some(8)
+        );
         // CAS lost -> nothing cached, the host's credential is used again.
         assert_eq!(tm.access_token(&a, &r, &s, false)?, "at-0");
         Ok(())
@@ -340,7 +354,7 @@ mod tests {
             FakeRefresher(Cell::new(0)),
             FakeSink {
                 accept: true,
-                seen: RefCell::default(),
+                seen: Mutex::default(),
             },
         );
         let tm = TokenManager::default();
@@ -356,7 +370,7 @@ mod tests {
             FakeRefresher(Cell::new(0)),
             FakeSink {
                 accept: true,
-                seen: RefCell::default(),
+                seen: Mutex::default(),
             },
         );
         let err = TokenManager::default().access_token(&acct(1, "revoked", 1)?, &r, &s, false);

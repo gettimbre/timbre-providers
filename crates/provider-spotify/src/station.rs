@@ -12,6 +12,7 @@ use timbre_provider_sdk::mixes::requested_station;
 
 const RADIO_COUNT: usize = 20;
 const MAX_PREV: usize = 20;
+const HYDRATE_PARALLEL: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SeedKind {
@@ -147,6 +148,23 @@ fn parse_seed(api: &Authed<'_>, params: &Value) -> Result<(SeedKind, String), Pl
     }
 }
 
+fn hydrate_one(
+    api: &Authed<'_>,
+    source: &dyn AudioSource,
+    token: &str,
+    id: &str,
+    scope: &str,
+) -> Result<Option<Value>, PluginError> {
+    let track = match api.catalog_get::<Track>(&format!("/tracks/{id}"), &[]) {
+        Ok(t) => Some(t),
+        Err(e) if e.code.starts_with("auth.") => return Err(e),
+        Err(_) => source.track_meta(&api.acct.id, token, id).ok(),
+    };
+    Ok(track.and_then(|t| track_to_wire(&t, scope, None)))
+}
+
+/// The Web API has no batch lookup any more, and a batch fetched one by one
+/// does not fit the host's deadline on a slow link.
 pub(crate) fn hydrate_tracks(
     api: &Authed<'_>,
     source: &dyn AudioSource,
@@ -154,20 +172,58 @@ pub(crate) fn hydrate_tracks(
     scope: &str,
 ) -> Result<Vec<Value>, PluginError> {
     let token = api.token(false)?;
+    let token = token.as_str();
     let mut items = Vec::with_capacity(track_ids.len());
-    for id in track_ids {
-        let track = match api.catalog_get::<Track>(&format!("/tracks/{id}"), &[]) {
-            Ok(t) => Some(t),
-            Err(e) if e.code.starts_with("auth.") => return Err(e),
-            Err(_) => source.track_meta(&api.acct.id, &token, id).ok(),
-        };
-        if let Some(t) = track
-            && let Some(wire) = track_to_wire(&t, scope, None)
-        {
-            items.push(wire);
+    for chunk in track_ids.chunks(HYDRATE_PARALLEL) {
+        let found: Vec<Result<Option<Value>, PluginError>> = std::thread::scope(|s| {
+            let running: Vec<_> = chunk
+                .iter()
+                .map(|id| s.spawn(move || hydrate_one(api, source, token, id, scope)))
+                .collect();
+            running
+                .into_iter()
+                .map(|t| t.join().unwrap_or(Ok(None)))
+                .collect()
+        });
+        for item in found {
+            items.extend(item?);
         }
     }
     Ok(items)
+}
+
+/// The finite playlist behind a track radio, read on from the last track
+/// served so a later batch does not repeat the first one.
+fn playlist_batch(
+    api: &Authed<'_>,
+    source: &dyn AudioSource,
+    token: &str,
+    id: &str,
+    prev: &[String],
+) -> Option<RadioBatch> {
+    let pl_id = source
+        .radio_for_track(&api.acct.id, token, id)
+        .ok()
+        .flatten()?;
+    let all = source
+        .playlist_track_ids(&api.acct.id, token, &pl_id)
+        .ok()?;
+    Some(RadioBatch {
+        track_ids: after_last_served(all, prev),
+        next_page_uri: None,
+    })
+}
+
+fn after_last_served(all: Vec<String>, prev: &[String]) -> Vec<String> {
+    let served = prev
+        .last()
+        .and_then(|last| all.iter().rposition(|t| t == last))
+        .map_or(0, |i| i + 1);
+    all.into_iter()
+        .skip(served)
+        .filter(|t| !prev.contains(t))
+        .take(RADIO_COUNT)
+        .collect()
 }
 
 fn fetch_radio_batch(
@@ -179,33 +235,11 @@ fn fetch_radio_batch(
 ) -> Result<RadioBatch, PluginError> {
     let token = api.token(false)?;
     let uri = kind.uri(id);
-    match source.apollo_station(&api.acct.id, &token, &uri, RADIO_COUNT, prev) {
-        Ok(batch) if !batch.track_ids.is_empty() => Ok(batch),
-        Ok(empty) => {
-            if kind == SeedKind::Track
-                && let Ok(Some(pl_id)) = source.radio_for_track(&api.acct.id, &token, id)
-                && let Ok(track_ids) = source.playlist_track_ids(&api.acct.id, &token, &pl_id)
-            {
-                return Ok(RadioBatch {
-                    track_ids,
-                    next_page_uri: None,
-                });
-            }
-            Ok(empty)
-        }
-        Err(err) => {
-            if kind == SeedKind::Track
-                && let Ok(Some(pl_id)) = source.radio_for_track(&api.acct.id, &token, id)
-                && let Ok(track_ids) = source.playlist_track_ids(&api.acct.id, &token, &pl_id)
-            {
-                return Ok(RadioBatch {
-                    track_ids,
-                    next_page_uri: None,
-                });
-            }
-            Err(err)
-        }
+    let first = source.apollo_station(&api.acct.id, &token, &uri, RADIO_COUNT, prev);
+    if first.as_ref().is_ok_and(|b| !b.track_ids.is_empty()) || kind != SeedKind::Track {
+        return first;
     }
+    playlist_batch(api, source, &token, id, prev).map_or(first, Ok)
 }
 
 fn next_prev(mut old: Vec<String>, batch: &[String]) -> Vec<String> {
@@ -301,6 +335,19 @@ pub(crate) fn related(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_fallback_reads_on_and_then_ends() {
+        let all: Vec<String> = (0..50).map(|i| format!("Track{i}")).collect();
+        let mut prev = Vec::new();
+        let mut served = Vec::new();
+        for _ in 0..4 {
+            let batch = after_last_served(all.clone(), &prev);
+            prev = next_prev(prev, &batch);
+            served.extend(batch);
+        }
+        assert_eq!(served, all);
+    }
 
     #[test]
     fn session_roundtrips_and_rejects_forged_inputs() {

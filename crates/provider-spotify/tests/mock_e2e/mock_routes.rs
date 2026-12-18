@@ -48,6 +48,13 @@ pub(crate) fn extra(req: &Req, stats: &Stats) -> Option<Reply> {
                 b"{\"error\":{\"status\":429}}".to_vec(),
             )
         }
+        ["", "me", "playlists"]
+            if stats
+                .playlists_forbidden
+                .load(std::sync::atomic::Ordering::Relaxed) =>
+        {
+            err(403)
+        }
         ["", "tracks", _]
             if stats
                 .tracks_rate_limited
