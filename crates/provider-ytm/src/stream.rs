@@ -121,7 +121,7 @@ impl Streamer {
         self.lock().insert(
             (account.to_owned(), id.to_owned(), r.format.format_id()),
             r.clone(),
-            |r| r.expires_at_ms <= now_ms() + REFRESH_MARGIN_MS,
+            |r| r.expires_at_ms <= now_ms().saturating_add(REFRESH_MARGIN_MS),
         );
     }
 
@@ -169,8 +169,8 @@ impl Streamer {
             None => None,
         };
         let expires_at_ms = url_expiry_ms(&url)
-            .or_else(|| ttl.map(|t| now_ms() + t))
-            .unwrap_or_else(|| now_ms() + DEFAULT_TTL_MS);
+            .or_else(|| ttl.map(|t| now_ms().saturating_add(t)))
+            .unwrap_or_else(|| now_ms().saturating_add(DEFAULT_TTL_MS));
         let r = Resolved {
             format,
             url,

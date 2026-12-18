@@ -307,6 +307,17 @@ fn should_try_session_api(err: &PluginError) -> bool {
     matches!(err.status, 400 | 404 | 410)
 }
 
+fn fallback_or(
+    res: Result<(Session, Vec<Value>), PluginError>,
+    fallback: Result<(Session, Vec<Value>), PluginError>,
+) -> Result<(Session, Vec<Value>), PluginError> {
+    match res {
+        Err(err) if matches!(err.status, 401 | 403) => Err(err),
+        Ok(val) => Ok(val),
+        Err(_) => fallback,
+    }
+}
+
 fn start_station(
     client: &YmHttpClient,
     station: &str,
@@ -314,9 +325,9 @@ fn start_station(
 ) -> Result<(Session, Vec<Value>), PluginError> {
     match station_batch(client, station, None, token) {
         Ok((s, items)) if !items.is_empty() => Ok((s, items)),
-        Ok(empty) => session_new_batch(client, station, token).or(Ok(empty)),
+        Ok(empty) => fallback_or(session_new_batch(client, station, token), Ok(empty)),
         Err(err) if should_try_session_api(&err) => {
-            session_new_batch(client, station, token).or(Err(err))
+            fallback_or(session_new_batch(client, station, token), Err(err))
         }
         Err(err) => Err(err),
     }
@@ -330,18 +341,18 @@ fn next_station(
     if let Some(rid) = &s.radio_session_id {
         return match session_next_batch(client, s, rid, token) {
             Ok((next, items)) if !items.is_empty() => Ok((next, items)),
-            Ok(empty) => session_new_batch(client, &s.station, token).or(Ok(empty)),
+            Ok(empty) => fallback_or(session_new_batch(client, &s.station, token), Ok(empty)),
             Err(err) if should_try_session_api(&err) => {
-                session_new_batch(client, &s.station, token).or(Err(err))
+                fallback_or(session_new_batch(client, &s.station, token), Err(err))
             }
             Err(err) => Err(err),
         };
     }
     match station_batch(client, &s.station, s.last.as_deref(), token) {
         Ok((next, items)) if !items.is_empty() => Ok((next, items)),
-        Ok(empty) => session_new_batch(client, &s.station, token).or(Ok(empty)),
+        Ok(empty) => fallback_or(session_new_batch(client, &s.station, token), Ok(empty)),
         Err(err) if should_try_session_api(&err) => {
-            session_new_batch(client, &s.station, token).or(Err(err))
+            fallback_or(session_new_batch(client, &s.station, token), Err(err))
         }
         Err(err) => Err(err),
     }
@@ -498,5 +509,31 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks.first().map(|t| t.id.as_str()), Some("101"));
         Ok(())
+    }
+
+    #[test]
+    fn fallback_or_propagates_auth_errors() {
+        let orig = PluginError::new("upstream.http", "missing", false).with_status(404);
+        let unauth = PluginError::new("auth.unauthorized", "expired", false).with_status(401);
+        let forbid = PluginError::new("auth.forbidden", "denied", false).with_status(403);
+        let transient = PluginError::new("upstream.http", "boom", true).with_status(502);
+        assert_eq!(
+            fallback_or(Err(unauth), Err(orig.clone()))
+                .err()
+                .map(|e| e.status),
+            Some(401)
+        );
+        assert_eq!(
+            fallback_or(Err(forbid), Err(orig.clone()))
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+        assert_eq!(
+            fallback_or(Err(transient), Err(orig))
+                .err()
+                .map(|e| e.status),
+            Some(404)
+        );
     }
 }

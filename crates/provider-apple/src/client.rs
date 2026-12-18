@@ -33,6 +33,7 @@ const RETRY_BUDGET: Duration = Duration::from_secs(8);
 const TOKEN_ROTATION_COOLDOWN: Duration = Duration::from_mins(10);
 const STOREFRONT_CAP: usize = 256;
 const STOREFRONT_TTL: Duration = Duration::from_mins(30);
+const STOREFRONT_NEGATIVE_TTL: Duration = Duration::from_secs(60);
 const MAX_WEB_SCRIPTS: usize = 12;
 const MAX_WEB_REDIRECTS: u8 = 3;
 const MAX_ASSET_BYTES: u64 = 16 * 1024 * 1024;
@@ -120,6 +121,7 @@ impl Config {
 struct StorefrontEntry {
     storefront: String,
     stored_at: Instant,
+    ttl: Duration,
 }
 
 type StorefrontKey = (String, [u8; 32]);
@@ -341,12 +343,18 @@ impl AppleClient {
         if let Some(hit) = self.cached_storefront(&key, now) {
             return hit;
         }
-        match self.me_storefront(tok) {
-            Ok((sf, _)) => {
-                self.remember_storefront(key, sf.clone(), now);
-                sf
-            }
-            Err(_) => DEFAULT_STOREFRONT.to_owned(),
+        if let Ok((sf, _)) = self.me_storefront(tok) {
+            self.remember_storefront(key, sf.clone(), now);
+            sf
+        } else {
+            // Cache the fallback briefly so a failing endpoint is not hit on every call.
+            self.remember_storefront_ttl(
+                key,
+                DEFAULT_STOREFRONT.to_owned(),
+                now,
+                STOREFRONT_NEGATIVE_TTL,
+            );
+            DEFAULT_STOREFRONT.to_owned()
         }
     }
 
@@ -357,17 +365,27 @@ impl AppleClient {
             .unwrap_or_else(PoisonError::into_inner);
         guard
             .get(key)
-            .filter(|e| now.saturating_duration_since(e.stored_at) < STOREFRONT_TTL)
+            .filter(|e| now.saturating_duration_since(e.stored_at) < e.ttl)
             .map(|e| e.storefront.clone())
     }
 
     fn remember_storefront(&self, key: StorefrontKey, storefront: String, now: Instant) {
+        self.remember_storefront_ttl(key, storefront, now, STOREFRONT_TTL);
+    }
+
+    fn remember_storefront_ttl(
+        &self,
+        key: StorefrontKey,
+        storefront: String,
+        now: Instant,
+        ttl: Duration,
+    ) {
         let mut guard = self
             .storefronts
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !guard.contains_key(&key) && guard.len() >= STOREFRONT_CAP {
-            guard.retain(|_, e| now.saturating_duration_since(e.stored_at) < STOREFRONT_TTL);
+            guard.retain(|_, e| now.saturating_duration_since(e.stored_at) < e.ttl);
         }
         if !guard.contains_key(&key)
             && guard.len() >= STOREFRONT_CAP
@@ -383,6 +401,7 @@ impl AppleClient {
             StorefrontEntry {
                 storefront,
                 stored_at: now,
+                ttl,
             },
         );
     }
@@ -1569,6 +1588,18 @@ mod tests {
         assert_eq!(client.cached_storefront(&k1, now).as_deref(), Some("kz"));
         assert_eq!(client.cached_storefront(&k2, now), None);
         assert_eq!(client.cached_storefront(&k3, now), None);
+        let k_neg = storefront_key("acct-neg", "token-neg-000000000000");
+        client.remember_storefront_ttl(
+            k_neg.clone(),
+            DEFAULT_STOREFRONT.to_owned(),
+            now,
+            STOREFRONT_NEGATIVE_TTL,
+        );
+        assert_eq!(client.cached_storefront(&k_neg, now).as_deref(), Some("us"));
+        assert_eq!(
+            client.cached_storefront(&k_neg, now + STOREFRONT_NEGATIVE_TTL),
+            None
+        );
 
         for i in 0..STOREFRONT_CAP + 8 {
             let k = storefront_key(&format!("acct-{i}"), "token-c-000000000000");

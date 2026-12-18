@@ -7,6 +7,8 @@ use serde_json::Value;
 use timbre_provider_sdk::PluginError;
 
 const MAX_SEGMENTS: u64 = 4_000;
+const MAX_MANIFEST_B64_BYTES: usize = 2 * 1024 * 1024;
+const MAX_NUMBER_WIDTH: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Media {
@@ -72,6 +74,9 @@ fn codec_of(codecs: &str) -> &'static str {
 }
 
 pub(crate) fn parse(mime: &str, b64: &str) -> Result<Manifest, PluginError> {
+    if b64.len() > MAX_MANIFEST_B64_BYTES {
+        return Err(bad("manifest exceeds maximum size"));
+    }
     let bytes = b64_decode(b64).ok_or_else(|| bad("manifest is not base64"))?;
     let text = String::from_utf8(bytes).map_err(|_| bad("manifest is not UTF-8"))?;
     match mime {
@@ -181,7 +186,7 @@ fn fill(template: &str, number: u64, rep: &str) -> String {
             .strip_prefix("%0")
             .and_then(|w| w.strip_suffix('d'))
             .and_then(|w| w.parse::<usize>().ok())
-            .unwrap_or(0);
+            .map_or(0, |w| w.min(MAX_NUMBER_WIDTH));
         out.replace_range(i..i + len + 2, &format!("{number:0width$}"));
     }
     out
@@ -207,7 +212,12 @@ fn segment_count(xml: &str, tmpl: &str, duration_ms: Option<u64>) -> Option<u64>
             let r = attr(t, "r")
                 .and_then(|r| r.parse::<i64>().ok())
                 .unwrap_or(0);
-            n += 1 + u64::try_from(r.max(0)).ok()?;
+            n = n
+                .checked_add(1)?
+                .checked_add(u64::try_from(r.max(0)).ok()?)?;
+            if n > MAX_SEGMENTS {
+                return None;
+            }
             rest = rest.get(i + 2..)?;
         }
         return (n > 0).then_some(n);
@@ -251,7 +261,10 @@ fn dash(xml: &str) -> Result<Manifest, PluginError> {
             if let Some(init) = attr(tmpl, "initialization") {
                 urls.push(resolve(base.as_deref(), &fill(&init, start, &rep_id))?);
             }
-            for n in start..start + count {
+            let end = start
+                .checked_add(count)
+                .ok_or_else(|| bad("DASH segment range overflow"))?;
+            for n in start..end {
                 urls.push(resolve(base.as_deref(), &fill(&media, n, &rep_id))?);
             }
             Media::Segmented(urls)
@@ -321,5 +334,19 @@ mod tests {
             Some("unavailable.drm".into())
         );
         Ok(())
+    }
+
+    #[test]
+    fn dash_bounds_width_overflow_and_size() {
+        assert_eq!(fill("$Number%0999999999d$.m4s", 7, "r").len(), 36);
+        let overflow = r#"<MPD><Representation id="a" codecs="flac"><SegmentTemplate media="https://m.invalid/$Number$.mp4"><SegmentTimeline><S d="1" r="9223372036854775807"/><S d="1" r="9223372036854775807"/></SegmentTimeline></SegmentTemplate></Representation></MPD>"#;
+        assert!(dash(overflow).is_err());
+        let start_overflow = format!(
+            r#"<MPD><Representation id="a" codecs="flac"><SegmentTemplate media="https://m.invalid/$Number$.mp4" startNumber="{}"><SegmentTimeline><S d="1" r="1"/></SegmentTimeline></SegmentTemplate></Representation></MPD>"#,
+            u64::MAX
+        );
+        assert!(dash(&start_overflow).is_err());
+        let huge = "A".repeat(MAX_MANIFEST_B64_BYTES + 1);
+        assert!(parse("application/dash+xml", &huge).is_err());
     }
 }

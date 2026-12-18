@@ -27,9 +27,13 @@ fn collect_paginated_tracks(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let mut seen = HashSet::new();
     let mut next = text(rel, "/next").map(str::to_owned);
     for _ in 0..MAX_TRACK_PAGES {
         let Some(cursor) = next.take() else { break };
+        if !seen.insert(cursor.clone()) {
+            break;
+        }
         let page = api.client.get_next_json(&cursor, user_token)?;
         if let Some(data) = page.get("data").and_then(Value::as_array) {
             if data.is_empty() {

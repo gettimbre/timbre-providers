@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use timbre_provider_sdk::PluginError;
 
 const MAX_PAGES_PER_CALL: u64 = 10;
+const MAX_OFFSET_SCAN_PAGES: u64 = 1_000;
 const MAX_CACHED_QUERIES: usize = 64;
 
 #[derive(Default, Deserialize)]
@@ -138,17 +139,18 @@ impl SearchPager {
             first = Some(items);
             shape
         };
-        let total: u64 = shape.iter().map(|(_, t)| *t).sum();
+        let total: u64 = shape
+            .iter()
+            .fold(0_u64, |acc, (_, t)| acc.saturating_add(*t));
 
-        let (mut page, mut skip) = (0_u64, offset);
-        loop {
-            let len = page_len(&shape, page);
-            if len == 0 || skip < len {
-                break;
-            }
-            skip -= len;
-            page += 1;
-        }
+        let Some((mut page, mut skip)) = locate_offset(&shape, offset) else {
+            return Ok(json!({
+                "items": [],
+                "total": total,
+                "has_more": false,
+                "degraded": null
+            }));
+        };
         let mut out = Vec::with_capacity(limit);
         for _ in 0..MAX_PAGES_PER_CALL {
             if out.len() >= limit || page_len(&shape, page) == 0 {
@@ -178,6 +180,21 @@ impl SearchPager {
             "has_more": served < total,
             "degraded": null
         }))
+    }
+}
+
+fn locate_offset(shape: &Shape, offset: u64) -> Option<(u64, u64)> {
+    let (mut page, mut skip) = (0_u64, offset);
+    loop {
+        if page >= MAX_OFFSET_SCAN_PAGES {
+            return None;
+        }
+        let len = page_len(shape, page);
+        if len == 0 || skip < len {
+            return Some((page, skip));
+        }
+        skip -= len;
+        page += 1;
     }
 }
 
@@ -228,6 +245,8 @@ mod tests {
         assert_eq!(page_len(&shape, 1), 2);
         assert_eq!(page_len(&shape, 2), 1);
         assert_eq!(page_len(&shape, 3), 0);
+        assert_eq!(locate_offset(&vec![(20, u64::MAX)], u64::MAX), None);
+        assert_eq!(locate_offset(&shape, 4), Some((1, 1)));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! files, never whole-track buffers.
 
 use super::{AudioHandle, AudioSource};
-use crate::bounded::{MAX_ACCOUNTS, make_room};
+use crate::bounded::MAX_ACCOUNTS;
 use crate::codes;
 use librespot_audio::{AudioDecrypt, AudioFile};
 use librespot_core::authentication::Credentials;
@@ -77,7 +77,10 @@ impl LibrespotSource {
             return Ok(s.clone());
         }
         let session = self.connect(token)?;
-        keep(&mut self.sessions(), account_id.to_owned(), session.clone());
+        let evicted = keep(&mut self.sessions(), account_id.to_owned(), session.clone());
+        for old in evicted {
+            old.shutdown();
+        }
         Ok(session)
     }
 
@@ -369,15 +372,40 @@ impl AudioHandle for LibrespotHandle {
     }
 }
 
-fn keep(sessions: &mut HashMap<String, (Session, Instant)>, account: String, session: Session) {
-    make_room(
-        sessions,
-        &account,
-        MAX_ACCOUNTS,
-        |(s, _)| s.is_invalid(),
-        |(_, at)| *at,
-    );
-    sessions.insert(account, (session, Instant::now()));
+fn keep(
+    sessions: &mut HashMap<String, (Session, Instant)>,
+    account: String,
+    session: Session,
+) -> Vec<Session> {
+    let mut evicted = Vec::new();
+    if sessions.len() >= MAX_ACCOUNTS && !sessions.contains_key(&account) {
+        let dead: Vec<String> = sessions
+            .iter()
+            .filter(|(_, (s, _))| s.is_invalid())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in dead {
+            if let Some((s, _)) = sessions.remove(&k) {
+                evicted.push(s);
+            }
+        }
+        while sessions.len() >= MAX_ACCOUNTS {
+            let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((s, _)) = sessions.remove(&oldest) {
+                evicted.push(s);
+            }
+        }
+    }
+    if let Some((old, _)) = sessions.insert(account, (session, Instant::now())) {
+        evicted.push(old);
+    }
+    evicted
 }
 
 fn log(line: &str) {

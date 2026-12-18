@@ -265,7 +265,12 @@ pub(crate) fn classify_stderr(stderr: &str) -> PluginError {
             "video needs Premium or a membership",
             409,
         )
-    } else if s.contains("sign in") || s.contains("age") || s.contains("cookies") {
+    } else if s.contains("sign in")
+        || s.contains("age-restricted")
+        || s.contains("confirm your age")
+        || s.contains("inappropriate for some users")
+        || s.contains("cookies")
+    {
         unavailable(
             codes::AUTH_REQUIRED,
             "video needs a signed-in account (age or bot check)",
@@ -475,6 +480,23 @@ mod tests {
             "unavailable.geo"
         );
         assert_eq!(classify_stderr("Sign in to confirm your age").status, 401);
+        assert_eq!(
+            classify_stderr("ERROR: This video is age-restricted").status,
+            401
+        );
+        assert_eq!(
+            classify_stderr("ERROR: This video may be inappropriate for some users").status,
+            401
+        );
+        for benign in [
+            "ERROR: webpage download failed",
+            "ERROR: could not parse message",
+            "ERROR: image fetch timed out",
+            "ERROR: storage error",
+            "ERROR: usage error",
+        ] {
+            assert_eq!(classify_stderr(benign).status, 502, "{benign}");
+        }
         let out = json!({ "duration": 200.5, "format_id": "251", "acodec": "opus", "ext": "webm",
             "url": "https://media.invalid/x", "abr": 160.2, "filesize": 4000, "asr": 48000,
             "audio_channels": 2, "http_headers": { "User-Agent": "UA", "Cookie": "x" } });
