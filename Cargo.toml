@@ -12,7 +12,7 @@ publish = false
 # The SDK and the conformance tool are pinned to one commit of the public
 # Timbre repo. For work against a sibling checkout see README.md, "Local SDK".
 [workspace.dependencies]
-timbre-provider-sdk = { git = "https://github.com/gettimbre/timbre.git", rev = "af4361bb4ba1c88aacf27f8e82afcf6cf7b1a05b" }
+timbre-provider-sdk = { git = "https://github.com/gettimbre/timbre.git", rev = "f3309f78fd47d94eca3d9daba2a043233bea9566" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ureq = { version = "3.6", default-features = false, features = ["rustls", "gzip", "socks-proxy", "json"] }

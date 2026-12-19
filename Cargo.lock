@@ -2531,6 +2531,7 @@ dependencies = [
 [[package]]
 name = "timbre-provider-sdk"
 version = "0.0.0"
+source = "git+https://github.com/gettimbre/timbre.git?rev=f3309f78fd47d94eca3d9daba2a043233bea9566#f3309f78fd47d94eca3d9daba2a043233bea9566"
 dependencies = [
  "libc",
  "serde",
