@@ -234,14 +234,6 @@ enum OpenAttemptError {
     Other(PluginError),
 }
 
-impl OpenAttemptError {
-    fn into_error(self) -> PluginError {
-        match self {
-            Self::KeyUnavailable(e) | Self::Other(e) => e,
-        }
-    }
-}
-
 impl AudioSource for LibrespotSource {
     fn open(
         &self,
@@ -255,14 +247,29 @@ impl AudioSource for LibrespotSource {
         let handle = match self.open_on_session(Arc::clone(&session), track_id, id) {
             Ok(handle) => handle,
             // An AP audio key refusal can be a transient glitch on a stale
-            // session; reconnect once and retry before surfacing 502.
-            Err(OpenAttemptError::KeyUnavailable(_)) => {
-                log("librespot audio key unavailable, reconnecting and retrying once");
+            // session; reconnect once and retry. If the retry also refuses the
+            // key, return `unavailable.drm` (409) so the server triggers Smart
+            // Source Fallback without tripping Spotify's circuit breaker or
+            // marking the account preview-only.
+            Err(OpenAttemptError::KeyUnavailable(first_err)) => {
+                log(&format!(
+                    "librespot audio key unavailable for {track_id} (account {account_id}): {} {}; reconnecting and retrying once",
+                    first_err.code, first_err.message
+                ));
                 self.drop_session(account_id, &session);
                 let fresh = self.connect(access_token)?;
                 self.keep(account_id.to_owned(), Arc::clone(&fresh));
-                self.open_on_session(fresh, track_id, id)
-                    .map_err(OpenAttemptError::into_error)?
+                match self.open_on_session(fresh, track_id, id) {
+                    Ok(handle) => handle,
+                    Err(OpenAttemptError::KeyUnavailable(retry_err)) => {
+                        log(&format!(
+                            "librespot audio key still unavailable after retry for {track_id} (account {account_id}): {} {}; isolating as unavailable.drm",
+                            retry_err.code, retry_err.message
+                        ));
+                        return Err(key_unavailable_after_retry());
+                    }
+                    Err(OpenAttemptError::Other(e)) => return Err(e),
+                }
             }
             Err(OpenAttemptError::Other(e)) => return Err(e),
         };
@@ -528,6 +535,17 @@ pub(crate) fn key_error(kind: ErrorKind, msg: &str) -> PluginError {
     classify_error(kind, msg)
 }
 
+/// After retrying `ErrorKind::Unavailable` once on a fresh session, isolate the
+/// track as `unavailable.drm` (409) instead of 502 so Smart Source Fallback runs
+/// without tripping Spotify's circuit breaker or calling `note_refusal`.
+pub(crate) fn key_unavailable_after_retry() -> PluginError {
+    unavailable(
+        codes::UNAVAILABLE_DRM,
+        "Spotify refused audio key for this track",
+        409,
+    )
+}
+
 pub(crate) fn classify_error(kind: ErrorKind, msg: &str) -> PluginError {
     let m = msg.to_ascii_lowercase();
     if m.contains("premium account required") {
@@ -641,6 +659,10 @@ mod tests {
         assert_eq!(key_unavail.code, "upstream.librespot");
         assert_eq!(key_unavail.status, 502);
         assert!(key_unavail.retryable);
+        let isolated = key_unavailable_after_retry();
+        assert_eq!(isolated.code, "unavailable.drm");
+        assert_eq!(isolated.status, 409);
+        assert!(!isolated.retryable);
         assert_eq!(key_error(ErrorKind::Unauthenticated, "x").status, 401);
         assert!(key_error(ErrorKind::Aborted, "audio key response timeout").retryable);
         assert_eq!(
