@@ -111,6 +111,96 @@ impl LibrespotSource {
         drop(evicted);
     }
 
+    fn drop_session(&self, account_id: &str, stale: &Arc<Lease>) {
+        let evicted = {
+            let mut sessions = self.sessions();
+            if sessions
+                .get(account_id)
+                .is_some_and(|(cur, _)| Arc::ptr_eq(cur, stale))
+            {
+                sessions.remove(account_id).map(|(s, _)| s)
+            } else {
+                None
+            }
+        };
+        drop(evicted);
+    }
+
+    fn open_on_session(
+        &self,
+        session: Arc<Lease>,
+        track_id: &str,
+        id: SpotifyId,
+    ) -> Result<LibrespotHandle, OpenAttemptError> {
+        let track_id_owned = track_id.to_owned();
+        self.block_on("audio open", async move {
+            let item = AudioItem::get_file(&session, SpotifyUri::Track { id })
+                .await
+                .map_err(|e| OpenAttemptError::Other(fail("track metadata", &e)))?;
+            item.availability.map_err(|reason| {
+                log(&format!(
+                    "librespot track {track_id_owned} unavailable: {reason:?}"
+                ));
+                OpenAttemptError::Other(unavailability(reason))
+            })?;
+            let duration_ms = u64::from(item.duration_ms);
+            let Some((format, file_id, kbps)) = VORBIS_PREFERENCE
+                .iter()
+                .find_map(|(f, name, kbps)| item.files.get(f).map(|id| ((*name), *id, *kbps)))
+            else {
+                let mut formats: Vec<String> =
+                    item.files.keys().map(|f| format!("{f:?}")).collect();
+                formats.sort();
+                log(&format!(
+                    "librespot track {track_id_owned}: no Vorbis file in [{}]",
+                    formats.join(",")
+                ));
+                return Err(OpenAttemptError::Other(if item.files.is_empty() {
+                    unavailable(codes::UNAVAILABLE_REMOVED, "track has no audio files", 409)
+                } else {
+                    unavailable(
+                        codes::UNAVAILABLE_DRM,
+                        "only non-Vorbis protected formats are offered",
+                        409,
+                    )
+                }));
+            };
+            let bytes_per_second = usize::try_from(kbps * 125).unwrap_or(40_000);
+            // A refused key drops the CDN open still in flight.
+            let key = async {
+                session.audio_key().request(id, file_id).await.map_err(|e| {
+                    log(&format!("librespot audio key failed: {:?}: {e}", e.kind));
+                    let err = key_error(e.kind, &e.to_string());
+                    if e.kind == ErrorKind::Unavailable {
+                        OpenAttemptError::KeyUnavailable(err)
+                    } else {
+                        OpenAttemptError::Other(err)
+                    }
+                })
+            };
+            let file = async {
+                AudioFile::open(&session, file_id, bytes_per_second)
+                    .await
+                    .map_err(|e| OpenAttemptError::Other(fail("AudioFile::open", &e)))
+            };
+            let (key, file) = tokio::try_join!(key, file)?;
+            let controller = file
+                .get_stream_loader_controller()
+                .map_err(|e| OpenAttemptError::Other(fail("stream loader", &e)))?;
+            controller.set_random_access_mode();
+            let size = u64::try_from(controller.len()).unwrap_or(0);
+            Ok(LibrespotHandle {
+                _session: session,
+                file: Mutex::new(AudioDecrypt::new(Some(key), file)),
+                size,
+                format,
+                kbps,
+                duration_ms,
+            })
+        })
+        .map_err(OpenAttemptError::Other)?
+    }
+
     fn connect(&self, token: &str) -> Result<Arc<Lease>, PluginError> {
         let mut cfg = SessionConfig::default();
         cfg.client_id.clone_from(&self.client_id);
@@ -139,6 +229,19 @@ impl LibrespotSource {
     }
 }
 
+enum OpenAttemptError {
+    KeyUnavailable(PluginError),
+    Other(PluginError),
+}
+
+impl OpenAttemptError {
+    fn into_error(self) -> PluginError {
+        match self {
+            Self::KeyUnavailable(e) | Self::Other(e) => e,
+        }
+    }
+}
+
 impl AudioSource for LibrespotSource {
     fn open(
         &self,
@@ -146,69 +249,23 @@ impl AudioSource for LibrespotSource {
         access_token: &str,
         track_id: &str,
     ) -> Result<Arc<dyn AudioHandle>, PluginError> {
-        let session = self.session(account_id, access_token)?;
         let id = SpotifyId::from_base62(track_id)
             .map_err(|_| PluginError::invalid_request("bad track id"))?;
-        let handle = self.block_on("audio open", async move {
-            let item = AudioItem::get_file(&session, SpotifyUri::Track { id })
-                .await
-                .map_err(|e| fail("track metadata", &e))?;
-            item.availability.map_err(|reason| {
-                log(&format!(
-                    "librespot track {track_id} unavailable: {reason:?}"
-                ));
-                unavailability(reason)
-            })?;
-            let duration_ms = u64::from(item.duration_ms);
-            let Some((format, file_id, kbps)) = VORBIS_PREFERENCE
-                .iter()
-                .find_map(|(f, name, kbps)| item.files.get(f).map(|id| ((*name), *id, *kbps)))
-            else {
-                let mut formats: Vec<String> =
-                    item.files.keys().map(|f| format!("{f:?}")).collect();
-                formats.sort();
-                log(&format!(
-                    "librespot track {track_id}: no Vorbis file in [{}]",
-                    formats.join(",")
-                ));
-                return Err(if item.files.is_empty() {
-                    unavailable(codes::UNAVAILABLE_REMOVED, "track has no audio files", 409)
-                } else {
-                    unavailable(
-                        codes::UNAVAILABLE_DRM,
-                        "only non-Vorbis protected formats are offered",
-                        409,
-                    )
-                });
-            };
-            let bytes_per_second = usize::try_from(kbps * 125).unwrap_or(40_000);
-            // A refused key drops the CDN open still in flight.
-            let key = async {
-                session.audio_key().request(id, file_id).await.map_err(|e| {
-                    log(&format!("librespot audio key failed: {:?}: {e}", e.kind));
-                    key_error(e.kind, &e.to_string())
-                })
-            };
-            let file = async {
-                AudioFile::open(&session, file_id, bytes_per_second)
-                    .await
-                    .map_err(|e| fail("AudioFile::open", &e))
-            };
-            let (key, file) = tokio::try_join!(key, file)?;
-            let controller = file
-                .get_stream_loader_controller()
-                .map_err(|e| fail("stream loader", &e))?;
-            controller.set_random_access_mode();
-            let size = u64::try_from(controller.len()).unwrap_or(0);
-            Ok(LibrespotHandle {
-                _session: session,
-                file: Mutex::new(AudioDecrypt::new(Some(key), file)),
-                size,
-                format,
-                kbps,
-                duration_ms,
-            })
-        })??;
+        let session = self.session(account_id, access_token)?;
+        let handle = match self.open_on_session(Arc::clone(&session), track_id, id) {
+            Ok(handle) => handle,
+            // An AP audio key refusal can be a transient glitch on a stale
+            // session; reconnect once and retry before surfacing 502.
+            Err(OpenAttemptError::KeyUnavailable(_)) => {
+                log("librespot audio key unavailable, reconnecting and retrying once");
+                self.drop_session(account_id, &session);
+                let fresh = self.connect(access_token)?;
+                self.keep(account_id.to_owned(), Arc::clone(&fresh));
+                self.open_on_session(fresh, track_id, id)
+                    .map_err(OpenAttemptError::into_error)?
+            }
+            Err(OpenAttemptError::Other(e)) => return Err(e),
+        };
         Ok(Arc::new(handle))
     }
 
@@ -463,16 +520,11 @@ fn unavailability(reason: UnavailabilityReason) -> PluginError {
     }
 }
 
-/// AP login failures only surface as text (`connection` is private upstream).
-/// Without the key the file is AES ciphertext, so a refusal must surface.
+/// AP audio key errors (`ErrorKind::Unavailable`) can be transient AP
+/// glitches or per-track refusals, so they stay `upstream.librespot` (502,
+/// retryable) instead of `unavailable.preview_only`, which would suppress the
+/// whole account for 10 minutes. Non-Premium accounts are caught at AP login.
 pub(crate) fn key_error(kind: ErrorKind, msg: &str) -> PluginError {
-    if kind == ErrorKind::Unavailable {
-        return unavailable(
-            codes::UNAVAILABLE_PREVIEW_ONLY,
-            "access point refused the audio key for this account",
-            409,
-        );
-    }
     classify_error(kind, msg)
 }
 
@@ -585,10 +637,10 @@ mod tests {
         );
         assert_eq!(code(ErrorKind::NotFound, "x"), "unavailable.removed");
         assert_eq!(code(ErrorKind::Unavailable, "x"), "upstream.librespot");
-        assert_eq!(
-            key_error(ErrorKind::Unavailable, "audio key error").code,
-            "unavailable.preview_only"
-        );
+        let key_unavail = key_error(ErrorKind::Unavailable, "audio key error");
+        assert_eq!(key_unavail.code, "upstream.librespot");
+        assert_eq!(key_unavail.status, 502);
+        assert!(key_unavail.retryable);
         assert_eq!(key_error(ErrorKind::Unauthenticated, "x").status, 401);
         assert!(key_error(ErrorKind::Aborted, "audio key response timeout").retryable);
         assert_eq!(

@@ -184,7 +184,7 @@ impl Streamer {
         if self.cached_reader(&api.acct.id, &id).is_none() {
             self.known_refusal(api)?;
         }
-        let track = match api.get::<Track>(
+        let track = match api.catalog_get::<Track>(
             &format!("/tracks/{id}"),
             &[("market", "from_token".to_owned())],
         ) {
@@ -477,5 +477,104 @@ mod tests {
             code(t(Some(false), None)),
             Some("unavailable.removed".into())
         );
+    }
+
+    #[test]
+    fn locate_uses_catalog_auth_even_when_user_scope_is_rate_limited() -> Result<(), PluginError> {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| PluginError::internal(e.to_string()))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| PluginError::internal(e.to_string()))?;
+        let saw_app_token = Arc::new(AtomicBool::new(false));
+        let saw_market_from_token = Arc::new(AtomicBool::new(false));
+        let app_flag = Arc::clone(&saw_app_token);
+        let market_flag = Arc::clone(&saw_market_from_token);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(3) {
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut headers = Vec::new();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    headers.push(line.trim().to_ascii_lowercase());
+                    line.clear();
+                }
+                let mut s = reader.into_inner();
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                if path.starts_with("/api/token") {
+                    let body = r#"{"access_token":"app-tok","expires_in":3600}"#;
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                } else if path.starts_with("/tracks/") {
+                    if headers.iter().any(|h| h == "authorization: bearer app-tok") {
+                        app_flag.store(true, Ordering::SeqCst);
+                    }
+                    if path.contains("market=from_token") {
+                        market_flag.store(true, Ordering::SeqCst);
+                    }
+                    let body = r#"{"id":"0000000000000000000001","duration_ms":123000}"#;
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                } else {
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+                let _ = s.flush();
+            }
+        });
+
+        let web = WebClient::new(Config {
+            client_id: Some("cid".into()),
+            catalog_id: Some("cat-id".into()),
+            catalog_secret: Some("cat-secret".into()),
+            api_base: format!("http://{addr}"),
+            accounts_base: format!("http://{addr}"),
+            audio_base: None,
+            proxy_url: None,
+        })
+        .map_err(PluginError::internal)?;
+        // Put the user token scope in 429 cooldown before calling locate.
+        let user_err = web
+            .get_json::<serde_json::Value>("/me/playlists", &[], "usr-tok")
+            .err()
+            .ok_or_else(|| PluginError::internal("expected 429"))?;
+        assert_eq!(user_err.status, 429);
+        assert!(!user_err.message.contains("TIMBRE_SPOTIFY_CLIENT_ID"));
+
+        let tokens = TokenManager::default();
+        let acct = account("sp-a")?;
+        let api = Authed {
+            web: &web,
+            tokens: &tokens,
+            acct: &acct,
+            sink: &NoSink,
+        };
+        let streamer = Streamer::new(Box::new(OnlyA::default()));
+        let located = streamer.locate(&api, &json!({ "native": "t.0000000000000000000001" }))?;
+        assert_eq!(
+            located
+                .pointer("/proxied/duration_ms")
+                .and_then(Value::as_u64),
+            Some(123_000)
+        );
+        assert!(saw_app_token.load(Ordering::SeqCst));
+        assert!(!saw_market_from_token.load(Ordering::SeqCst));
+        Ok(())
     }
 }

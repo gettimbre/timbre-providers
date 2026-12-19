@@ -220,7 +220,7 @@ impl WebClient {
                 }
                 req.call()
             })?;
-        decode(status, retry_after, &body)
+        decode_with_hint(status, retry_after, &body, self.catalog.is_none())
     }
 
     /// `PUT` / `POST` / `DELETE` with an optional JSON body; any 2xx is success.
@@ -252,7 +252,11 @@ impl WebClient {
             })?;
         match status {
             200..=299 => Ok(()),
-            _ => Err(status_error(status, retry_after)),
+            _ => Err(status_error_with_hint(
+                status,
+                retry_after,
+                self.catalog.is_none(),
+            )),
         }
     }
 
@@ -276,7 +280,7 @@ impl WebClient {
             )
             .with_status(401));
         }
-        decode(status, retry_after, &body)
+        decode_with_hint(status, retry_after, &body, self.catalog.is_none())
     }
 
     fn send_with_backoff<F>(
@@ -292,7 +296,11 @@ impl WebClient {
         if let Some(scope) = scope
             && let Some(secs) = self.active_cooldown_secs(scope)
         {
-            return Err(status_error(429, Some(secs)));
+            return Err(status_error_with_hint(
+                429,
+                Some(secs),
+                self.catalog.is_none(),
+            ));
         }
         let started = Instant::now();
         let clean_path = path.split(['?', '#']).next().unwrap_or(path);
@@ -339,7 +347,11 @@ impl WebClient {
                         if let Some(scope) = scope {
                             self.record_cooldown(scope, Duration::from_secs(cooldown));
                         }
-                        return Err(status_error(429, Some(other.unwrap_or(cooldown))));
+                        return Err(status_error_with_hint(
+                            429,
+                            Some(other.unwrap_or(cooldown)),
+                            self.catalog.is_none(),
+                        ));
                     }
                 }
             }
@@ -372,7 +384,7 @@ impl WebClient {
             };
             return Ok((status, retry_after, body));
         }
-        Err(status_error(429, None))
+        Err(status_error_with_hint(429, None, self.catalog.is_none()))
     }
 
     fn cooldown_slot(&self, scope: TokenScope) -> &Mutex<Option<Instant>> {
@@ -438,10 +450,11 @@ fn api_url(base: &str, path: &str) -> Result<String, PluginError> {
     Ok(format!("{base}{path}"))
 }
 
-pub(crate) fn decode<T: DeserializeOwned>(
+fn decode_with_hint<T: DeserializeOwned>(
     status: u16,
     retry_after: Option<u64>,
     body: &str,
+    catalog_hint: bool,
 ) -> Result<T, PluginError> {
     match status {
         200..=299 => {
@@ -454,11 +467,15 @@ pub(crate) fn decode<T: DeserializeOwned>(
                 )
             })
         }
-        _ => Err(status_error(status, retry_after)),
+        _ => Err(status_error_with_hint(status, retry_after, catalog_hint)),
     }
 }
 
-pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError {
+fn status_error_with_hint(
+    status: u16,
+    retry_after: Option<u64>,
+    catalog_hint: bool,
+) -> PluginError {
     match status {
         400 => PluginError::invalid_request("Spotify rejected the request"),
         401 => PluginError::new(
@@ -474,17 +491,22 @@ pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError
         )
         .with_status(403),
         404 => PluginError::not_found("Spotify resource not found"),
-        429 => PluginError::new(
-            codes::UPSTREAM_RATE_LIMITED,
-            match retry_after {
-                Some(secs) => format!(
-                    "Spotify rate limit, retry after {secs}s (configure TIMBRE_SPOTIFY_CLIENT_ID and TIMBRE_SPOTIFY_CLIENT_SECRET for a dedicated catalog quota)"
-                ),
-                None => "Spotify rate limit (configure TIMBRE_SPOTIFY_CLIENT_ID and TIMBRE_SPOTIFY_CLIENT_SECRET for a dedicated catalog quota)".to_owned(),
-            },
-            true,
-        )
-        .with_status(429),
+        429 => {
+            let suffix = if catalog_hint {
+                " (configure TIMBRE_SPOTIFY_CLIENT_ID and TIMBRE_SPOTIFY_CLIENT_SECRET for a dedicated catalog quota)"
+            } else {
+                ""
+            };
+            PluginError::new(
+                codes::UPSTREAM_RATE_LIMITED,
+                match retry_after {
+                    Some(secs) => format!("Spotify rate limit, retry after {secs}s{suffix}"),
+                    None => format!("Spotify rate limit{suffix}"),
+                },
+                true,
+            )
+            .with_status(429)
+        }
         451 => PluginError::new(
             codes::UNAVAILABLE_GEO,
             "Spotify resource is unavailable in this region",
@@ -566,13 +588,21 @@ mod tests {
 
     #[test]
     fn status_mapping() {
-        assert_eq!(status_error(401, None).status, 401);
-        assert_eq!(status_error(403, None).code, "auth.forbidden");
-        assert_eq!(status_error(404, None).code, "not_found");
-        let rl = status_error(429, Some(86_400));
+        assert_eq!(status_error_with_hint(401, None, true).status, 401);
+        assert_eq!(
+            status_error_with_hint(403, None, true).code,
+            "auth.forbidden"
+        );
+        assert_eq!(status_error_with_hint(404, None, true).code, "not_found");
+        let rl = status_error_with_hint(429, Some(86_400), true);
         assert_eq!((rl.status, rl.retryable), (429, true));
         assert!(rl.message.contains("86400"));
-        assert!(status_error(503, None).retryable);
+        assert!(rl.message.contains("TIMBRE_SPOTIFY_CLIENT_ID"));
+        let rl_configured = status_error_with_hint(429, Some(30), false);
+        assert_eq!(rl_configured.message, "Spotify rate limit, retry after 30s");
+        let rl_no_wait = status_error_with_hint(429, None, false);
+        assert_eq!(rl_no_wait.message, "Spotify rate limit");
+        assert!(status_error_with_hint(503, None, true).retryable);
     }
 
     #[test]
@@ -602,9 +632,9 @@ mod tests {
 
     #[test]
     fn decode_ok_and_empty_body() -> Result<(), PluginError> {
-        let v: serde_json::Value = decode(200, None, r#"{"a":1}"#)?;
+        let v: serde_json::Value = decode_with_hint(200, None, r#"{"a":1}"#, true)?;
         assert_eq!(v.get("a").and_then(serde_json::Value::as_u64), Some(1));
-        let n: Option<u8> = decode(204, None, "")?;
+        let n: Option<u8> = decode_with_hint(204, None, "", true)?;
         assert_eq!(n, None);
         Ok(())
     }
