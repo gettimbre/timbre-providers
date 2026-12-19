@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/provider-apple", "crates/provider-soundcloud", "crates/provider-spotify", "crates/provider-yandex", "crates/provider-qobuz", "crates/provider-ytm", "crates/provider-tidal", "crates/provider-bandcamp"]
 
 [workspace.package]
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -12,7 +12,7 @@ publish = false
 # The SDK and the conformance tool are pinned to one commit of the public
 # Timbre repo. For work against a sibling checkout see README.md, "Local SDK".
 [workspace.dependencies]
-timbre-provider-sdk = { git = "https://github.com/gettimbre/timbre.git", rev = "914b6fc71318f016350ae2ba89474be46d2d3625" }
+timbre-provider-sdk = { git = "https://github.com/gettimbre/timbre.git", rev = "0303372635c11b1135348496d9751041fec57cb6" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ureq = { version = "3.6", default-features = false, features = ["rustls", "gzip", "socks-proxy", "json"] }

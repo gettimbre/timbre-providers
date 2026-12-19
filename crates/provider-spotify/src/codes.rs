@@ -9,6 +9,7 @@ pub(crate) const FORMAT_MISMATCH: &str = "format.mismatch";
 pub(crate) const LINK_STATE_UNKNOWN: &str = "link.state_unknown";
 pub(crate) const UNAVAILABLE_DRM: &str = "unavailable.drm";
 pub(crate) const UNAVAILABLE_GEO: &str = "unavailable.geo";
+pub(crate) const UNAVAILABLE_KEY: &str = "unavailable.key";
 pub(crate) const UNAVAILABLE_PREVIEW_ONLY: &str = "unavailable.preview_only";
 pub(crate) const UNAVAILABLE_REMOVED: &str = "unavailable.removed";
 pub(crate) const UPSTREAM_AUDIO_IO: &str = "upstream.audio_io";
