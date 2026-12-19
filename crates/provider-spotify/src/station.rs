@@ -155,10 +155,20 @@ fn hydrate_one(
     id: &str,
     scope: &str,
 ) -> Result<Option<Value>, PluginError> {
-    let track = match api.catalog_get::<Track>(&format!("/tracks/{id}"), &[]) {
-        Ok(t) => Some(t),
-        Err(e) if e.code.starts_with("auth.") => return Err(e),
-        Err(_) => source.track_meta(&api.acct.id, token, id).ok(),
+    // Without a dedicated catalog app key, prefer librespot metadata over the
+    // globally throttled shared Web API client id.
+    let track = if cfg!(feature = "librespot") && !api.has_catalog_auth() {
+        match source.track_meta(&api.acct.id, token, id) {
+            Ok(t) => Some(t),
+            Err(e) if e.code.starts_with("auth.") => return Err(e),
+            Err(_) => api.catalog_get::<Track>(&format!("/tracks/{id}"), &[]).ok(),
+        }
+    } else {
+        match api.catalog_get::<Track>(&format!("/tracks/{id}"), &[]) {
+            Ok(t) => Some(t),
+            Err(e) if e.code.starts_with("auth.") => return Err(e),
+            Err(_) => source.track_meta(&api.acct.id, token, id).ok(),
+        }
     };
     Ok(track.and_then(|t| track_to_wire(&t, scope, None)))
 }

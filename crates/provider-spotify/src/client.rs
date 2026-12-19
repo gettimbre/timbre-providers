@@ -17,9 +17,18 @@ const DEFAULT_ACCOUNTS_BASE: &str = "https://accounts.spotify.com";
 const USER_AGENT: &str = "timbre-provider-spotify";
 const MAX_RETRIES: u8 = 2;
 const MAX_SLEEP_SECS: u64 = 5;
+const DEFAULT_COOLDOWN_SECS: u64 = 60;
+const MIN_COOLDOWN_SECS: u64 = 5;
+const MAX_COOLDOWN_SECS: u64 = 3_600;
 const RETRY_BUDGET: Duration = Duration::from_secs(8);
 const BUCKET_CAPACITY: f64 = 8.0;
 const BUCKET_REFILL_PER_SEC: f64 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TokenScope {
+    User,
+    Catalog,
+}
 
 const MEDIA_IDLE: Duration = Duration::from_secs(30);
 
@@ -137,6 +146,8 @@ pub(crate) struct WebClient {
     pub(crate) cfg: Config,
     pub(crate) catalog: Option<crate::catalog_auth::CatalogAuth>,
     bucket: Mutex<(f64, Instant)>,
+    user_rate_limit_until: Mutex<Option<Instant>>,
+    catalog_rate_limit_until: Mutex<Option<Instant>>,
     bypass_bucket: bool,
 }
 
@@ -162,6 +173,8 @@ impl WebClient {
             catalog: crate::catalog_auth::CatalogAuth::from_config(&cfg),
             cfg,
             bucket: Mutex::new((BUCKET_CAPACITY, Instant::now())),
+            user_rate_limit_until: Mutex::new(None),
+            catalog_rate_limit_until: Mutex::new(None),
             bypass_bucket,
         })
     }
@@ -174,26 +187,39 @@ impl WebClient {
         &self.media
     }
 
-    /// `GET {api_base}{path}` with a bearer token.
+    /// `GET {api_base}{path}` with a user bearer token.
     pub(crate) fn get_json<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, String)],
         token: &str,
     ) -> Result<T, PluginError> {
+        self.get_json_scoped(TokenScope::User, path, query, token)
+    }
+
+    /// `GET {api_base}{path}` with a scoped cooldown gate so a `429` on an
+    /// optional app token does not block user-scoped calls and vice versa.
+    pub(crate) fn get_json_scoped<T: DeserializeOwned>(
+        &self,
+        scope: TokenScope,
+        path: &str,
+        query: &[(&str, String)],
+        token: &str,
+    ) -> Result<T, PluginError> {
         let url = api_url(&self.cfg.api_base, path)?;
-        let (status, retry_after, body) = self.send_with_backoff(path, true, || {
-            let mut req = self
-                .agent
-                .get(&url)
-                .header("User-Agent", USER_AGENT)
-                .header("Accept", "application/json")
-                .header("Authorization", &format!("Bearer {token}"));
-            for (k, v) in query {
-                req = req.query(*k, v);
-            }
-            req.call()
-        })?;
+        let (status, retry_after, body) =
+            self.send_with_backoff(Some(scope), path, true, || {
+                let mut req = self
+                    .agent
+                    .get(&url)
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", "application/json")
+                    .header("Authorization", &format!("Bearer {token}"));
+                for (k, v) in query {
+                    req = req.query(*k, v);
+                }
+                req.call()
+            })?;
         decode(status, retry_after, &body)
     }
 
@@ -207,22 +233,23 @@ impl WebClient {
         token: &str,
     ) -> Result<(), PluginError> {
         let url = api_url(&self.cfg.api_base, path)?;
-        let (status, retry_after, _) = self.send_with_backoff(path, false, || {
-            let mut req = match method {
-                Method::Put => self.agent.put(&url),
-                Method::Post => self.agent.post(&url),
-                Method::Delete => self.agent.delete(&url).force_send_body(),
-            }
-            .header("User-Agent", USER_AGENT)
-            .header("Authorization", &format!("Bearer {token}"));
-            for (k, v) in query {
-                req = req.query(*k, v);
-            }
-            match body {
-                Some(b) => req.send_json(b),
-                None => req.send_empty(),
-            }
-        })?;
+        let (status, retry_after, _) =
+            self.send_with_backoff(Some(TokenScope::User), path, false, || {
+                let mut req = match method {
+                    Method::Put => self.agent.put(&url),
+                    Method::Post => self.agent.post(&url),
+                    Method::Delete => self.agent.delete(&url).force_send_body(),
+                }
+                .header("User-Agent", USER_AGENT)
+                .header("Authorization", &format!("Bearer {token}"));
+                for (k, v) in query {
+                    req = req.query(*k, v);
+                }
+                match body {
+                    Some(b) => req.send_json(b),
+                    None => req.send_empty(),
+                }
+            })?;
         match status {
             200..=299 => Ok(()),
             _ => Err(status_error(status, retry_after)),
@@ -234,12 +261,13 @@ impl WebClient {
         form: &[(&str, &str)],
     ) -> Result<TokenResponse, PluginError> {
         let url = format!("{}/api/token", self.cfg.accounts_base);
-        let (status, retry_after, body) = self.send_with_backoff("/api/token", false, || {
-            self.agent
-                .post(&url)
-                .header("User-Agent", USER_AGENT)
-                .send_form(form.iter().copied())
-        })?;
+        let (status, retry_after, body) =
+            self.send_with_backoff(None, "/api/token", false, || {
+                self.agent
+                    .post(&url)
+                    .header("User-Agent", USER_AGENT)
+                    .send_form(form.iter().copied())
+            })?;
         if status == 400 || status == 401 {
             return Err(PluginError::new(
                 codes::AUTH_UNAUTHORIZED,
@@ -253,6 +281,7 @@ impl WebClient {
 
     fn send_with_backoff<F>(
         &self,
+        scope: Option<TokenScope>,
         path: &str,
         idempotent: bool,
         send: F,
@@ -260,6 +289,11 @@ impl WebClient {
     where
         F: Fn() -> Result<Response<Body>, ureq::Error>,
     {
+        if let Some(scope) = scope
+            && let Some(secs) = self.active_cooldown_secs(scope)
+        {
+            return Err(status_error(429, Some(secs)));
+        }
         let started = Instant::now();
         let clean_path = path.split(['?', '#']).next().unwrap_or(path);
         for attempt in 0_u8..=MAX_RETRIES {
@@ -288,15 +322,24 @@ impl WebClient {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
-            if status == 429 && attempt < MAX_RETRIES {
+            if status == 429 {
                 match retry_after {
-                    Some(secs) if secs > MAX_SLEEP_SECS => {}
-                    other => {
-                        let wait =
-                            other.map_or_else(|| transient_backoff(attempt), Duration::from_secs);
+                    Some(secs) if secs > 0 && secs <= MAX_SLEEP_SECS && attempt < MAX_RETRIES => {
                         log_retry(clean_path, attempt + 1, "rate_limited", Some(429));
-                        std::thread::sleep(wait);
+                        std::thread::sleep(Duration::from_secs(secs));
                         continue;
+                    }
+                    other => {
+                        // Record the cooldown before returning so concurrent and
+                        // subsequent requests fail fast without multiplying 429s.
+                        let cooldown = other
+                            .filter(|&s| s > 0)
+                            .unwrap_or(DEFAULT_COOLDOWN_SECS)
+                            .clamp(MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS);
+                        if let Some(scope) = scope {
+                            self.record_cooldown(scope, Duration::from_secs(cooldown));
+                        }
+                        return Err(status_error(429, Some(other.unwrap_or(cooldown))));
                     }
                 }
             }
@@ -330,6 +373,38 @@ impl WebClient {
             return Ok((status, retry_after, body));
         }
         Err(status_error(429, None))
+    }
+
+    fn cooldown_slot(&self, scope: TokenScope) -> &Mutex<Option<Instant>> {
+        match scope {
+            TokenScope::User => &self.user_rate_limit_until,
+            TokenScope::Catalog => &self.catalog_rate_limit_until,
+        }
+    }
+
+    fn active_cooldown_secs(&self, scope: TokenScope) -> Option<u64> {
+        let mut slot = self
+            .cooldown_slot(scope)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let until = (*slot)?;
+        let now = Instant::now();
+        if now >= until {
+            *slot = None;
+            return None;
+        }
+        let rem = until.duration_since(now);
+        let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+        Some(secs.max(1))
+    }
+
+    fn record_cooldown(&self, scope: TokenScope, duration: Duration) {
+        let mut slot = self
+            .cooldown_slot(scope)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let candidate = Instant::now() + duration;
+        *slot = Some(slot.map_or(candidate, |cur| cur.max(candidate)));
     }
 
     fn pace(&self) {
@@ -402,8 +477,10 @@ pub(crate) fn status_error(status: u16, retry_after: Option<u64>) -> PluginError
         429 => PluginError::new(
             codes::UPSTREAM_RATE_LIMITED,
             match retry_after {
-                Some(secs) => format!("Spotify rate limit, retry after {secs}s"),
-                None => "Spotify rate limit".to_owned(),
+                Some(secs) => format!(
+                    "Spotify rate limit, retry after {secs}s (configure TIMBRE_SPOTIFY_CLIENT_ID and TIMBRE_SPOTIFY_CLIENT_SECRET for a dedicated catalog quota)"
+                ),
+                None => "Spotify rate limit (configure TIMBRE_SPOTIFY_CLIENT_ID and TIMBRE_SPOTIFY_CLIENT_SECRET for a dedicated catalog quota)".to_owned(),
             },
             true,
         )
@@ -643,6 +720,83 @@ mod tests {
             .ok_or("expected 503")?;
         assert_eq!(err_write.code, codes::UPSTREAM_HTTP);
         assert_eq!(writes.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rate_limit_cooldown_fails_fast_and_scopes_are_isolated() -> Result<(), String> {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let catalog_hits = Arc::new(AtomicUsize::new(0));
+        let user_hits = Arc::new(AtomicUsize::new(0));
+        let (c_srv, u_srv) = (Arc::clone(&catalog_hits), Arc::clone(&user_hits));
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(3) {
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let mut s = reader.into_inner();
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                if path.starts_with("/cat") {
+                    c_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    u_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    );
+                }
+                let _ = s.flush();
+            }
+        });
+
+        let cfg = Config {
+            client_id: Some("cid".into()),
+            catalog_id: None,
+            catalog_secret: None,
+            api_base: format!("http://{addr}"),
+            accounts_base: format!("http://{addr}"),
+            audio_base: None,
+            proxy_url: None,
+        };
+        let c = WebClient::new(cfg)?;
+        let first = c
+            .get_json_scoped::<serde_json::Value>(TokenScope::Catalog, "/cat", &[], "app")
+            .err()
+            .ok_or("expected 429")?;
+        assert_eq!(first.status, 429);
+        assert!(first.message.contains("retry after 30s"));
+
+        // Second catalog request fails fast from cooldown without hitting the server.
+        let second = c
+            .get_json_scoped::<serde_json::Value>(TokenScope::Catalog, "/cat", &[], "app")
+            .err()
+            .ok_or("expected cached 429")?;
+        assert_eq!(second.status, 429);
+        assert_eq!(catalog_hits.load(Ordering::SeqCst), 1);
+
+        // User-scoped requests are unaffected by the catalog cooldown.
+        let ok: serde_json::Value = c
+            .get_json_scoped(TokenScope::User, "/user", &[], "usr")
+            .map_err(|e| e.message)?;
+        assert_eq!(
+            ok.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(user_hits.load(Ordering::SeqCst), 1);
         Ok(())
     }
 }

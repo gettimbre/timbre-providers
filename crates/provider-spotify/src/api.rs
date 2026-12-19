@@ -1,7 +1,7 @@
 //! Per-request authenticated view of the Web API: resolves the access token
 //! through [`TokenManager`] and retries once with a forced refresh on `401`.
 
-use crate::client::{Method, TokenResponse, WebClient};
+use crate::client::{Method, TokenResponse, TokenScope, WebClient};
 use crate::codes;
 use crate::token::{CredentialSink, Refresher, TokenManager};
 use serde::de::DeserializeOwned;
@@ -31,6 +31,10 @@ pub(crate) struct Authed<'a> {
 }
 
 impl Authed<'_> {
+    pub(crate) fn has_catalog_auth(&self) -> bool {
+        self.web.catalog.is_some()
+    }
+
     pub(crate) fn token(&self, force: bool) -> Result<String, PluginError> {
         self.tokens
             .access_token(self.acct, self.web, self.sink, force)
@@ -68,7 +72,8 @@ impl Authed<'_> {
             .collect();
         let call = |force: bool| -> Result<T, PluginError> {
             let token = catalog.token(self.web, force)?;
-            self.web.get_json(path, &app_query, &token)
+            self.web
+                .get_json_scoped(TokenScope::Catalog, path, &app_query, &token)
         };
         match call(false) {
             Err(e) if e.status == 401 => call(true),
